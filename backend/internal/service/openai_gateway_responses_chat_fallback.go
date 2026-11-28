@@ -18,6 +18,14 @@ import (
 	"go.uber.org/zap"
 )
 
+type openAIResponsesCapabilityFailoverKey struct{}
+
+// WithOpenAIResponsesCapabilityFailover lets the Responses handler defer a
+// selected account's local capability error until its routing attempts end.
+func WithOpenAIResponsesCapabilityFailover(ctx context.Context) context.Context {
+	return context.WithValue(ctx, openAIResponsesCapabilityFailoverKey{}, true)
+}
+
 // forwardResponsesViaRawChatCompletions serves /v1/responses clients through an
 // upstream that only supports /v1/chat/completions.
 func (s *OpenAIGatewayService) forwardResponsesViaRawChatCompletions(
@@ -49,6 +57,27 @@ func (s *OpenAIGatewayService) forwardResponsesViaRawChatCompletions(
 		writeOpenAIResponsesFallbackError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return nil, fmt.Errorf("resolve responses tools: %w", err)
 	}
+	billingModel := resolveOpenAIForwardModel(account, originalModel, "")
+	upstreamModel := normalizeOpenAIModelForUpstream(account, billingModel)
+	if err := validateGPT61CompatRequest(body, upstreamModel); err != nil {
+		writeOpenAIResponsesFallbackError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
+		return nil, err
+	}
+	if openai.RequiresResponsesForToolCalls(upstreamModel) && len(effectiveTools) > 0 {
+		message := fmt.Sprintf("%s requires Responses for tool calls; this account only supports Chat Completions", normalizeKnownOpenAICodexModel(upstreamModel))
+		if ctx.Value(openAIResponsesCapabilityFailoverKey{}) != true {
+			writeOpenAIResponsesFallbackError(c, http.StatusBadRequest, "invalid_request_error", message)
+			return nil, errors.New(message)
+		}
+		return nil, &UpstreamFailoverError{
+			StatusCode:        http.StatusBadRequest,
+			Stage:             GatewayFailureStageAccountCapability,
+			Scope:             GatewayFailureScopeAccount,
+			NextAccountAction: NextAccountRetry,
+			ClientStatusCode:  http.StatusBadRequest,
+			ClientMessage:     message,
+		}
+	}
 	customTools := apicompat.CustomToolNames(effectiveTools)
 	functionTools := apicompat.FunctionToolNames(effectiveTools)
 	toolSearch := apicompat.HasToolSearchTool(effectiveTools)
@@ -66,17 +95,6 @@ func (s *OpenAIGatewayService) forwardResponsesViaRawChatCompletions(
 		return nil, fmt.Errorf("convert responses to chat completions: %w", err)
 	}
 
-	billingModel := resolveOpenAIForwardModel(account, originalModel, "")
-	upstreamModel := normalizeOpenAIModelForUpstream(account, billingModel)
-	if err := validateGPT61CompatRequest(body, upstreamModel); err != nil {
-		writeOpenAIResponsesFallbackError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
-		return nil, err
-	}
-	if openai.RequiresResponsesForToolCalls(upstreamModel) && len(effectiveTools) > 0 {
-		err := fmt.Errorf("%s requires Responses for tool calls; this account only supports Chat Completions", normalizeKnownOpenAICodexModel(upstreamModel))
-		writeOpenAIResponsesFallbackError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
-		return nil, err
-	}
 	reasoningEffort := extractOpenAIReasoningEffortFromBody(body, upstreamModel, billingModel, originalModel)
 	// 国产模型默认 effort 补充：需要 mappedModel 判定，推迟到 billingModel 算出之后。
 	reasoningEffort = ApplyThinkingEnabledFallback(reasoningEffort, body, billingModel)

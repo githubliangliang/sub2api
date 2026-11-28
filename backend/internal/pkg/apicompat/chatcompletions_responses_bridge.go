@@ -467,7 +467,7 @@ func buildChatMessagesFromItems(messages []ChatMessage, rawItems []json.RawMessa
 			}
 			continue
 		case "function_call":
-			arguments := rawString(item["arguments"])
+			arguments := responsesHistoryArguments(item["arguments"])
 			if strings.TrimSpace(arguments) == "" {
 				arguments = "{}"
 			}
@@ -637,6 +637,10 @@ func buildChatMessagesFromItems(messages []ChatMessage, rawItems []json.RawMessa
 		if role == "assistant" {
 			msg.ReasoningContent = reasoningForAssistant()
 			pendingReasoning = ""
+			if n := len(messages); n > 0 && len(messages[n-1].ToolCalls) > 0 {
+				mergeAssistantCommentary(&messages[n-1], msg)
+				continue
+			}
 		} else {
 			pendingReasoning = ""
 			lastTurnReasoning = ""
@@ -815,17 +819,58 @@ func toolOutputImagePart(imageURL string) ChatContentPart {
 // immediately preceding assistant message.
 func appendAssistantToolCall(messages []ChatMessage, toolCall ChatToolCall, pendingReasoning string) []ChatMessage {
 	if n := len(messages); n > 0 && messages[n-1].Role == "assistant" {
-		messages[n-1].ToolCalls = append(messages[n-1].ToolCalls, toolCall)
-		if messages[n-1].ReasoningContent == "" {
-			messages[n-1].ReasoningContent = pendingReasoning
+		first := n - 1
+		for first > 0 && messages[first-1].Role == "assistant" {
+			first--
 		}
-		return messages
+		assistant := &messages[first]
+		for _, commentary := range messages[first+1:] {
+			mergeAssistantCommentary(assistant, commentary)
+			assistant.ToolCalls = append(assistant.ToolCalls, commentary.ToolCalls...)
+		}
+		assistant.ToolCalls = append(assistant.ToolCalls, toolCall)
+		mergeAssistantCommentary(assistant, ChatMessage{ReasoningContent: pendingReasoning})
+		return messages[:first+1]
 	}
 	return append(messages, ChatMessage{
 		Role:             "assistant",
 		ToolCalls:        []ChatToolCall{toolCall},
 		ReasoningContent: pendingReasoning,
 	})
+}
+
+// Merge adjacent commentary within the tool turn before tool replies are reordered.
+func mergeAssistantCommentary(dst *ChatMessage, src ChatMessage) {
+	if dst.ReasoningContent == "" {
+		dst.ReasoningContent = src.ReasoningContent
+	} else if src.ReasoningContent != "" && src.ReasoningContent != dst.ReasoningContent &&
+		!strings.HasSuffix(dst.ReasoningContent, "\n\n"+src.ReasoningContent) {
+		dst.ReasoningContent += "\n\n" + src.ReasoningContent
+	}
+	srcText := rawString(src.Content)
+	srcParts := assistantCommentaryParts(src.Content)
+	if len(srcParts) == 0 {
+		return
+	}
+	dstText := rawString(dst.Content)
+	dstParts := assistantCommentaryParts(dst.Content)
+	switch {
+	case len(dstParts) == 0:
+		dst.Content = src.Content
+	case dstText != "" && srcText != "":
+		dst.Content, _ = json.Marshal(dstText + "\n\n" + srcText)
+	default:
+		dst.Content, _ = json.Marshal(append(dstParts, srcParts...))
+	}
+}
+
+func assistantCommentaryParts(raw json.RawMessage) []ChatContentPart {
+	if text := rawString(raw); text != "" {
+		return []ChatContentPart{{Type: "text", Text: text}}
+	}
+	var parts []ChatContentPart
+	_ = json.Unmarshal(raw, &parts)
+	return parts
 }
 
 // normalizeChatMessages is the single place that enforces the tool-call
@@ -921,13 +966,21 @@ func normalizeChatMessagesWithToolOutputMedia(messages []ChatMessage, mediaByCal
 	return out
 }
 
-// isBlankChatContent reports whether a chat message content holds no usable text.
+// isBlankChatContent reports whether a chat message contains any usable content.
 func isBlankChatContent(raw json.RawMessage) bool {
 	raw = bytesTrimSpace(raw)
 	if len(raw) == 0 || string(raw) == "null" || string(raw) == `""` {
 		return true
 	}
-	return chatMessageContentText(raw) == ""
+	if chatMessageContentText(raw) != "" {
+		return false
+	}
+	for _, part := range assistantCommentaryParts(raw) {
+		if part.ImageURL != nil && part.ImageURL.URL != "" {
+			return false
+		}
+	}
+	return true
 }
 
 // extractResponsesReasoningText pulls the reasoning text out of a Responses
@@ -1576,10 +1629,13 @@ type ChatCompletionsToResponsesStreamState struct {
 	Text      strings.Builder
 	Reasoning strings.Builder
 
-	// Tool-call lifecycle, keyed by the upstream tool_call index.
+	// Tool-call lifecycle, keyed by the order in which calls are opened.
 	ToolCalls       map[int]*ChatToolCall
 	ToolItemIDs     map[int]string
 	ToolOutputIndex map[int]int
+	toolSlotByIndex map[int]int
+	toolSlotByID    map[string]int
+	lastToolSlot    int
 
 	// CustomTools 是客户端请求中 custom/freeform 工具的名字集合（见
 	// CustomToolNames）。命中的调用按 custom_tool_call 生命周期下发，codex 才能
@@ -1627,6 +1683,8 @@ func NewChatCompletionsToResponsesStreamState(model string) *ChatCompletionsToRe
 		ToolCalls:        make(map[int]*ChatToolCall),
 		ToolItemIDs:      make(map[int]string),
 		ToolOutputIndex:  make(map[int]int),
+		toolSlotByIndex:  make(map[int]int),
+		toolSlotByID:     make(map[string]int),
 		toolIsCustom:     make(map[int]bool),
 		toolIsToolSearch: make(map[int]bool),
 		toolNamespace:    make(map[int]NamespacedToolName),
@@ -1656,6 +1714,35 @@ func (state *ChatCompletionsToResponsesStreamState) allocOutputIndex() int {
 	idx := state.nextOutputIndex
 	state.nextOutputIndex++
 	return idx
+}
+
+func (state *ChatCompletionsToResponsesStreamState) toolCallSlot(call ChatToolCall) int {
+	slot := len(state.ToolCalls)
+	if call.Index != nil {
+		if existing, ok := state.toolSlotByIndex[*call.Index]; ok {
+			slot = existing
+		} else if existing, ok := state.toolSlotByID[call.ID]; ok && state.ToolCalls[existing].Index == nil {
+			// Some upstreams start an identified call without an index and
+			// include the index only in later chunks.
+			slot = existing
+			state.ToolCalls[slot].Index = call.Index
+		}
+		state.toolSlotByIndex[*call.Index] = slot
+	} else if call.ID != "" {
+		if existing, ok := state.toolSlotByID[call.ID]; ok {
+			slot = existing
+		}
+	} else if previous := state.ToolCalls[state.lastToolSlot]; previous != nil &&
+		(call.Function.Name == "" || previous.Function.Name == "" || !json.Valid([]byte(previous.Function.Arguments))) {
+		// Anonymous continuations have no identity besides the last call. A
+		// new named call can follow a call with a complete arguments value.
+		slot = state.lastToolSlot
+	}
+	if call.ID != "" {
+		state.toolSlotByID[call.ID] = slot
+	}
+	state.lastToolSlot = slot
+	return slot
 }
 
 // ChatCompletionsChunkToResponsesEvents converts one Chat Completions stream
@@ -1717,10 +1804,7 @@ func ChatCompletionsChunkToResponsesEvents(
 			}))
 		}
 		for _, toolCall := range choice.Delta.ToolCalls {
-			idx := 0
-			if toolCall.Index != nil {
-				idx = *toolCall.Index
-			}
+			idx := state.toolCallSlot(toolCall)
 			stored, ok := state.ToolCalls[idx]
 			if !ok {
 				// A tool call closes any open reasoning item first.
@@ -1829,7 +1913,7 @@ func FinalizeChatCompletionsResponsesStream(state *ChatCompletionsToResponsesStr
 	}
 
 	state.CompletedSent = true
-	events = append(events, chatToResponsesEvent(state, "response.completed", &ResponsesStreamEvent{
+	events = append(events, chatToResponsesEvent(state, "response."+status, &ResponsesStreamEvent{
 		Response: &ResponsesResponse{
 			ID:                state.ResponseID,
 			Object:            "response",
@@ -2144,28 +2228,34 @@ func closeChatToolItems(state *ChatCompletionsToResponsesStreamState) []Response
 }
 
 func (state *ChatCompletionsToResponsesStreamState) chatOutput() []ResponsesOutput {
-	var outputs []ResponsesOutput
-	if state.Reasoning.Len() > 0 {
-		outputs = append(outputs, ResponsesOutput{
+	if state.nextOutputIndex == 0 {
+		return []ResponsesOutput{emptyResponsesMessageOutput()}
+	}
+	outputs := make([]ResponsesOutput, state.nextOutputIndex)
+	if state.ReasoningItemID != "" {
+		outputs[state.ReasoningIndex] = ResponsesOutput{
 			Type: "reasoning",
-			ID:   generateItemID(),
+			ID:   state.ReasoningItemID,
 			Summary: []ResponsesSummary{{
 				Type: "summary_text",
 				Text: state.Reasoning.String(),
 			}},
-		})
+			Status: "completed",
+		}
 	}
-	if state.MessageItemID != "" || len(state.ToolCalls) == 0 {
-		outputs = append(outputs, ResponsesOutput{
+	if state.MessageItemID != "" {
+		outputs[state.MessageIndex] = ResponsesOutput{
 			Type: "message",
-			ID:   nonEmpty(state.MessageItemID, generateItemID()),
+			ID:   state.MessageItemID,
 			Role: "assistant",
 			Content: []ResponsesContentPart{{
 				Type: "output_text",
 				Text: state.Text.String(),
 			}},
 			Status: "completed",
-		})
+		}
+	} else if len(state.ToolCalls) == 0 {
+		outputs = append(outputs, emptyResponsesMessageOutput())
 	}
 	for i := 0; i < len(state.ToolCalls); i++ {
 		toolCall, ok := state.ToolCalls[i]
@@ -2176,40 +2266,41 @@ func (state *ChatCompletionsToResponsesStreamState) chatOutput() []ResponsesOutp
 		if strings.TrimSpace(arguments) == "" {
 			arguments = "{}"
 		}
+		outputIndex := state.ToolOutputIndex[i]
 		if state.toolIsCustom[i] {
-			outputs = append(outputs, ResponsesOutput{
+			outputs[outputIndex] = ResponsesOutput{
 				Type:   "custom_tool_call",
-				ID:     generateItemID(),
+				ID:     state.ToolItemIDs[i],
 				CallID: toolCall.ID,
 				Name:   customNameForStreamTool(state, toolCall.Function.Name),
 				Input:  extractCustomToolCallInput(arguments),
 				Status: "completed",
-			})
+			}
 			continue
 		}
 		if state.toolIsToolSearch[i] {
-			outputs = append(outputs, ResponsesOutput{
+			outputs[outputIndex] = ResponsesOutput{
 				Type:      "tool_search_call",
-				ID:        generateItemID(),
+				ID:        state.ToolItemIDs[i],
 				CallID:    toolCall.ID,
 				Arguments: arguments,
 				Status:    "completed",
-			})
+			}
 			continue
 		}
 		name, namespace := toolCall.Function.Name, ""
 		if ns, ok := state.toolNamespace[i]; ok {
 			name, namespace = ns.Name, ns.Namespace
 		}
-		outputs = append(outputs, ResponsesOutput{
+		outputs[outputIndex] = ResponsesOutput{
 			Type:      "function_call",
-			ID:        generateItemID(),
+			ID:        state.ToolItemIDs[i],
 			CallID:    toolCall.ID,
 			Name:      name,
 			Namespace: namespace,
 			Arguments: arguments,
 			Status:    "completed",
-		})
+		}
 	}
 	return outputs
 }
@@ -2249,11 +2340,4 @@ func rawNestedString(raw json.RawMessage, key string) string {
 
 func bytesTrimSpace(raw json.RawMessage) json.RawMessage {
 	return json.RawMessage(strings.TrimSpace(string(raw)))
-}
-
-func nonEmpty(value, fallback string) string {
-	if value != "" {
-		return value
-	}
-	return fallback
 }

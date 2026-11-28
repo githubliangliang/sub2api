@@ -508,6 +508,10 @@ type StickySessionAccountCompareDeleter interface {
 	DeleteSessionAccountIDIfMatch(context.Context, int64, string, int64) (bool, error)
 }
 
+type StickySessionAccountCompareBinder interface {
+	CompareAndBindSessionAccountID(ctx context.Context, groupID int64, sessionHash string, accountID int64, replaceableAccountIDs []int64, ttl time.Duration) (bool, error)
+}
+
 // derefGroupID safely dereferences *int64 to int64, returning 0 if nil
 func derefGroupID(groupID *int64) int64 {
 	if groupID == nil {
@@ -608,6 +612,7 @@ type ClaudeUsage struct {
 	CacheCreation5mTokens               int    // 5分钟缓存创建token（来自嵌套 cache_creation 对象）
 	CacheCreation1hTokens               int    // 1小时缓存创建token（来自嵌套 cache_creation 对象）
 	ImageOutputTokens                   int    `json:"image_output_tokens,omitempty"`
+	thinkingTokens                      *int
 	cacheCreationInputTokensPresent     bool
 	cacheCreationInputTokensFromDetails bool
 	cacheCreation5mTokensPresent        bool
@@ -659,8 +664,9 @@ type ForwardResult struct {
 type GatewayFailureStage string
 
 const (
-	GatewayFailureStageInference   GatewayFailureStage = "inference"
-	GatewayFailureStageAccountAuth GatewayFailureStage = "account_auth"
+	GatewayFailureStageInference         GatewayFailureStage = "inference"
+	GatewayFailureStageAccountAuth       GatewayFailureStage = "account_auth"
+	GatewayFailureStageAccountCapability GatewayFailureStage = "account_capability"
 )
 
 // GatewayFailureScope identifies whether selecting another account can help.
@@ -733,7 +739,7 @@ func (e *UpstreamFailoverError) IsCredentialFailure() bool {
 // credential failures from being misattributed to the selected account. Legacy
 // and inference failures retain their existing scheduler-health behavior.
 func (e *UpstreamFailoverError) ShouldReportAccountScheduleFailure() bool {
-	if e == nil {
+	if e == nil || e.Stage == GatewayFailureStageAccountCapability {
 		return false
 	}
 	return !e.IsCredentialFailure() || e.Scope == GatewayFailureScopeAccount
@@ -974,6 +980,16 @@ func (s *GatewayService) BindStickySession(ctx context.Context, groupID *int64, 
 	return s.cache.SetSessionAccountID(ctx, derefGroupID(groupID), sessionHash, accountID, stickySessionTTL)
 }
 
+// CompleteStickySession refreshes or replaces the binding only if the cache can
+// perform the comparison and update atomically.
+func (s *GatewayService) CompleteStickySession(ctx context.Context, groupID *int64, sessionHash string, accountID int64, replaceableAccountIDs []int64) error {
+	if cache, ok := s.cache.(StickySessionAccountCompareBinder); ok && sessionHash != "" && accountID > 0 {
+		_, err := cache.CompareAndBindSessionAccountID(ctx, derefGroupID(groupID), sessionHash, accountID, replaceableAccountIDs, stickySessionTTL)
+		return err
+	}
+	return nil
+}
+
 // bindGatewayStickySessionDuringSelection preserves the normal eager sticky
 // behavior unless a profit gate is installed. Profit-controlled requests bind
 // only after the terminal post-slot check, otherwise a rejected candidate could
@@ -992,22 +1008,32 @@ func (s *GatewayService) bindGatewayStickySessionDuringSelection(ctx context.Con
 // account remains bound and automatically becomes eligible again if its
 // account rate recovers.
 func (s *GatewayService) BindStickySessionAfterProfitAdmission(ctx context.Context, groupID *int64, sessionHash string, accountID int64) error {
+	_, err := s.BindAdmittedStickySession(ctx, groupID, sessionHash, accountID)
+	return err
+}
+
+// BindAdmittedStickySession reports whether a profit-admitted request wrote
+// the binding so its own failed forwarding attempts can be replaced on success.
+func (s *GatewayService) BindAdmittedStickySession(ctx context.Context, groupID *int64, sessionHash string, accountID int64) (bool, error) {
 	if sessionHash == "" || accountID <= 0 || s.cache == nil {
-		return nil
+		return false, nil
 	}
 	if !gatewayProfitControlGateActive(ctx) {
-		return s.BindStickySession(ctx, groupID, sessionHash, accountID)
+		return false, s.BindStickySession(ctx, groupID, sessionHash, accountID)
+	}
+	if cache, ok := s.cache.(StickySessionAccountCompareBinder); ok {
+		return cache.CompareAndBindSessionAccountID(ctx, derefGroupID(groupID), sessionHash, accountID, nil, stickySessionTTL)
 	}
 	existingAccountID, err := s.cache.GetSessionAccountID(ctx, derefGroupID(groupID), sessionHash)
 	if err != nil && !errors.Is(err, ErrStickySessionNotFound) {
 		// 读失败时无法判断既有绑定，保守跳过而不是冒着覆盖健康绑定的风险写入。
 		slog.Warn("profit_control_sticky_binding_read_failed", "group_id", derefGroupID(groupID), "account_id", accountID, "error", err)
-		return nil
+		return false, nil
 	}
 	if existingAccountID > 0 && existingAccountID != accountID {
-		return nil
+		return false, nil
 	}
-	return s.BindStickySession(ctx, groupID, sessionHash, accountID)
+	return false, s.BindStickySession(ctx, groupID, sessionHash, accountID)
 }
 
 // GetCachedSessionAccountID retrieves the account ID bound to a sticky session.

@@ -28,17 +28,21 @@
           </div>
         </div>
 
-        <div class="rounded-xl bg-gray-50 p-4 dark:bg-dark-900">
+        <div v-if="showRequester" class="rounded-xl bg-gray-50 p-4 dark:bg-dark-900">
           <div class="text-xs font-bold uppercase tracking-wider text-gray-400">
-            {{ isUpstreamError(detail) ? t('admin.ops.errorDetail.account') : t('admin.ops.errorDetail.user') }}
+            {{ t('admin.ops.errorDetail.user') }}
           </div>
-          <div class="mt-1 text-sm font-medium text-gray-900 dark:text-white">
-            <template v-if="isUpstreamError(detail)">
-              {{ detail.account_name || (detail.account_id != null ? String(detail.account_id) : '—') }}
-            </template>
-            <template v-else>
-              {{ detail.user_email || (detail.user_id != null ? String(detail.user_id) : '—') }}
-            </template>
+          <div class="mt-1 break-words text-sm font-medium text-gray-900 dark:text-white">
+            {{ detail.user_email || (detail.user_id ?? '—') }}
+          </div>
+        </div>
+
+        <div v-if="showAccount" class="rounded-xl bg-gray-50 p-4 dark:bg-dark-900">
+          <div class="text-xs font-bold uppercase tracking-wider text-gray-400">
+            {{ t('admin.ops.errorDetail.account') }}
+          </div>
+          <div class="mt-1 break-words text-sm font-medium text-gray-900 dark:text-white">
+            {{ detail.account_name || (detail.account_id ?? '—') }}
           </div>
         </div>
 
@@ -254,6 +258,14 @@ const appStore = useAppStore()
 
 const loading = ref(false)
 const detail = ref<OpsErrorDetail | null>(null)
+const detailKind = ref<'request' | 'upstream'>('request')
+
+const showRequester = computed(() => detailKind.value === 'request'
+  ? Boolean(detail.value?.user_email || detail.value?.user_id != null) || !isUpstreamError(detail.value)
+  : !isUpstreamError(detail.value))
+const showAccount = computed(() => isUpstreamError(detail.value) || (
+  detailKind.value === 'request' && Boolean(detail.value?.account_name || detail.value?.account_id != null)
+))
 
 const showUpstreamList = computed(() => props.errorType === 'request')
 
@@ -354,7 +366,7 @@ function toggleUpstreamDetail(id: number) {
   expandedUpstreamDetailIds.value = next
 }
 
-async function fetchCorrelatedUpstreamErrors(requestErrorId: number) {
+async function fetchCorrelatedUpstreamErrors(requestErrorId: number, isCurrent: () => boolean) {
   correlatedUpstreamLoading.value = true
   try {
     const res = await opsAPI.listRequestErrorUpstreamErrors(
@@ -362,12 +374,13 @@ async function fetchCorrelatedUpstreamErrors(requestErrorId: number) {
       { page: 1, page_size: 100, view: 'all' },
       { include_detail: true }
     )
-    correlatedUpstream.value = res.items || []
+    if (isCurrent()) correlatedUpstream.value = res.items || []
   } catch (err) {
+    if (!isCurrent()) return
     console.error('[OpsErrorDetailModal] Failed to load correlated upstream errors', err)
     correlatedUpstream.value = []
   } finally {
-    correlatedUpstreamLoading.value = false
+    if (isCurrent()) correlatedUpstreamLoading.value = false
   }
 }
 
@@ -389,35 +402,39 @@ function prettyJSON(raw?: string): string {
   }
 }
 
-async function fetchDetail(id: number) {
+async function fetchDetail(id: number, kind: 'request' | 'upstream', isCurrent: () => boolean) {
   loading.value = true
   try {
-    const kind = props.errorType || (detail.value?.phase === 'upstream' ? 'upstream' : 'request')
     const d = kind === 'upstream' ? await opsAPI.getUpstreamErrorDetail(id) : await opsAPI.getRequestErrorDetail(id)
+    if (!isCurrent()) return
+    detailKind.value = kind
     detail.value = d
   } catch (err: any) {
+    if (!isCurrent()) return
     detail.value = null
     appStore.showError(err?.message || t('admin.ops.failedToLoadErrorDetail'))
   } finally {
-    loading.value = false
+    if (isCurrent()) loading.value = false
   }
 }
 
 watch(
-  () => [props.show, props.errorId] as const,
-  ([show, id]) => {
+  () => [props.show, props.errorId, props.errorType] as const,
+  ([show, id, type], _, onCleanup) => {
     if (!show) {
       detail.value = null
       return
     }
     if (typeof id === 'number' && id > 0) {
+      let current = true
+      onCleanup(() => { current = false })
+      const isCurrent = () => current
+      const kind = type || (detail.value?.phase === 'upstream' ? 'upstream' : 'request')
       expandedUpstreamDetailIds.value = new Set()
-      fetchDetail(id)
-      if (props.errorType === 'request') {
-        fetchCorrelatedUpstreamErrors(id)
-      } else {
-        correlatedUpstream.value = []
-      }
+      correlatedUpstream.value = []
+      correlatedUpstreamLoading.value = false
+      fetchDetail(id, kind, isCurrent)
+      if (type === 'request') fetchCorrelatedUpstreamErrors(id, isCurrent)
     }
   },
   { immediate: true }

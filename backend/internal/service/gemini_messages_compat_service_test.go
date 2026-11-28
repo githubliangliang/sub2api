@@ -1246,15 +1246,25 @@ func TestExtractGeminiUsage(t *testing.T) {
 			wantNil: true,
 		},
 		{
-			// gjson 对 null 返回 Exists()=true，因此函数不会返回 nil，
-			// 而是返回全零的 ClaudeUsage。
-			name:    "null usageMetadata — gjson Exists 为 true",
+			name:    "null usageMetadata",
 			input:   `{"usageMetadata":null}`,
-			wantNil: false,
+			wantNil: true,
+		},
+		{
+			name:    "empty usageMetadata",
+			input:   `{"usageMetadata":{}}`,
+			wantNil: true,
+		},
+		{
+			name:    "non-object usageMetadata",
+			input:   `{"usageMetadata":[]}`,
+			wantNil: true,
+		},
+		{
+			name:  "image modality count is usage",
+			input: `{"usageMetadata":{"candidatesTokensDetails":[{"modality":"IMAGE"},{"modality":"IMAGE","tokenCount":4}]}}`,
 			wantUsage: &ClaudeUsage{
-				InputTokens:          0,
-				OutputTokens:         0,
-				CacheReadInputTokens: 0,
+				ImageOutputTokens: 4,
 			},
 		},
 		{
@@ -1289,6 +1299,9 @@ func TestExtractGeminiUsage(t *testing.T) {
 			}
 			if got.CacheReadInputTokens != tt.wantUsage.CacheReadInputTokens {
 				t.Errorf("CacheReadInputTokens: 期望 %d，实际 %d", tt.wantUsage.CacheReadInputTokens, got.CacheReadInputTokens)
+			}
+			if got.ImageOutputTokens != tt.wantUsage.ImageOutputTokens {
+				t.Errorf("ImageOutputTokens: 期望 %d，实际 %d", tt.wantUsage.ImageOutputTokens, got.ImageOutputTokens)
 			}
 		})
 	}

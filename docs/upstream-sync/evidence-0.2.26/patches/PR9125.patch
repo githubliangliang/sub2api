@@ -1,0 +1,167 @@
+diff --git a/backend/internal/service/gateway_anthropic_passthrough.go b/backend/internal/service/gateway_anthropic_passthrough.go
+index 23db54eb3..e66726f32 100644
+--- a/backend/internal/service/gateway_anthropic_passthrough.go
++++ b/backend/internal/service/gateway_anthropic_passthrough.go
+@@ -651,6 +651,10 @@ func parseSSEUsagePassthrough(data string, usage *ClaudeUsage) {
+ 		msgUsage := parsed.Get("message.usage")
+ 		if msgUsage.Exists() {
+ 			usage.InputTokens = int(msgUsage.Get("input_tokens").Int())
++			// 与通用解析一致：保留 message_start 已上报的输出用量，message_delta 的累计值随后覆盖。
++			if v := msgUsage.Get("output_tokens").Int(); v > 0 {
++				usage.OutputTokens = int(v)
++			}
+ 
+ 			mergeRawAnthropicCacheCreationUsage(msgUsage, usage)
+ 		}
+diff --git a/backend/internal/service/gateway_message_start_output_usage_test.go b/backend/internal/service/gateway_message_start_output_usage_test.go
+new file mode 100644
+index 000000000..41227b14d
+--- /dev/null
++++ b/backend/internal/service/gateway_message_start_output_usage_test.go
+@@ -0,0 +1,101 @@
++//go:build unit
++
++package service
++
++import (
++	"context"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"testing"
++	"time"
++
++	"github.com/gin-gonic/gin"
++	"github.com/stretchr/testify/require"
++)
++
++// 原生 /v1/messages 的两个 SSE 用量解析器必须保留 message_start 已上报的
++// output_tokens（与 Antigravity 解析器、兼容路径的 mergeAnthropicUsage 一致），
++// 否则流在 message_delta 之前中断时已观测到的输出用量会被记成 0。
++func messageStartUsageParsers() map[string]func(string, *ClaudeUsage) {
++	svc := newMinimalGatewayService()
++	return map[string]func(string, *ClaudeUsage){
++		"standard":    svc.parseSSEUsage,
++		"passthrough": parseSSEUsagePassthrough,
++	}
++}
++
++func TestMessageStartOutputTokens_RetainedWithoutMessageDelta(t *testing.T) {
++	for name, parse := range messageStartUsageParsers() {
++		t.Run(name, func(t *testing.T) {
++			usage := &ClaudeUsage{}
++			parse(`{"type":"message_start","message":{"usage":{"input_tokens":2,"output_tokens":8,"cache_read_input_tokens":1000}}}`, usage)
++
++			require.Equal(t, 8, usage.OutputTokens)
++			require.Equal(t, 2, usage.InputTokens)
++			require.Equal(t, 1000, usage.CacheReadInputTokens)
++		})
++	}
++}
++
++// message_delta 的 output_tokens 是累计值：必须覆盖起始值，不能与之相加。
++func TestMessageStartOutputTokens_CumulativeDeltaOverridesStart(t *testing.T) {
++	for name, parse := range messageStartUsageParsers() {
++		t.Run(name, func(t *testing.T) {
++			usage := &ClaudeUsage{}
++			parse(`{"type":"message_start","message":{"usage":{"input_tokens":2,"output_tokens":8}}}`, usage)
++			parse(`{"type":"message_delta","usage":{"output_tokens":20}}`, usage)
++
++			require.Equal(t, 20, usage.OutputTokens)
++			require.Equal(t, 2, usage.InputTokens)
++		})
++	}
++}
++
++func TestMessageStartOutputTokens_NonPositiveOrMissingIgnored(t *testing.T) {
++	cases := map[string]string{
++		"missing":  `{"type":"message_start","message":{"usage":{"input_tokens":2}}}`,
++		"zero":     `{"type":"message_start","message":{"usage":{"input_tokens":2,"output_tokens":0}}}`,
++		"negative": `{"type":"message_start","message":{"usage":{"input_tokens":2,"output_tokens":-3}}}`,
++	}
++	for name, parse := range messageStartUsageParsers() {
++		for caseName, data := range cases {
++			t.Run(name+"/"+caseName, func(t *testing.T) {
++				usage := &ClaudeUsage{}
++				parse(data, usage)
++
++				require.Equal(t, 0, usage.OutputTokens)
++				require.Equal(t, 2, usage.InputTokens)
++			})
++		}
++	}
++}
++
++// 接线级回归：上游发出 message_start(output_tokens=8) 后断流，流处理器返回的
++// 已收集用量必须带上这 8 个输出 token，供部分用量结算。
++func TestHandleStreamingResponse_ReadErrorAfterMessageStartKeepsObservedOutputTokens(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++	svc := newMinimalGatewayService()
++
++	rec := httptest.NewRecorder()
++	c, _ := gin.CreateTestContext(rec)
++	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
++
++	resp := &http.Response{
++		StatusCode: http.StatusOK,
++		Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
++		Body: &streamReadCloser{
++			payload: []byte("data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":2,\"output_tokens\":8,\"cache_read_input_tokens\":1000}}}\n\n"),
++			err:     io.ErrUnexpectedEOF,
++		},
++	}
++
++	result, err := svc.handleStreamingResponse(context.Background(), resp, c, &Account{ID: 1}, time.Now(), "model", "model", false)
++
++	require.Error(t, err)
++	require.NotNil(t, result)
++	require.NotNil(t, result.usage)
++	require.Equal(t, 8, result.usage.OutputTokens)
++	require.Equal(t, 2, result.usage.InputTokens)
++	require.Equal(t, 1000, result.usage.CacheReadInputTokens)
++}
+diff --git a/backend/internal/service/gateway_streaming_test.go b/backend/internal/service/gateway_streaming_test.go
+index e5a2ccab4..956851733 100644
+--- a/backend/internal/service/gateway_streaming_test.go
++++ b/backend/internal/service/gateway_streaming_test.go
+@@ -42,7 +42,7 @@ func TestParseSSEUsage_MessageStart(t *testing.T) {
+ 	require.Equal(t, 100, usage.InputTokens)
+ 	require.Equal(t, 50, usage.CacheCreationInputTokens)
+ 	require.Equal(t, 200, usage.CacheReadInputTokens)
+-	require.Equal(t, 0, usage.OutputTokens, "message_start 不应设置 output_tokens")
++	require.Equal(t, 0, usage.OutputTokens, "message_start 未携带 output_tokens 时输出用量保持 0")
+ }
+ 
+ func TestParseSSEUsage_MessageDelta(t *testing.T) {
+diff --git a/backend/internal/service/gateway_upstream_response.go b/backend/internal/service/gateway_upstream_response.go
+index 49e4bc49d..a798d80bc 100644
+--- a/backend/internal/service/gateway_upstream_response.go
++++ b/backend/internal/service/gateway_upstream_response.go
+@@ -1389,6 +1389,12 @@ func (s *GatewayService) extractSSEUsagePatch(event map[string]any) *sseUsagePat
+ 			patch.hasCacheReadInput = true
+ 		}
+ 		applyAnthropicCacheReadAliases(patch, usageObj)
++		// message_start 可能已带非零 output_tokens；流在 message_delta 前中断时它是
++		// 唯一已观测到的输出用量。message_delta 的 output_tokens 是累计值，后续覆盖即可。
++		if v, ok := parseSSEUsageInt(usageObj["output_tokens"]); ok && v > 0 {
++			patch.outputTokens = v
++			patch.hasOutputTokens = true
++		}
+ 		if cc, ok := usageObj["cache_creation"].(map[string]any); ok {
+ 			if v, exists := parseSSEUsageInt(cc["ephemeral_5m_input_tokens"]); exists {
+ 				patch.cacheCreation5mTokens = v
+diff --git a/backend/internal/service/openai_gateway_native_anthropic_observation_test.go b/backend/internal/service/openai_gateway_native_anthropic_observation_test.go
+index 3decfa9f6..efc4cbf05 100644
+--- a/backend/internal/service/openai_gateway_native_anthropic_observation_test.go
++++ b/backend/internal/service/openai_gateway_native_anthropic_observation_test.go
+@@ -120,7 +120,9 @@ func TestNativeAnthropicResponseObservationReachesUsage(t *testing.T) {
+ 			require.Equal(t, 20, result.Usage.InputTokens)
+ 			wantOutput := 10
+ 			if tt.partial {
+-				wantOutput = 0
++				// 流在 message_delta 前中断：保留 message_start 已上报的 output_tokens（夹具为 1），
++				// 而不是记成 0（#7873）。
++				wantOutput = 1
+ 			}
+ 			require.Equal(t, wantOutput, result.Usage.OutputTokens)
+ 			require.Equal(t, tt.disconnect, result.ClientDisconnect)

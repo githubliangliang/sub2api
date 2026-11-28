@@ -44,8 +44,9 @@ const stats = {
 }
 
 describe('UsageStatsCards', () => {
-  it('shows cache token breakdown values', () => {
+  it('teleports the cache token breakdown and opens it on focus', async () => {
     const wrapper = mount(UsageStatsCards, {
+      attachTo: document.body,
       props: {
         stats,
       },
@@ -56,17 +57,22 @@ describe('UsageStatsCards', () => {
       },
     })
 
-    const text = wrapper.text()
-    expect(text).toContain('Cache: 34')
-    expect(text).toContain('Cache Token Breakdown')
-    expect(text).toContain('Cache Creation')
-    expect(text).toContain('12')
-    expect(text).toContain('Cache Read')
-    expect(text).toContain('22')
+    const tooltip = document.body.querySelector<HTMLElement>('[role="tooltip"]')!
+    expect(wrapper.text()).toContain('Cache: 34')
+    expect(wrapper.find('[role="tooltip"]').exists()).toBe(false)
+    await wrapper.get('[tabindex="0"]').trigger('focusin')
+    expect(tooltip.style.display).not.toBe('none')
+    expect(tooltip.textContent).toContain('Cache Token Breakdown')
+    expect(tooltip.textContent).toContain('Cache Creation')
+    expect(tooltip.textContent).toContain('12')
+    expect(tooltip.textContent).toContain('Cache Read')
+    expect(tooltip.textContent).toContain('22')
+    wrapper.unmount()
   })
 
   it('keeps the cache tooltip out of the layout while it is hidden', () => {
     const wrapper = mount(UsageStatsCards, {
+      attachTo: document.body,
       props: {
         stats,
       },
@@ -77,13 +83,9 @@ describe('UsageStatsCards', () => {
       },
     })
 
-    const tooltip = wrapper.findAll('span').find((el) => el.classes().includes('group-hover:block'))
-
-    expect(tooltip).toBeDefined()
-    // `opacity-0` hides the tooltip visually but keeps it in the layout, so its
-    // fixed width still widens the document and causes horizontal scrolling on
-    // narrow screens. `hidden` (display: none) takes it out of the flow.
-    expect(tooltip?.classes()).toContain('hidden')
-    expect(tooltip?.classes()).not.toContain('opacity-0')
+    const tooltip = document.body.querySelector<HTMLElement>('[role="tooltip"]')!
+    expect(tooltip.style.display).toBe('none')
+    wrapper.unmount()
+    expect(document.body.querySelector('[role="tooltip"]')).toBeNull()
   })
 })

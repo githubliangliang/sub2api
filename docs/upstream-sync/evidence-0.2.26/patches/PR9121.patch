@@ -1,0 +1,47 @@
+diff --git a/backend/internal/service/content_moderation_input.go b/backend/internal/service/content_moderation_input.go
+index b52adfaa2..06b8ccc1e 100644
+--- a/backend/internal/service/content_moderation_input.go
++++ b/backend/internal/service/content_moderation_input.go
+@@ -304,6 +304,9 @@ func (collector moderationTextCollector) collectContentValue(value gjson.Result,
+ 		addModerationImage(images, value.Get("image_url.url").String())
+ 		addModerationImage(images, value.Get("image_url").String())
+ 		addModerationImage(images, value.Get("url").String())
++		// Anthropic URL image sources ({"type":"url","url":...}) are forwarded
++		// upstream as-is, so they must be moderated like any other image URL.
++		addModerationImage(images, value.Get("source.url").String())
+ 		addModerationImageData(images, value.Get("source.media_type").String(), value.Get("source.data").String())
+ 		addModerationImageData(images, value.Get("source.mediaType").String(), value.Get("source.data").String())
+ 		addModerationImageData(images, value.Get("media_type").String(), value.Get("data").String())
+diff --git a/backend/internal/service/content_moderation_input_test.go b/backend/internal/service/content_moderation_input_test.go
+index 2ba889052..6ffdf74a1 100644
+--- a/backend/internal/service/content_moderation_input_test.go
++++ b/backend/internal/service/content_moderation_input_test.go
+@@ -192,3 +192,28 @@ func TestExtractContentModerationInput_ResponsesLastIsAssistantSkipped(t *testin
+ 	require.Empty(t, input.Text)
+ 	require.Empty(t, input.Images)
+ }
++
++// Anthropic URL image sources are forwarded upstream unchanged (including to the
++// OpenAI Responses bridge), so moderation must collect them like base64 images.
++func TestExtractContentModerationInput_AnthropicURLImageSources(t *testing.T) {
++	for _, tc := range []struct {
++		name  string
++		url   string
++		image string
++	}{
++		{name: "https", url: "https://example.com/a.png", image: "https://example.com/a.png"},
++		{name: "data_uri", url: "data:image/png;base64,QUJDRA==", image: "data:image/png;base64,QUJDRA=="},
++		{name: "unsupported_scheme", url: "file:///etc/passwd"},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			body := []byte(`{"messages":[{"role":"user","content":[{"type":"text","text":"describe"},{"type":"image","source":{"type":"url","url":"` + tc.url + `"}}]}]}`)
++			input := ExtractContentModerationInput(ContentModerationProtocolAnthropicMessages, body)
++			require.Equal(t, "describe", input.Text)
++			if tc.image == "" {
++				require.Empty(t, input.Images)
++				return
++			}
++			require.Equal(t, []string{tc.image}, input.Images)
++		})
++	}
++}

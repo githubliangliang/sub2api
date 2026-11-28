@@ -4,6 +4,7 @@ package service
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -42,7 +43,14 @@ const bareAntigravity429Body = `{"error":{"code":429,"message":"Resource has bee
 
 func runBare429Loop(t *testing.T, c *gin.Context, account *Account, body string) (cooled bool) {
 	t.Helper()
+	cooled, err := runAntigravity429Loop(c, account, body, 3)
+	require.NoError(t, err)
+	return cooled
+}
+
+func runAntigravity429Loop(c *gin.Context, account *Account, body string, expectedCalls int) (cooled bool, err error) {
 	svc := &AntigravityGatewayService{}
+	upstream := &fixed429Upstream{body: body}
 	result, err := svc.antigravityRetryLoop(antigravityRetryLoopParams{
 		prefix:         "[test]",
 		ctx:            context.Background(),
@@ -51,19 +59,20 @@ func runBare429Loop(t *testing.T, c *gin.Context, account *Account, body string)
 		action:         "streamGenerateContent",
 		body:           []byte(`{"input":"test"}`),
 		c:              c,
-		httpUpstream:   &fixed429Upstream{body: body},
+		httpUpstream:   upstream,
 		requestedModel: "gemini-4-argon-high",
 		handleError: func(ctx context.Context, prefix string, account *Account, statusCode int, headers http.Header, body []byte, requestedModel string, groupID int64, sessionHash string, isStickySession bool) *handleModelRateLimitResult {
 			cooled = true
 			return nil
 		},
 	})
-	require.NoError(t, err)
-	require.NotNil(t, result)
-	require.NotNil(t, result.resp)
-	_ = result.resp.Body.Close()
-	require.Equal(t, http.StatusTooManyRequests, result.resp.StatusCode)
-	return cooled
+	if result != nil && result.resp != nil {
+		_ = result.resp.Body.Close()
+	}
+	if upstream.calls != expectedCalls {
+		return cooled, fmt.Errorf("upstream received %d attempts, want %d", upstream.calls, expectedCalls)
+	}
+	return cooled, err
 }
 
 func setupBare429Test(t *testing.T) {
@@ -118,6 +127,10 @@ func TestAntigravityRetryLoop_429WithResetDelay_CoolsEveryAccount(t *testing.T) 
 	c := newBare429TestContext()
 	body := `{"error":{"code":429,"message":"You have exhausted your capacity on this model. Your quota will reset after 2h.","status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"QUOTA_EXHAUSTED","metadata":{"quotaResetDelay":"2h0m0s"}}]}}`
 
-	require.True(t, runBare429Loop(t, c, bare429Account(13), body))
-	require.True(t, runBare429Loop(t, c, bare429Account(6), body))
+	for i, reply := range []string{body, `{"error":{"code":429,"message":"Quota exhausted","status":"RESOURCE_EXHAUSTED"}}`, body} {
+		cooled, err := runAntigravity429Loop(c, bare429Account(int64(i+1)), reply, 1)
+		_, switched := IsAntigravityAccountSwitchError(err)
+		require.True(t, switched, "%v", err)
+		require.True(t, cooled)
+	}
 }

@@ -1,0 +1,263 @@
+diff --git a/backend/internal/service/openai_gateway_chat_completions_raw.go b/backend/internal/service/openai_gateway_chat_completions_raw.go
+index b94cd845c..ec708af9a 100644
+--- a/backend/internal/service/openai_gateway_chat_completions_raw.go
++++ b/backend/internal/service/openai_gateway_chat_completions_raw.go
+@@ -183,7 +183,7 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletionsWithStartTime(
+ 			return nil, fmt.Errorf("sanitize Grok unsupported fields: %w", err)
+ 		}
+ 	}
+-	upstreamBody = applyOllamaCloudRawChatCompletionsRequest(account, upstreamBody)
++	upstreamBody = applyRawChatCompletionsReasoningCompatRequest(account, upstreamBody)
+ 	upstreamBody = clampOllamaCloudUpstreamMaxTokens(account, upstreamBody)
+ 
+ 	logger.L().Debug("openai chat_completions raw: forwarding without protocol conversion",
+@@ -382,7 +382,7 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
+ 				}
+ 			}
+ 		}
+-		line = applyOllamaCloudRawChatCompletionsSSELine(account, line)
++		line = applyRawChatCompletionsReasoningCompatSSELine(account, line)
+ 		line = stripEmptyChatToolCallIdentityFromSSELine(line)
+ 
+ 		line = s.replaceModelInSSELine(line, upstreamModel, originalModel)
+@@ -549,7 +549,7 @@ func (s *OpenAIGatewayService) bufferRawChatCompletions(
+ 		upstreamRequestID := firstNonEmpty(requestID, resp.Header.Get("xai-request-id"))
+ 		return nil, newGrokMissingUsageFailoverError(c, account, upstreamRequestID)
+ 	}
+-	respBody = applyOllamaCloudRawChatCompletionsResponse(account, respBody)
++	respBody = applyRawChatCompletionsReasoningCompatResponse(account, respBody)
+ 	respBody = s.replaceModelInResponseBody(respBody, upstreamModel, originalModel)
+ 
+ 	if s.responseHeaderFilter != nil {
+diff --git a/backend/internal/service/openai_gateway_ollama_cloud_cc_reasoning.go b/backend/internal/service/openai_gateway_ollama_cloud_cc_reasoning.go
+index d5fecb426..e377a21b9 100644
+--- a/backend/internal/service/openai_gateway_ollama_cloud_cc_reasoning.go
++++ b/backend/internal/service/openai_gateway_ollama_cloud_cc_reasoning.go
+@@ -11,7 +11,14 @@ import (
+ 
+ // Ollama Cloud 的 OpenAI 兼容 /v1/chat/completions 把思维放在 reasoning / thinking，
+ // 而 DeepSeek/OpenAI 客户端只认 reasoning_content。仅在 raw CC 直转路径上做 wire JSON
+-// 双向补齐，不改 CC↔Responses / Anthropic / Grok 桥。
++// 双向补齐，不改 CC↔Responses / Anthropic / Grok 桥。vLLM、SGLang 等自托管上游同样
++// 返回 reasoning，其 OpenAI API Key 账号可通过 OpenAIChatReasoningContentExtraKey 启用
++// 同一套补齐。
++
++// OpenAIChatReasoningContentExtraKey 是账号 extra 中的可选开关，通过 admin 账号更新 API
++// 的 extra 字段设置。为 true 时，OpenAI API Key 账号在 raw CC 直转路径上启用与 Ollama
++// Cloud 相同的 reasoning 字段补齐。
++const OpenAIChatReasoningContentExtraKey = "openai_chat_reasoning_content"
+ 
+ func isOllamaCloudRawChatCompletionsAccount(account *Account) bool {
+ 	if account == nil || account.Platform != PlatformOpenAI || account.Type != AccountTypeAPIKey {
+@@ -47,24 +54,34 @@ func accountHasOllamaCloudUsageExtra(account *Account) bool {
+ 	return false
+ }
+ 
+-// applyOllamaCloudRawChatCompletionsRequest 只做 Ollama Cloud reasoning 归一化；
++// rawChatCompletionsReasoningCompatEnabled 判定 raw CC 直转是否补齐 reasoning 字段：
++// Ollama Cloud 账号默认启用，其余 OpenAI API Key 账号按 OpenAIChatReasoningContentExtraKey 开启。
++func rawChatCompletionsReasoningCompatEnabled(account *Account) bool {
++	if isOllamaCloudRawChatCompletionsAccount(account) {
++		return true
++	}
++	return account != nil && account.Platform == PlatformOpenAI && account.Type == AccountTypeAPIKey &&
++		account.getExtraBool(OpenAIChatReasoningContentExtraKey)
++}
++
++// applyRawChatCompletionsReasoningCompatRequest 只做 reasoning 归一化；
+ // max_tokens clamp 已解耦到独立钩子 clampOllamaCloudUpstreamMaxTokens，由出站方依次调用。
+-func applyOllamaCloudRawChatCompletionsRequest(account *Account, body []byte) []byte {
+-	if !isOllamaCloudRawChatCompletionsAccount(account) || len(body) == 0 {
++func applyRawChatCompletionsReasoningCompatRequest(account *Account, body []byte) []byte {
++	if !rawChatCompletionsReasoningCompatEnabled(account) || len(body) == 0 {
+ 		return body
+ 	}
+ 	return normalizeOllamaCloudChatCompletionsRequest(body)
+ }
+ 
+-func applyOllamaCloudRawChatCompletionsResponse(account *Account, body []byte) []byte {
+-	if !isOllamaCloudRawChatCompletionsAccount(account) || len(body) == 0 {
++func applyRawChatCompletionsReasoningCompatResponse(account *Account, body []byte) []byte {
++	if !rawChatCompletionsReasoningCompatEnabled(account) || len(body) == 0 {
+ 		return body
+ 	}
+ 	return normalizeOllamaCloudChatCompletionsResponseJSON(body)
+ }
+ 
+-func applyOllamaCloudRawChatCompletionsSSELine(account *Account, line string) string {
+-	if !isOllamaCloudRawChatCompletionsAccount(account) || line == "" {
++func applyRawChatCompletionsReasoningCompatSSELine(account *Account, line string) string {
++	if !rawChatCompletionsReasoningCompatEnabled(account) || line == "" {
+ 		return line
+ 	}
+ 	return normalizeOllamaCloudChatCompletionsSSELine(line)
+diff --git a/backend/internal/service/openai_gateway_ollama_cloud_cc_reasoning_test.go b/backend/internal/service/openai_gateway_ollama_cloud_cc_reasoning_test.go
+index ba8bdf714..f04946d43 100644
+--- a/backend/internal/service/openai_gateway_ollama_cloud_cc_reasoning_test.go
++++ b/backend/internal/service/openai_gateway_ollama_cloud_cc_reasoning_test.go
+@@ -152,7 +152,7 @@ func TestNormalizeOllamaCloudChatCompletionsRequest(t *testing.T) {
+ 	require.False(t, gjson.GetBytes(out, "messages.0.reasoning").Exists())
+ }
+ 
+-func TestApplyOllamaCloudRawChatCompletionsLeavesForeignAccountsUnchanged(t *testing.T) {
++func TestApplyRawChatCompletionsReasoningCompatLeavesForeignAccountsUnchanged(t *testing.T) {
+ 	t.Parallel()
+ 
+ 	reqBody := []byte(`{"messages":[{"role":"assistant","reasoning_content":"prev","content":""}]}`)
+@@ -174,9 +174,9 @@ func TestApplyOllamaCloudRawChatCompletionsLeavesForeignAccountsUnchanged(t *tes
+ 	}
+ 
+ 	for _, account := range []*Account{official, opencode} {
+-		require.Equal(t, reqBody, applyOllamaCloudRawChatCompletionsRequest(account, reqBody))
+-		require.Equal(t, respBody, applyOllamaCloudRawChatCompletionsResponse(account, respBody))
+-		require.Equal(t, sseLine, applyOllamaCloudRawChatCompletionsSSELine(account, sseLine))
++		require.Equal(t, reqBody, applyRawChatCompletionsReasoningCompatRequest(account, reqBody))
++		require.Equal(t, respBody, applyRawChatCompletionsReasoningCompatResponse(account, respBody))
++		require.Equal(t, sseLine, applyRawChatCompletionsReasoningCompatSSELine(account, sseLine))
+ 	}
+ }
+ 
+@@ -192,6 +192,57 @@ func TestNormalizeOllamaCloudChatCompletionsSSELine(t *testing.T) {
+ 	require.Equal(t, "data: [DONE]", normalizeOllamaCloudChatCompletionsSSELine("data: [DONE]"))
+ }
+ 
++func selfHostedRawChatCompletionsTestAccount(extra map[string]any) *Account {
++	account := rawChatCompletionsTestAccount()
++	account.Name = "vLLM"
++	account.Credentials["base_url"] = "http://vllm.internal:8000"
++	account.Extra = map[string]any{
++		openai_compat.ExtraKeyResponsesMode: string(openai_compat.ResponsesSupportModeForceChatCompletions),
++	}
++	for key, value := range extra {
++		account.Extra[key] = value
++	}
++	return account
++}
++
++func TestRawChatCompletionsReasoningCompatOptIn(t *testing.T) {
++	t.Parallel()
++
++	reqBody := []byte(`{"messages":[{"role":"assistant","reasoning_content":"prev","content":""}]}`)
++	respBody := []byte(`{"choices":[{"message":{"role":"assistant","reasoning":"abc","content":"done"}}]}`)
++	sseLine := `data: {"choices":[{"delta":{"reasoning":"abc"}}]}`
++
++	t.Run("opted in", func(t *testing.T) {
++		t.Parallel()
++		account := selfHostedRawChatCompletionsTestAccount(map[string]any{OpenAIChatReasoningContentExtraKey: true})
++		require.True(t, rawChatCompletionsReasoningCompatEnabled(account))
++		require.Equal(t, "prev", gjson.GetBytes(applyRawChatCompletionsReasoningCompatRequest(account, reqBody), "messages.0.reasoning").String())
++		resp := applyRawChatCompletionsReasoningCompatResponse(account, respBody)
++		require.Equal(t, "abc", gjson.GetBytes(resp, "choices.0.message.reasoning").String())
++		require.Equal(t, "abc", gjson.GetBytes(resp, "choices.0.message.reasoning_content").String())
++		line := applyRawChatCompletionsReasoningCompatSSELine(account, sseLine)
++		require.Equal(t, "abc", gjson.Get(strings.TrimPrefix(line, "data: "), "choices.0.delta.reasoning_content").String())
++	})
++
++	oauth := selfHostedRawChatCompletionsTestAccount(map[string]any{OpenAIChatReasoningContentExtraKey: true})
++	oauth.Type = AccountTypeOAuth
++	disabled := map[string]*Account{
++		"not opted in":     selfHostedRawChatCompletionsTestAccount(nil),
++		"explicitly false": selfHostedRawChatCompletionsTestAccount(map[string]any{OpenAIChatReasoningContentExtraKey: false}),
++		"string value":     selfHostedRawChatCompletionsTestAccount(map[string]any{OpenAIChatReasoningContentExtraKey: "true"}),
++		"OAuth account":    oauth,
++	}
++	for name, account := range disabled {
++		t.Run(name, func(t *testing.T) {
++			t.Parallel()
++			require.False(t, rawChatCompletionsReasoningCompatEnabled(account))
++			require.Equal(t, reqBody, applyRawChatCompletionsReasoningCompatRequest(account, reqBody))
++			require.Equal(t, respBody, applyRawChatCompletionsReasoningCompatResponse(account, respBody))
++			require.Equal(t, sseLine, applyRawChatCompletionsReasoningCompatSSELine(account, sseLine))
++		})
++	}
++}
++
+ func TestForwardAsRawChatCompletions_OllamaCloudReasoningAliasStreaming(t *testing.T) {
+ 	gin.SetMode(gin.TestMode)
+ 
+@@ -267,3 +318,47 @@ func TestForwardAsRawChatCompletions_OllamaCloudThinkingAliasNonStreaming(t *tes
+ 	require.Equal(t, "final answer", gjson.Get(rec.Body.String(), "choices.0.message.content").String())
+ 	require.Equal(t, int64(4), gjson.Get(rec.Body.String(), "usage.completion_tokens_details.reasoning_tokens").Int())
+ }
++
++func TestForwardAsRawChatCompletions_OptInReasoningContentStreaming(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++
++	body := []byte(`{"model":"deepseek-v4.1-flash","messages":[{"role":"user","content":"hello"}],"stream":true}`)
++	rec := httptest.NewRecorder()
++	c, _ := gin.CreateTestContext(rec)
++	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(body))
++	c.Request.Header.Set("Content-Type", "application/json")
++
++	upstreamBody := strings.Join([]string{
++		`data: {"id":"chatcmpl_vllm","object":"chat.completion.chunk","model":"deepseek-v4.1-flash","choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]}`,
++		"",
++		`data: {"id":"chatcmpl_vllm","object":"chat.completion.chunk","model":"deepseek-v4.1-flash","choices":[{"index":0,"delta":{"reasoning":"abc"},"finish_reason":null}]}`,
++		"",
++		`data: {"id":"chatcmpl_vllm","object":"chat.completion.chunk","model":"deepseek-v4.1-flash","choices":[{"index":0,"delta":{"content":"final answer"},"finish_reason":"stop"}]}`,
++		"",
++		`data: {"id":"chatcmpl_vllm","object":"chat.completion.chunk","model":"deepseek-v4.1-flash","choices":[],"usage":{"prompt_tokens":3,"completion_tokens":5,"total_tokens":8}}`,
++		"",
++		"data: [DONE]",
++		"",
++	}, "\n")
++	upstream := &httpUpstreamRecorder{resp: &http.Response{
++		StatusCode: http.StatusOK,
++		Header:     http.Header{"Content-Type": []string{"text/event-stream"}, "x-request-id": []string{"rid_vllm_reasoning_stream"}},
++		Body:       io.NopCloser(strings.NewReader(upstreamBody)),
++	}}
++
++	svc := &OpenAIGatewayService{
++		cfg:          rawChatCompletionsTestConfig(),
++		httpUpstream: upstream,
++	}
++
++	account := selfHostedRawChatCompletionsTestAccount(map[string]any{OpenAIChatReasoningContentExtraKey: true})
++	result, err := svc.forwardAsRawChatCompletions(context.Background(), c, account, body, "")
++	require.NoError(t, err)
++	require.NotNil(t, result)
++	require.Equal(t, 3, result.Usage.InputTokens)
++	require.Equal(t, 5, result.Usage.OutputTokens)
++	require.Contains(t, rec.Body.String(), `"reasoning":"abc"`)
++	require.Contains(t, rec.Body.String(), `"reasoning_content":"abc"`)
++	require.Contains(t, rec.Body.String(), `"content":"final answer"`)
++	require.Contains(t, rec.Body.String(), "data: [DONE]")
++}
+diff --git a/backend/internal/service/openai_gateway_ollama_cloud_max_tokens_test.go b/backend/internal/service/openai_gateway_ollama_cloud_max_tokens_test.go
+index f818c3797..c7211d396 100644
+--- a/backend/internal/service/openai_gateway_ollama_cloud_max_tokens_test.go
++++ b/backend/internal/service/openai_gateway_ollama_cloud_max_tokens_test.go
+@@ -142,7 +142,7 @@ func TestApplyOllamaCloudRawChatCompletionsRequestClampsMaxTokens(t *testing.T)
+ 
+ 	// Ollama Cloud 账号：reasoning 钩子不再 clamp，字节级原样。
+ 	ollama := ollamaCloudRawChatCompletionsTestAccount()
+-	require.Equal(t, string(body), string(applyOllamaCloudRawChatCompletionsRequest(ollama, body)))
++	require.Equal(t, string(body), string(applyRawChatCompletionsReasoningCompatRequest(ollama, body)))
+ 	// 独立 token 钩子接续 clamp 到既有默认 cap。
+ 	require.JSONEq(t, `{"model":"deepseek-chat","max_tokens":65535}`,
+ 		string(clampOllamaCloudUpstreamMaxTokens(ollama, body)))
+@@ -153,20 +153,20 @@ func TestApplyOllamaCloudRawChatCompletionsRequestClampsMaxTokens(t *testing.T)
+ 	official.Extra = map[string]any{
+ 		openai_compat.ExtraKeyResponsesMode: string(openai_compat.ResponsesSupportModeForceChatCompletions),
+ 	}
+-	require.Equal(t, body, applyOllamaCloudRawChatCompletionsRequest(official, body))
++	require.Equal(t, body, applyRawChatCompletionsReasoningCompatRequest(official, body))
+ 	require.Equal(t, string(body), string(clampOllamaCloudUpstreamMaxTokens(official, body)))
+ 
+ 	// ollama.com 但无 force_chat_completions：reasoning 钩子不生效；独立钩子按
+ 	// DeepSeek 系模型判定仍 clamp（DeepSeek 覆盖不依赖 responses_mode extra）。
+ 	noForce := ollamaCloudRawChatCompletionsTestAccount()
+ 	noForce.Extra = nil
+-	require.Equal(t, body, applyOllamaCloudRawChatCompletionsRequest(noForce, body))
++	require.Equal(t, body, applyRawChatCompletionsReasoningCompatRequest(noForce, body))
+ 	require.JSONEq(t, `{"model":"deepseek-chat","max_tokens":65535}`,
+ 		string(clampOllamaCloudUpstreamMaxTokens(noForce, body)))
+ 
+ 	// 空 body → 原样返回。
+-	require.Equal(t, []byte(nil), applyOllamaCloudRawChatCompletionsRequest(ollama, nil))
+-	require.Equal(t, []byte{}, applyOllamaCloudRawChatCompletionsRequest(ollama, []byte{}))
++	require.Equal(t, []byte(nil), applyRawChatCompletionsReasoningCompatRequest(ollama, nil))
++	require.Equal(t, []byte{}, applyRawChatCompletionsReasoningCompatRequest(ollama, []byte{}))
+ }
+ 
+ // ollamaUpstreamTestAccount 构造挂在实际 ollama.com 上游的 APIKey 账号。平台标签

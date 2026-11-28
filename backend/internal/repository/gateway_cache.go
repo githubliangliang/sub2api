@@ -79,6 +79,36 @@ func (c *gatewayCache) DeleteSessionAccountIDIfMatch(ctx context.Context, groupI
 
 var _ service.StickySessionAccountCompareDeleter = (*gatewayCache)(nil)
 
+var compareAndBindStickySessionScript = redis.NewScript(`
+local current = redis.call('GET', KEYS[1])
+if current == ARGV[1] then
+  return redis.call('PEXPIRE', KEYS[1], ARGV[2])
+end
+if current == false then
+  redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[2])
+  return 1
+end
+for i = 3, #ARGV do
+  if current == ARGV[i] then
+    redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[2])
+    return 1
+  end
+end
+return 0
+`)
+
+func (c *gatewayCache) CompareAndBindSessionAccountID(ctx context.Context, groupID int64, sessionHash string, accountID int64, replaceableAccountIDs []int64, ttl time.Duration) (bool, error) {
+	args := make([]any, 0, 2+len(replaceableAccountIDs))
+	args = append(args, strconv.FormatInt(accountID, 10), ttl.Milliseconds())
+	for _, id := range replaceableAccountIDs {
+		args = append(args, strconv.FormatInt(id, 10))
+	}
+	result, err := compareAndBindStickySessionScript.Run(ctx, c.rdb, []string{buildSessionKey(groupID, sessionHash)}, args...).Int()
+	return result == 1, err
+}
+
+var _ service.StickySessionAccountCompareBinder = (*gatewayCache)(nil)
+
 const (
 	grokVideoPendingBillingPrefix = "grok_video_pending:"
 	grokVideoBilledPrefix         = "grok_video_billed:"

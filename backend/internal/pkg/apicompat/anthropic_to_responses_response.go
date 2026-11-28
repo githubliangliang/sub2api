@@ -156,6 +156,7 @@ func AnthropicToResponsesResponse(resp *AnthropicResponse) *ResponsesResponse {
 		CacheCreationInputTokens:        cacheCreationTokens,
 		CacheCreation:                   resp.Usage.CacheCreation,
 		CacheCreationInputTokensPresent: resp.Usage.HasCacheCreationInputTokens(),
+		OutputTokensDetails:             responsesReasoningTokensDetails(resp.Usage.OutputTokensDetails, resp.Usage.OutputTokens),
 	}
 	if resp.Usage.CacheReadInputTokens > 0 {
 		out.Usage.InputTokensDetails = &ResponsesInputTokensDetails{
@@ -164,6 +165,16 @@ func AnthropicToResponsesResponse(resp *AnthropicResponse) *ResponsesResponse {
 	}
 
 	return out
+}
+
+func responsesReasoningTokensDetails(details *AnthropicOutputTokensDetails, outputTokens int) *ResponsesOutputTokensDetails {
+	if details == nil || details.ThinkingTokens == nil || *details.ThinkingTokens < 0 {
+		return nil
+	}
+	return &ResponsesOutputTokensDetails{
+		ReasoningTokens:        min(*details.ThinkingTokens, max(outputTokens, 0)),
+		reasoningTokensPresent: true,
+	}
 }
 
 // anthropicStopReasonToResponsesStatus maps Anthropic stop_reason to Responses status.
@@ -234,6 +245,7 @@ type AnthropicEventToResponsesState struct {
 	// emitting the OpenAI Responses usage.
 	InputTokens              int
 	OutputTokens             int
+	OutputTokensDetails      *AnthropicOutputTokensDetails
 	CacheReadInputTokens     int
 	CacheCreationInputTokens int
 	CacheCreation            AnthropicCacheCreation
@@ -335,6 +347,12 @@ func anthToResHandleMessageStart(evt *AnthropicStreamEvent, state *AnthropicEven
 		}
 		if evt.Message.Usage.InputTokens > 0 {
 			state.InputTokens = evt.Message.Usage.InputTokens
+		}
+		if evt.Message.Usage.OutputTokens > 0 {
+			state.OutputTokens = evt.Message.Usage.OutputTokens
+		}
+		if details := evt.Message.Usage.OutputTokensDetails; details != nil && details.ThinkingTokens != nil {
+			state.OutputTokensDetails = details
 		}
 		if evt.Message.Usage.CacheReadInputTokens > 0 {
 			state.CacheReadInputTokens = evt.Message.Usage.CacheReadInputTokens
@@ -596,6 +614,9 @@ func anthToResHandleMessageDelta(evt *AnthropicStreamEvent, state *AnthropicEven
 		if evt.Usage.OutputTokens > 0 {
 			state.OutputTokens = evt.Usage.OutputTokens
 		}
+		if details := evt.Usage.OutputTokensDetails; details != nil && details.ThinkingTokens != nil {
+			state.OutputTokensDetails = details
+		}
 		if evt.Usage.InputTokens > 0 {
 			state.InputTokens = evt.Usage.InputTokens
 		}
@@ -737,6 +758,7 @@ func makeResponsesCompletedEvent(
 		TotalTokens:                     totalInputTokens + state.OutputTokens,
 		CacheCreationInputTokens:        state.CacheCreationInputTokens,
 		CacheCreationInputTokensPresent: state.cacheCreationInputTokensPresent,
+		OutputTokensDetails:             responsesReasoningTokensDetails(state.OutputTokensDetails, state.OutputTokens),
 	}
 	if state.CacheCreation.Ephemeral5mInputTokens != nil || state.CacheCreation.Ephemeral1hInputTokens != nil {
 		details := state.CacheCreation

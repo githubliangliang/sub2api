@@ -1,0 +1,48 @@
+//go:build unit
+
+package service
+
+import (
+ "context"
+ "io"
+ "net/http"
+ "strings"
+ "testing"
+
+ "github.com/stretchr/testify/require"
+ "github.com/tidwall/gjson"
+)
+
+func intake026SendAIStudio(t *testing.T, origin string, body []byte) []byte {
+ t.Helper()
+ upstream := &anthropicHTTPUpstreamRecorder{resp: &http.Response{
+  StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{}`)),
+ }}
+ svc := &OpenAIGatewayService{httpUpstream: upstream}
+ account := &Account{ID:26,Platform:PlatformOpenAI,Type:AccountTypeAPIKey,
+  Credentials:map[string]any{"base_url":origin,"api_key":"synthetic-key"}}
+ c,_ := newOpenAITransportErrTestContext()
+ response,err := svc.sendCCUpstreamRequest(context.Background(),c,account,
+  origin+"/chat/completions",body,false,"synthetic-key","","")
+ require.NoError(t,err)
+ require.NoError(t,response.Body.Close())
+ return upstream.lastBody
+}
+
+func TestIntake026AIStudioSignature(t *testing.T) {
+ body:=[]byte(`{"messages":[{"role":"assistant","tool_calls":[{"id":"c","type":"function","function":{"name":"lookup","arguments":"{}"}}]}]}`)
+ actual:=intake026SendAIStudio(t,"https://generativelanguage.googleapis.com/v1beta/openai",body)
+ require.Equal(t,"skip_thought_signature_validator",gjson.GetBytes(actual,"messages.0.tool_calls.0.extra_content.google.thought_signature").String())
+}
+
+func TestIntake026AIStudioExistingSignatureControl(t *testing.T) {
+ body:=[]byte(`{"messages":[{"role":"assistant","tool_calls":[{"id":"c","extra_content":{"google":{"thought_signature":"keep-existing"}},"function":{"name":"lookup","arguments":"{}"}}]}]}`)
+ require.Equal(t,body,intake026SendAIStudio(t,"https://generativelanguage.googleapis.com/v1beta/openai",body))
+}
+
+func TestIntake026AIStudioOtherOriginsControl(t *testing.T) {
+ body:=[]byte(`{"messages":[{"role":"assistant","tool_calls":[{"id":"c","function":{"name":"lookup","arguments":"{}"}}]}]}`)
+ for _,origin:=range []string{"https://api.openai.com/v1","https://generativelanguage.googleapis.com.attacker.test/v1"} {
+  t.Run(origin,func(t *testing.T){ require.Equal(t,body,intake026SendAIStudio(t,origin,body)) })
+ }
+}

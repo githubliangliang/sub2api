@@ -33,6 +33,12 @@ func TestMessagesConvertedEffortPolicyAndFinalValidation(t *testing.T) {
 			{name: "max", model: "gpt-6.1-sol", fields: `,"output_config":{"effort":"max"}`, want: "max"},
 			{name: "Terra none", model: "gpt-6.1-terra", fields: `,"thinking":{"type":"disabled"}`, want: "none"},
 			{name: "Terra max", model: "gpt-6.1-terra", fields: `,"output_config":{"effort":"max"}`, want: "max"},
+			{name: "DeepSeek implicit", model: "deepseek-v4-flash", want: "high"},
+			{name: "DeepSeek empty", model: "deepseek-v4-pro", fields: `,"output_config":{}`, want: "high"},
+			{name: "DeepSeek low", model: "deepseek-v4-flash", fields: `,"output_config":{"effort":"low"}`, want: "low"},
+			{name: "DeepSeek high", model: "deepseek-v4-flash", fields: `,"output_config":{"effort":"high"}`, want: "high"},
+			{name: "DeepSeek max spelling", model: "deepseek-v4-flash", fields: `,"output_config":{"effort":"max"}`, want: "xhigh"},
+			{name: "DeepSeek disabled", model: "deepseek-v4-flash", fields: `,"thinking":{"type":"disabled"}`, want: "none"},
 		} {
 			t.Run(fmt.Sprintf("%s/chat=%t", tc.name, chat), func(t *testing.T) {
 				body := []byte(`{"model":"public","max_tokens":256,"messages":[{"role":"user","content":"hello"}]` + tc.fields + `}`)

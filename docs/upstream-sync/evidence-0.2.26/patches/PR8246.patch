@@ -1,0 +1,75 @@
+diff --git a/backend/internal/pkg/antigravity/request_transformer.go b/backend/internal/pkg/antigravity/request_transformer.go
+index 17a698eff..b026fa7e2 100644
+--- a/backend/internal/pkg/antigravity/request_transformer.go
++++ b/backend/internal/pkg/antigravity/request_transformer.go
+@@ -506,6 +506,7 @@ func buildParts(content json.RawMessage, toolIDToName map[string]string, allowDu
+ 	}
+ 
+ 	var toolMediaParts []GeminiPart
++	var toolResults []GeminiPart
+ 	for _, block := range blocks {
+ 		switch block.Type {
+ 		case "text":
+@@ -596,13 +597,14 @@ func buildParts(content json.RawMessage, toolIDToName map[string]string, allowDu
+ 			} else {
+ 				toolMediaParts = append(toolMediaParts, media...)
+ 			}
+-			parts = append(parts, GeminiPart{FunctionResponse: response})
++			toolResults = append(toolResults, GeminiPart{FunctionResponse: response})
+ 		}
+ 	}
+ 
+ 	parts = append(parts, toolMediaParts...)
+ 
+-	return parts, strippedThinking, nil
++	// Interleaved notices must not split a parallel tool-result batch.
++	return append(toolResults, parts...), strippedThinking, nil
+ }
+ 
+ // parseToolResultContent 解析 tool_result 的 content
+diff --git a/backend/internal/pkg/antigravity/request_transformer_test.go b/backend/internal/pkg/antigravity/request_transformer_test.go
+index 66bbe6837..07b5762fc 100644
+--- a/backend/internal/pkg/antigravity/request_transformer_test.go
++++ b/backend/internal/pkg/antigravity/request_transformer_test.go
+@@ -2,6 +2,7 @@ package antigravity
+ 
+ import (
+ 	"encoding/json"
++	"fmt"
+ 	"strings"
+ 	"testing"
+ 
+@@ -755,3 +756,33 @@ func TestTransformClaudeToGemini_ToolResultImagesReachUpstream(t *testing.T) {
+ 	require.Equal(t, "image/jpeg", userParts[3].InlineData.MimeType)
+ 	require.Equal(t, "d29ybGQ=", userParts[3].InlineData.Data)
+ }
++
++func TestBuildParts_ParallelResultsWithInterleavedNotice(t *testing.T) {
++	for _, multimodal := range []bool{false, true} {
++		t.Run(fmt.Sprintf("multimodal=%t", multimodal), func(t *testing.T) {
++			content := json.RawMessage(`[
++				{"type":"tool_result","tool_use_id":"image-1","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"aGVsbG8="}}]},
++				{"type":"text","text":"Keep this notice."},
++				{"type":"tool_result","tool_use_id":"image-2","content":[{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"JVBERi0="}}]}
++			]`)
++			parts, stripped, err := buildParts(content, map[string]string{"image-1": "Read", "image-2": "Read"}, true, multimodal)
++			require.NoError(t, err)
++			require.False(t, stripped)
++			for i, id := range []string{"image-1", "image-2"} {
++				require.NotNil(t, parts[i].FunctionResponse)
++				require.Equal(t, id, parts[i].FunctionResponse.ID)
++			}
++			require.Equal(t, "Keep this notice.", parts[2].Text)
++			if multimodal {
++				require.Len(t, parts, 3)
++				require.Equal(t, "aGVsbG8=", parts[0].FunctionResponse.Parts[0].InlineData.Data)
++				require.Equal(t, "JVBERi0=", parts[1].FunctionResponse.Parts[0].InlineData.Data)
++			} else {
++				require.Len(t, parts, 5)
++				require.Equal(t, "aGVsbG8=", parts[3].InlineData.Data)
++				require.Equal(t, "application/pdf", parts[4].InlineData.MimeType)
++				require.Equal(t, "JVBERi0=", parts[4].InlineData.Data)
++			}
++		})
++	}
++}

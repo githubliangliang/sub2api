@@ -1,0 +1,54 @@
+diff --git a/backend/internal/config/config.go b/backend/internal/config/config.go
+index 3e264053d..6dad5c972 100644
+--- a/backend/internal/config/config.go
++++ b/backend/internal/config/config.go
+@@ -1193,6 +1193,8 @@ type GatewayConfig struct {
+ 	// Gemini 同账号重试次数（429/5xx 等可重试错误在换号前对同一账号的重发次数，不含首次请求）
+ 	MaxSameAccountRetriesGemini int `mapstructure:"max_same_account_retries_gemini"`
+ 
++	// Let the upstream decide whether to stream thought summaries on Antigravity Gemini compatibility requests.
++	AntigravityGeminiOmitIncludeThoughts bool `mapstructure:"antigravity_gemini_omit_include_thoughts"`
+ 	// Antigravity 429 fallback 限流时间（分钟），解析重置时间失败时使用
+ 	AntigravityFallbackCooldownMinutes int `mapstructure:"antigravity_fallback_cooldown_minutes"`
+ 
+@@ -2621,6 +2623,7 @@ func setDefaults() {
+ 	viper.SetDefault("gateway.image_concurrency.overflow_mode", ImageConcurrencyOverflowModeReject)
+ 	viper.SetDefault("gateway.image_concurrency.wait_timeout_seconds", 30)
+ 	viper.SetDefault("gateway.image_concurrency.max_waiting_requests", 100)
++	viper.SetDefault("gateway.antigravity_gemini_omit_include_thoughts", false)
+ 	viper.SetDefault("gateway.antigravity_fallback_cooldown_minutes", 1)
+ 	viper.SetDefault("gateway.antigravity_extra_retries", 10)
+ 	viper.SetDefault("gateway.max_body_size", int64(256*1024*1024))
+diff --git a/backend/internal/service/antigravity_gateway_compat.go b/backend/internal/service/antigravity_gateway_compat.go
+index 639edef8b..7d6c2c49b 100644
+--- a/backend/internal/service/antigravity_gateway_compat.go
++++ b/backend/internal/service/antigravity_gateway_compat.go
+@@ -322,7 +322,11 @@ func (s *AntigravityGatewayService) buildAntigravityCompatGeminiBody(
+ 			return nil, err
+ 		}
+ 		body = ensureGeminiFunctionCallThoughtSignatures(body)
+-		body = applyGeminiCompatThinkingConfig(body, claudeBody, mappedModel, claudeRequest != nil && claudeRequest.Stream)
++		includeThoughts := claudeRequest != nil && claudeRequest.Stream
++		if s.settingService != nil && s.settingService.cfg != nil && s.settingService.cfg.Gateway.AntigravityGeminiOmitIncludeThoughts {
++			includeThoughts = false
++		}
++		body = applyGeminiCompatThinkingConfig(body, claudeBody, mappedModel, includeThoughts)
+ 		body, err = injectIdentityPatchToGeminiRequest(body)
+ 		if err != nil {
+ 			return nil, err
+diff --git a/deploy/config.example.yaml b/deploy/config.example.yaml
+index 113bd35de..66cac1278 100644
+--- a/deploy/config.example.yaml
++++ b/deploy/config.example.yaml
+@@ -523,6 +523,11 @@ gateway:
+   # Concurrency slot expiration time (minutes)
+   # 并发槽位过期时间（分钟）
+   concurrency_slot_ttl_minutes: 30
++  # On Antigravity Gemini Chat Completions and Responses streams, let the upstream decide
++  # whether to return thought summaries. Long silent thinking periods may hit the stream timeout.
++  # 让上游决定是否返回思考摘要。长时间没有数据的思考阶段可能触发流超时。
++  # Env: GATEWAY_ANTIGRAVITY_GEMINI_OMIT_INCLUDE_THOUGHTS
++  antigravity_gemini_omit_include_thoughts: false
+   # Stream data interval timeout (seconds), 0=disable
+   # 流数据间隔超时（秒），0=禁用
+   stream_data_interval_timeout: 180

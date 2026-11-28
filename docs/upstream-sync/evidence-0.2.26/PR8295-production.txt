@@ -1,0 +1,120 @@
+diff --git a/backend/internal/handler/openai_gateway_handler.go b/backend/internal/handler/openai_gateway_handler.go
+index 68a2f51ab..0e8c94b9f 100644
+--- a/backend/internal/handler/openai_gateway_handler.go
++++ b/backend/internal/handler/openai_gateway_handler.go
+@@ -3640,6 +3640,12 @@ func (h *OpenAIGatewayHandler) handleFailoverExhausted(c *gin.Context, failoverE
+ 		h.handleFailoverExhaustedSimple(c, http.StatusBadGateway, streamStarted)
+ 		return
+ 	}
++	if failoverErr.Reason == service.OpenAIResponsesToolsUnsupportedReason {
++		// No upstream request was sent for this local capability mismatch. Keep
++		// the original client error without attributing it to upstream health.
++		h.handleStreamingAwareError(c, failoverErr.ClientStatusCode, "invalid_request_error", failoverErr.ClientMessage, streamStarted)
++		return
++	}
+ 	copyFailoverRetryAfter(c, failoverErr.ResponseHeaders)
+ 	if failoverErr.IsOpenAIRequestBodyTooLarge() {
+ 		// An operator-configured passthrough rule wins over the built-in body
+diff --git a/backend/internal/service/gateway_service.go b/backend/internal/service/gateway_service.go
+index 4a677a23f..425845b60 100644
+--- a/backend/internal/service/gateway_service.go
++++ b/backend/internal/service/gateway_service.go
+@@ -758,8 +758,9 @@ func (r *ForwardResult) upstreamPriceFactor() float64 {
+ type GatewayFailureStage string
+ 
+ const (
+-	GatewayFailureStageInference   GatewayFailureStage = "inference"
+-	GatewayFailureStageAccountAuth GatewayFailureStage = "account_auth"
++	GatewayFailureStageInference            GatewayFailureStage = "inference"
++	GatewayFailureStageAccountAuth          GatewayFailureStage = "account_auth"
++	GatewayFailureStageRequestCompatibility GatewayFailureStage = "request_compatibility"
+ )
+ 
+ // GatewayFailureScope identifies whether selecting another account can help.
+@@ -811,6 +812,9 @@ func (e *UpstreamFailoverError) Error() string {
+ 	if e != nil && e.Stage == GatewayFailureStageAccountAuth {
+ 		return fmt.Sprintf("credential failure: %s (failover)", e.Reason)
+ 	}
++	if e != nil && e.Stage == GatewayFailureStageRequestCompatibility {
++		return fmt.Sprintf("request compatibility failure: %s (failover)", e.Reason)
++	}
+ 	return fmt.Sprintf("upstream error: %d (failover)", e.StatusCode)
+ }
+ 
+@@ -823,10 +827,10 @@ func (e *UpstreamFailoverError) IsCredentialFailure() bool {
+ }
+ 
+ // ShouldReportAccountScheduleFailure prevents provider- and request-scoped
+-// credential failures from being misattributed to the selected account. Legacy
+-// and inference failures retain their existing scheduler-health behavior.
++// credential failures and local request incompatibility from being misattributed
++// to account health. Legacy and inference failures retain their existing behavior.
+ func (e *UpstreamFailoverError) ShouldReportAccountScheduleFailure() bool {
+-	if e == nil {
++	if e == nil || e.Stage == GatewayFailureStageRequestCompatibility {
+ 		return false
+ 	}
+ 	return !e.IsCredentialFailure() || e.Scope == GatewayFailureScopeAccount
+diff --git a/backend/internal/service/openai_gateway_responses_chat_fallback.go b/backend/internal/service/openai_gateway_responses_chat_fallback.go
+index fa9f249e8..ea34ced60 100644
+--- a/backend/internal/service/openai_gateway_responses_chat_fallback.go
++++ b/backend/internal/service/openai_gateway_responses_chat_fallback.go
+@@ -22,6 +22,8 @@ import (
+ 	"go.uber.org/zap"
+ )
+ 
++const OpenAIResponsesToolsUnsupportedReason GatewayFailureReason = "openai_responses_tools_unsupported"
++
+ // forwardResponsesViaRawChatCompletions serves /v1/responses clients through an
+ // upstream that only supports /v1/chat/completions.
+ func (s *OpenAIGatewayService) forwardResponsesViaRawChatCompletions(
+@@ -52,6 +54,31 @@ func (s *OpenAIGatewayService) forwardResponsesViaRawChatCompletions(
+ 		writeOpenAIResponsesFallbackError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
+ 		return nil, fmt.Errorf("resolve responses tools: %w", err)
+ 	}
++	billingModel := resolveOpenAIForwardModel(account, originalModel, "")
++	upstreamModel := normalizeOpenAIModelForUpstream(account, billingModel)
++	if err := validateGPT61CompatRequest(body, upstreamModel); err != nil {
++		writeOpenAIResponsesFallbackError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
++		return nil, err
++	}
++	if openai.RequiresResponsesForToolCalls(upstreamModel) && len(effectiveTools) > 0 {
++		err := fmt.Errorf("%s requires Responses for tool calls; this account only supports Chat Completions", normalizeKnownOpenAICodexModel(upstreamModel))
++		// A managed gateway can select another account. Do not commit an error or
++		// attempt a lossy Chat conversion before the existing failover loop runs.
++		// Direct/single-account callers have no selector and keep their JSON 400.
++		if s.accountRepo != nil {
++			return nil, &UpstreamFailoverError{
++				StatusCode:        http.StatusBadRequest,
++				Stage:             GatewayFailureStageRequestCompatibility,
++				Scope:             GatewayFailureScopeRequest,
++				Reason:            OpenAIResponsesToolsUnsupportedReason,
++				NextAccountAction: NextAccountRetry,
++				ClientStatusCode:  http.StatusBadRequest,
++				ClientMessage:     err.Error(),
++			}
++		}
++		writeOpenAIResponsesFallbackError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
++		return nil, err
++	}
+ 	customTools := apicompat.CustomToolNames(effectiveTools)
+ 	functionTools := apicompat.FunctionToolNames(effectiveTools)
+ 	toolSearch := apicompat.HasToolSearchTool(effectiveTools)
+@@ -69,17 +96,6 @@ func (s *OpenAIGatewayService) forwardResponsesViaRawChatCompletions(
+ 		return nil, fmt.Errorf("convert responses to chat completions: %w", err)
+ 	}
+ 
+-	billingModel := resolveOpenAIForwardModel(account, originalModel, "")
+-	upstreamModel := normalizeOpenAIModelForUpstream(account, billingModel)
+-	if err := validateGPT61CompatRequest(body, upstreamModel); err != nil {
+-		writeOpenAIResponsesFallbackError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
+-		return nil, err
+-	}
+-	if openai.RequiresResponsesForToolCalls(upstreamModel) && len(effectiveTools) > 0 {
+-		err := fmt.Errorf("%s requires Responses for tool calls; this account only supports Chat Completions", normalizeKnownOpenAICodexModel(upstreamModel))
+-		writeOpenAIResponsesFallbackError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
+-		return nil, err
+-	}
+ 	reasoningEffort := extractOpenAIReasoningEffortFromBody(body, upstreamModel, billingModel, originalModel)
+ 	// 国产模型默认 effort 补充：需要 mappedModel 判定，推迟到 billingModel 算出之后。
+ 	reasoningEffort = ApplyThinkingEnabledFallback(reasoningEffort, body, billingModel)

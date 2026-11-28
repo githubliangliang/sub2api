@@ -36,13 +36,13 @@ func TestParseSSEUsage_MessageStart(t *testing.T) {
 	svc := newMinimalGatewayService()
 	usage := &ClaudeUsage{}
 
-	data := `{"type":"message_start","message":{"usage":{"input_tokens":100,"cache_creation_input_tokens":50,"cache_read_input_tokens":200}}}`
+	data := `{"type":"message_start","message":{"usage":{"input_tokens":100,"output_tokens":7,"cache_creation_input_tokens":50,"cache_read_input_tokens":200}}}`
 	svc.parseSSEUsage(data, usage)
 
 	require.Equal(t, 100, usage.InputTokens)
 	require.Equal(t, 50, usage.CacheCreationInputTokens)
 	require.Equal(t, 200, usage.CacheReadInputTokens)
-	require.Equal(t, 0, usage.OutputTokens, "message_start 不应设置 output_tokens")
+	require.Equal(t, 7, usage.OutputTokens)
 }
 
 func TestParseSSEUsage_MessageDelta(t *testing.T) {

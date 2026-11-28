@@ -166,4 +166,17 @@ describe('UsageProgressBar', () => {
     expect(wrapper.get('.h-1\\.5 > div').attributes('style')).toContain('width: 100%')
     expect(wrapper.get('.h-1\\.5 > div').classes()).toContain('bg-red-500')
   })
+
+  it.each([
+    [0, '0%'], [0.001, '<0.01%'], [0.1234, '0.12%'],
+    [99.978, '99.98%'], [99.999, '<100%'], [100, '100%']
+  ])('preserves precision for account utilization %s', (utilization, percent) => {
+    const wrapper = mount(UsageProgressBar, {
+      props: { label: 'Gemini 3 Pro', utilization, precisePercent: true, color: 'indigo' }
+    })
+    expect(wrapper.get('.h-1\\.5 + span').text()).toBe(percent)
+    expect(wrapper.get('.h-1\\.5 > div').attributes('style')).toContain(`width: ${utilization}%`)
+    expect(wrapper.get('.gap-1 > span').classes()).toContain('min-w-[32px]')
+    wrapper.unmount()
+  })
 })

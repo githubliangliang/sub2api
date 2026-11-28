@@ -1,0 +1,91 @@
+diff --git a/backend/internal/service/composite_platform.go b/backend/internal/service/composite_platform.go
+index 5b65a3604..8e6df99da 100644
+--- a/backend/internal/service/composite_platform.go
++++ b/backend/internal/service/composite_platform.go
+@@ -187,6 +187,7 @@ func DetectModelPlatform(model string) (string, bool) {
+ 		return PlatformGrok, true
+ 	case normalized == "k3",
+ 		normalized == "k3-256k",
++		isKimiK31Model(normalized),
+ 		strings.HasPrefix(normalized, "kimi-"),
+ 		strings.HasPrefix(normalized, "moonshot-"):
+ 		return PlatformKimi, true
+diff --git a/backend/internal/service/openai_codex_models_service.go b/backend/internal/service/openai_codex_models_service.go
+index a507b62d8..d557500d0 100644
+--- a/backend/internal/service/openai_codex_models_service.go
++++ b/backend/internal/service/openai_codex_models_service.go
+@@ -455,6 +455,18 @@ func newConfiguredCodexModelDescriptor(modelID string) configuredCodexModelDescr
+ 		InputModalities:                   []string{"text"},
+ 	}
+ 
++	// K3.1 Pro requires thinking; the generic "none" default is rejected upstream.
++	// Source: https://www.kimi.com/code/docs/kimi-code/models.html
++	if isKimiK31Model(modelID) {
++		defaultReasoningLevel := "high"
++		descriptor.DefaultReasoningLevel = &defaultReasoningLevel
++		descriptor.SupportedReasoningLevels = []configuredCodexReasoningLevel{
++			{Effort: "low", Description: configuredCodexReasoningLevelDescription("low")},
++			{Effort: "high", Description: configuredCodexReasoningLevelDescription("high")},
++			{Effort: "max", Description: configuredCodexReasoningLevelDescription("max")},
++		}
++	}
++
+ 	if isDeepSeekCodexModel(modelID) {
+ 		defaultReasoningLevel := deepSeekDefaultReasoningEffort
+ 		descriptor.DisplayName = deepSeekCodexDisplayName(modelID)
+diff --git a/backend/internal/service/openai_gateway_request_body.go b/backend/internal/service/openai_gateway_request_body.go
+index 951c4f55a..6267c405c 100644
+--- a/backend/internal/service/openai_gateway_request_body.go
++++ b/backend/internal/service/openai_gateway_request_body.go
+@@ -2868,7 +2868,7 @@ func supportsOpenAIReasoningEffortMax(model string) bool {
+ 		return true
+ 	case strings.HasPrefix(normalized, "kimi-"), strings.HasPrefix(normalized, "moonshot-"):
+ 		return true
+-	case normalized == "k3" || strings.HasPrefix(normalized, "k3-"):
++	case normalized == "k3" || strings.HasPrefix(normalized, "k3-") || isKimiK31Model(normalized):
+ 		return true
+ 	default:
+ 		return false
+diff --git a/backend/internal/service/openai_model_mapping.go b/backend/internal/service/openai_model_mapping.go
+index a590c76a8..0c0ff9e74 100644
+--- a/backend/internal/service/openai_model_mapping.go
++++ b/backend/internal/service/openai_model_mapping.go
+@@ -59,6 +59,17 @@ var openAIOAuthForeignModelPrefixes = []string{
+ 	"yi-",
+ }
+ 
++// isKimiK31Model matches only the official K3.1 Pro model IDs, including
++// provider-qualified names. Unknown aliases keep their existing behavior.
++func isKimiK31Model(model string) bool {
++	switch strings.ToLower(lastOpenAIModelSegment(model)) {
++	case "k3.1-pro", "k3.1-pro-highspeed":
++		return true
++	default:
++		return false
++	}
++}
++
+ // isOpenAIOAuthServableModel 判断「空 model_mapping 的 OpenAI OAuth 账号」能否
+ // 服务请求模型。空映射默认仍是「允许」，仅排除明确属于其他厂商家族的模型
+ // （deepseek-*/glm-*、以及 Kimi Code 官方 bare ID k3 / k3-256k 等）——这类
+@@ -72,7 +83,7 @@ func isOpenAIOAuthServableModel(requestedModel string) bool {
+ 		return true // 空模型交由上层必填校验处理
+ 	}
+ 	// Kimi Code 官方 bare model ID：无厂商前缀，prefix 黑名单挡不住。
+-	if model == "k3" || model == "k3-256k" {
++	if model == "k3" || model == "k3-256k" || isKimiK31Model(model) {
+ 		return false
+ 	}
+ 	for _, prefix := range openAIOAuthForeignModelPrefixes {
+diff --git a/frontend/src/composables/useModelWhitelist.ts b/frontend/src/composables/useModelWhitelist.ts
+index 2237179e3..57e9524ad 100644
+--- a/frontend/src/composables/useModelWhitelist.ts
++++ b/frontend/src/composables/useModelWhitelist.ts
+@@ -237,6 +237,7 @@ const yiModels = [
+ 
+ // Moonshot/Kimi
+ const moonshotModels = [
++  'k3.1-pro', 'k3.1-pro-highspeed',
+   'moonshot-v1-8k', 'moonshot-v1-32k', 'moonshot-v1-128k',
+   'kimi-latest',
+   'kimi-for-coding',

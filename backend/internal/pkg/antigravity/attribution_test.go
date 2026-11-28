@@ -125,6 +125,21 @@ func TestNeutralizeClaudeIdentity(t *testing.T) {
 			text: "\n  You are a Claude agent, built on Anthropic's Claude Agent SDK.\nRest.",
 			want: "You are an AI agent.\nRest.",
 		},
+		{
+			name: "versionless Codex opener",
+			text: "You are Codex, a coding agent.\n  Keep these instructions.",
+			want: "You are an AI agent.\n  Keep these instructions.",
+		},
+		{
+			name: "versionless opener quoted in body",
+			text: "Example:\nYou are Codex, a coding agent.",
+			want: "Example:\nYou are Codex, a coding agent.",
+		},
+		{
+			name: "longer opening sentence",
+			text: "You are Codex, a coding agent helping with these tests.",
+			want: "You are Codex, a coding agent helping with these tests.",
+		},
 		// User instructions that merely mention the vendor must stay untouched:
 		// they are content, not a client identity declaration.
 		{

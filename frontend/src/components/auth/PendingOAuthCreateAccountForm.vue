@@ -34,12 +34,14 @@
         @error="onTurnstileError"
       />
     </div>
-    <div v-if="emailVerifyEnabled" class="flex gap-3">
+    <div class="flex gap-3">
       <input
         v-model="verifyCode"
         :data-testid="`${testIdPrefix}-create-account-verify-code`"
         type="text"
         inputmode="numeric"
+        autocomplete="one-time-code"
+        :aria-label="t('auth.verificationCode')"
         maxlength="6"
         class="input min-w-0 flex-1"
         placeholder="123456"
@@ -49,7 +51,7 @@
         :data-testid="`${testIdPrefix}-create-account-send-code`"
         type="button"
         class="btn btn-secondary shrink-0"
-        :disabled="isSubmitting || isSendingCode || countdown > 0 || !email.trim() || (turnstileEnabled && !turnstileToken)"
+        :disabled="isSubmitting || isSendingCode || verifyingAction || countdown > 0 || !email.trim() || (turnstileEnabled && !turnstileToken)"
         @click="handleSendCode"
       >
         {{
@@ -61,10 +63,10 @@
         }}
       </button>
     </div>
-    <p v-if="emailVerifyEnabled && sendCodeSuccess" class="text-sm text-green-600 dark:text-green-400">
+    <p v-if="sendCodeSuccess" class="text-sm text-green-600 dark:text-green-400">
       {{ t('auth.codeSentSuccess') }}
     </p>
-    <p v-else-if="emailVerifyEnabled" class="text-xs text-gray-500 dark:text-dark-400">
+    <p v-else class="text-xs text-gray-500 dark:text-dark-400">
       {{ t('auth.verificationCodeHint') }}
     </p>
     <input
@@ -80,7 +82,7 @@
       :data-testid="`${testIdPrefix}-create-account-submit`"
       type="button"
       class="btn btn-primary w-full"
-      :disabled="isSubmitting || !email.trim() || password.length < 6 || (invitationCodeEnabled && !invitationCode.trim()) || (turnstileEnabled && !turnstileToken)"
+      :disabled="isSubmitting || isSendingCode || verifyingAction || !email.trim() || password.length < 6 || (invitationCodeEnabled && !invitationCode.trim()) || (turnstileEnabled && !turnstileToken)"
       @click="handleSubmit"
     >
       {{ isSubmitting ? t('common.processing') : t('auth.createAccount') }}
@@ -137,7 +139,7 @@ const sendCodeError = ref('')
 const sendCodeSuccess = ref(false)
 const countdown = ref(0)
 const invitationCodeEnabled = ref(false)
-const emailVerifyEnabled = ref(true)
+const verifyingAction = ref(false)
 const turnstileEnabled = ref(false)
 const turnstileSiteKey = ref('')
 const tencentCaptchaEnabled = ref(false)
@@ -234,18 +236,21 @@ function resetTurnstile() {
 }
 
 function onTurnstileVerify(token: string, randstr = '') {
+  if (disposed) return
   turnstileToken.value = token
   tencentCaptchaRandstr.value = randstr
   sendCodeError.value = ''
 }
 
 function onTurnstileExpire() {
+  if (disposed) return
   turnstileToken.value = ''
   tencentCaptchaRandstr.value = ''
   sendCodeError.value = t('auth.turnstileExpired')
 }
 
 function onTurnstileError() {
+  if (disposed) return
   turnstileToken.value = ''
   tencentCaptchaRandstr.value = ''
   sendCodeError.value = t('auth.turnstileFailed')
@@ -254,15 +259,20 @@ function onTurnstileError() {
 async function acquireActionProof(): Promise<boolean> {
   if (!actionCaptchaEnabled.value) return true
 
-  const proof = await turnstileRef.value?.verifyAction()
-  if (!proof) return false
-
-  turnstileToken.value = proof.token
-  tencentCaptchaRandstr.value = proof.randstr
-  return true
+  verifyingAction.value = true
+  try {
+    const proof = await turnstileRef.value?.verifyAction()
+    if (!proof || disposed) return false
+    turnstileToken.value = proof.token
+    tencentCaptchaRandstr.value = proof.randstr
+    return true
+  } finally {
+    if (!disposed) verifyingAction.value = false
+  }
 }
 
 async function handleSendCode() {
+  if (disposed || props.isSubmitting || isSendingCode.value || verifyingAction.value || countdown.value > 0) return
   const trimmedEmail = email.value.trim()
   if (!trimmedEmail) {
     return
@@ -273,15 +283,12 @@ async function handleSendCode() {
     return
   }
 
-  if (!(await acquireActionProof())) {
-    return
-  }
-
   isSendingCode.value = true
   sendCodeError.value = ''
   sendCodeSuccess.value = false
 
   try {
+    if (!(await acquireActionProof()) || disposed || trimmedEmail !== email.value.trim()) return
     const response = await sendPendingOAuthVerifyCode({
       email: trimmedEmail,
       turnstile_token:
@@ -289,22 +296,23 @@ async function handleSendCode() {
       tencent_captcha_ticket: tencentCaptchaEnabled.value ? turnstileToken.value : undefined,
       tencent_captcha_randstr: tencentCaptchaEnabled.value ? tencentCaptchaRandstr.value : undefined
     })
-    if (disposed) return
+    if (disposed || trimmedEmail !== email.value.trim()) return
     sendCodeSuccess.value = true
     startCountdown(response.countdown)
   } catch (error: unknown) {
-    sendCodeError.value = getRequestErrorMessage(error, t('auth.sendCodeFailed'))
+    if (!disposed) sendCodeError.value = getRequestErrorMessage(error, t('auth.sendCodeFailed'))
   } finally {
-    if (captchaEnabled.value) {
-      resetTurnstile()
+    if (!disposed) {
+      if (captchaEnabled.value) resetTurnstile()
+      isSendingCode.value = false
     }
-    isSendingCode.value = false
   }
 }
 
 async function handleSubmit() {
+  if (disposed || props.isSubmitting || isSendingCode.value || verifyingAction.value) return
   const trimmedEmail = email.value.trim()
-  if (!trimmedEmail || password.value.length < 6) {
+  if (!trimmedEmail || password.value.length < 6 || (invitationCodeEnabled.value && !invitationCode.value.trim())) {
     return
   }
 
@@ -316,14 +324,14 @@ async function handleSubmit() {
     return
   }
 
-  if (!(await acquireActionProof())) {
+  if (!(await acquireActionProof()) || disposed || trimmedEmail !== email.value.trim()) {
     return
   }
 
   emit('submit', {
     email: trimmedEmail,
     password: password.value,
-    verifyCode: emailVerifyEnabled.value ? verifyCode.value.trim() : '',
+    verifyCode: verifyCode.value.trim(),
     ...((turnstileEnabled.value || aliyunCaptchaEnabled.value) && turnstileToken.value
       ? { turnstileToken: turnstileToken.value }
       : {}),
@@ -342,14 +350,16 @@ async function handleSubmit() {
 }
 
 function emitSwitchToBind() {
+  disposed = true
+  clearCountdown()
   emit('switchToBind', email.value.trim())
 }
 
 onMounted(async () => {
   try {
     const settings = await getPublicSettings()
+    if (disposed) return
     invitationCodeEnabled.value = settings.invitation_code_enabled === true
-    emailVerifyEnabled.value = settings.email_verify_enabled !== false
     turnstileEnabled.value = settings.turnstile_enabled === true
     turnstileSiteKey.value = settings.turnstile_site_key || ''
     tencentCaptchaEnabled.value = settings.tencent_captcha_enabled === true
@@ -360,8 +370,8 @@ onMounted(async () => {
     aliyunCaptchaPrefix.value = settings.aliyun_captcha_prefix || ''
     aliyunCaptchaRegion.value = settings.aliyun_captcha_region || 'cn'
   } catch {
+    if (disposed) return
     invitationCodeEnabled.value = false
-    emailVerifyEnabled.value = true
     turnstileEnabled.value = false
     turnstileSiteKey.value = ''
     tencentCaptchaEnabled.value = false

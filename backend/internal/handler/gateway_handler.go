@@ -620,6 +620,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 	// 受限的账号被失败请求的 session hash 卡满整个空闲窗口，后续新会话全部被拒。
 	// 成功请求保持既有空闲超时语义（会话按最后活动时间过期）。
 	sessionSlotAccounts := make(map[int64]*service.Account)
+	profitBoundAccounts := make(map[int64][]int64)
 	upstreamServedSession := false
 	defer func() {
 		if upstreamServedSession {
@@ -801,8 +802,13 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			// 等待路径保持既有 eager 绑定（无门时 helper 直接绑定）；调度器已
 			// 抢槽的直达路径无门时由选号内部绑定，这里只在门下补准入后绑定。
 			if selection.ProfitGateActive() || !selection.Acquired {
-				if err := h.gatewayService.BindStickySessionAfterProfitAdmission(admissionCtx, currentAPIKey.GroupID, sessionKey, account.ID); err != nil {
+				bound, err := h.gatewayService.BindAdmittedStickySession(admissionCtx, currentAPIKey.GroupID, sessionKey, account.ID)
+				if err != nil {
 					reqLog.Warn("gateway.bind_sticky_session_after_profit_admission_failed", zap.Int64("account_id", account.ID), zap.Error(err))
+				}
+				if bound {
+					groupID := derefGroupID(currentAPIKey.GroupID)
+					profitBoundAccounts[groupID] = append(profitBoundAccounts[groupID], account.ID)
 				}
 			}
 			// 账号槽位/等待计数需要在超时或断开时安全回收
@@ -1102,7 +1108,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			//   下次请求粘性账号恢复后仍可命中
 			if sessionKey != "" && (sessionBoundAccountID == 0 || sessionBoundAccountID == account.ID) {
 				bindCtx, cancelBind := context.WithTimeout(context.WithoutCancel(c.Request.Context()), 5*time.Second)
-				if err := h.gatewayService.BindStickySession(bindCtx, currentAPIKey.GroupID, sessionKey, account.ID); err != nil {
+				if err := h.gatewayService.CompleteStickySession(bindCtx, currentAPIKey.GroupID, sessionKey, account.ID, profitBoundAccounts[derefGroupID(currentAPIKey.GroupID)]); err != nil {
 					reqLog.Warn("gateway.bind_sticky_session_failed", zap.Int64("account_id", account.ID), zap.Error(err))
 				}
 				cancelBind()

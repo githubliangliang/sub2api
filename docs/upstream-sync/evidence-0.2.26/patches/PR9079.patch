@@ -1,0 +1,103 @@
+diff --git a/backend/internal/pkg/antigravity/attribution_test.go b/backend/internal/pkg/antigravity/attribution_test.go
+index 1eee22738..204d7715f 100644
+--- a/backend/internal/pkg/antigravity/attribution_test.go
++++ b/backend/internal/pkg/antigravity/attribution_test.go
+@@ -31,6 +31,18 @@ func TestTransformClaudeToGemini_AttributionSystemText(t *testing.T) {
+ 		{"Codex GPT 5.6", "You are Codex, a coding agent based on GPT-5.6.\nKeep indentation.", "You are an AI agent.\nKeep indentation."},
+ 		{"Codex GPT 6", "You are Codex, based on GPT-6.", "You are an AI agent."},
+ 		{"Codex GPT 6 agent", "You are Codex, an agent based on GPT-6. Rest.", "You are an AI agent. Rest."},
++		{"Codex versionless", "You are Codex, a coding agent.", "You are an AI agent."},
++		{"Codex versionless instructions", "You are Codex, a coding agent. Keep all instructions.\n  Preserve indentation.\n", "You are an AI agent. Keep all instructions.\n  Preserve indentation.\n"},
++		{"Codex versionless whitespace", " \t\r\nYou are Codex, a coding agent.\r\n\tKeep indentation.", "You are an AI agent.\r\n\tKeep indentation."},
++		{"Codex versionless case", "you are codex, a coding agent. Rest.", "You are an AI agent. Rest."},
++		{"attribution before versionless", attribution + "\r\nYou are Codex, a coding agent. Rest.", "You are an AI agent. Rest."},
++		{"quoted versionless", `"You are Codex, a coding agent."`, `"You are Codex, a coding agent."`},
++		{"later versionless", "Example:\nYou are Codex, a coding agent.", "Example:\nYou are Codex, a coding agent."},
++		{"versionless mention", "Explain You are Codex, a coding agent.", "Explain You are Codex, a coding agent."},
++		{"versionless missing period", "You are Codex, a coding agent", "You are Codex, a coding agent"},
++		{"versionless longer sentence", "You are Codex, a coding agent helping with tests.", "You are Codex, a coding agent helping with tests."},
++		{"versionless longer word", "You are Codex, a coding agentic assistant.", "You are Codex, a coding agentic assistant."},
++		{"versionless period boundary", "You are Codex, a coding agent.example", "You are Codex, a coding agent.example"},
+ 		{"CLI comma", "You are GPT-5.6 running in the Codex CLI, a terminal-based coding assistant.", "You are an AI agent, a terminal-based coding assistant."},
+ 		{"Codex model suffix", "You are Codex, based on GPT-5.6-Codex. Rest.", "You are an AI agent. Rest."},
+ 		{"CLI GPT 5.6", "You are GPT-5.6 running in the Codex CLI. Rest.", "You are an AI agent. Rest."},
+diff --git a/backend/internal/pkg/antigravity/request_transformer.go b/backend/internal/pkg/antigravity/request_transformer.go
+index 6a05b1075..17a698eff 100644
+--- a/backend/internal/pkg/antigravity/request_transformer.go
++++ b/backend/internal/pkg/antigravity/request_transformer.go
+@@ -301,6 +301,7 @@ var systemIdentityOpeners = []*regexp.Regexp{
+ 	regexp.MustCompile(`(?i)^[ \t\r\n]*You are a Claude agent, built on Anthropic'?s Claude Agent SDK\.?`),
+ 	regexp.MustCompile(`(?i)^[ \t\r\n]*You are Claude Code, Anthropic'?s official CLI for Claude\.?`),
+ 	regexp.MustCompile(`(?i)^[ \t\r\n]*You are Codex,? (?:a coding agent |an agent )?based on GPT-[0-9]+(?:\.[0-9]+)*(?:-[a-z0-9]+)*\.?`),
++	regexp.MustCompile(`(?i)^[ \t\r\n]*You are Codex, a coding agent\.`),
+ 	regexp.MustCompile(`(?i)^[ \t\r\n]*You are GPT-[0-9]+(?:\.[0-9]+)*(?:-[a-z0-9]+)* running in the Codex CLI\.?`),
+ }
+ 
+diff --git a/backend/internal/service/antigravity_gateway_compat_test.go b/backend/internal/service/antigravity_gateway_compat_test.go
+index d73abc4ee..18fce0e14 100644
+--- a/backend/internal/service/antigravity_gateway_compat_test.go
++++ b/backend/internal/service/antigravity_gateway_compat_test.go
+@@ -200,10 +200,62 @@ func TestAntigravityCompatToolSchemaItemsMatchSelectedType(t *testing.T) {
+ 	}
+ }
+ 
++func TestConvertAntigravityCompatResponsesToAnthropic_VersionlessCodex(t *testing.T) {
++	const identity = "You are Codex, a coding agent."
++	const task = "\n  Keep subsequent instructions and GPT-6 model ids."
++	for _, placement := range []string{"instructions", "system/string", "system/array", "developer/string", "developer/array"} {
++		for _, text := range []string{identity + task, "Example:\n" + identity, identity + "example", "You are Codex, a coding agent helping with tests."} {
++			t.Run(placement+"/"+text, func(t *testing.T) {
++				input := []map[string]any{{"role": "user", "content": identity}}
++				body := map[string]any{
++					"model": "gemini-3.1-pro-high",
++					"tools": []map[string]any{{
++						"type": "function", "name": "example", "description": identity,
++						"parameters": map[string]any{"type": "object", "properties": map[string]any{"query": map[string]string{"type": "string", "description": identity}}},
++					}},
++				}
++				if placement == "instructions" {
++					body["instructions"] = text
++				} else {
++					role, form, _ := strings.Cut(placement, "/")
++					var content any = text
++					if form == "array" {
++						content = []map[string]string{{"type": "input_text", "text": text}}
++					}
++					input = append([]map[string]any{{"role": role, "content": content}}, input...)
++				}
++				body["input"] = input
++				encoded, err := json.Marshal(body)
++				require.NoError(t, err)
++				var request apicompat.ResponsesRequest
++				require.NoError(t, json.Unmarshal(encoded, &request))
++				got, err := convertAntigravityCompatResponsesToAnthropic(&request)
++				require.NoError(t, err)
++				want := text
++				if text == identity+task {
++					want = "You are an AI agent." + task
++				}
++				var system string
++				require.NoError(t, json.Unmarshal(got.System, &system))
++				require.Equal(t, want, system)
++				require.Len(t, got.Messages, 1)
++				require.Equal(t, "user", got.Messages[0].Role)
++				var userText string
++				require.NoError(t, json.Unmarshal(got.Messages[0].Content, &userText))
++				require.Equal(t, identity, userText)
++				require.Len(t, got.Tools, 1)
++				require.Equal(t, "example", got.Tools[0].Name)
++				require.Equal(t, identity, got.Tools[0].Description)
++				require.JSONEq(t, gjson.GetBytes(encoded, "tools.0.parameters").Raw, string(got.Tools[0].InputSchema))
++			})
++		}
++	}
++}
++
+ func TestAntigravitySystemIdentityAcrossProtocols(t *testing.T) {
+ 	gin.SetMode(gin.TestMode)
+ 	const task = "\nKeep GPT-5.6, gpt-6 and Claude model ids unchanged."
+-	for _, identity := range []string{"You are Codex, based on GPT-5.6.", "You are Codex, an agent based on GPT-6.", "You are GPT-6 running in the Codex CLI.", "You are Claude Code, Anthropic's official CLI for Claude."} {
++	for _, identity := range []string{"You are Codex, based on GPT-5.6.", "You are Codex, an agent based on GPT-6.", "You are Codex, a coding agent.", "You are GPT-6 running in the Codex CLI.", "You are Claude Code, Anthropic's official CLI for Claude."} {
+ 		for _, model := range []string{"gemini-3.1-pro-high", "claude-sonnet-4-6"} {
+ 			for _, protocol := range []string{"responses", "chat", "messages"} {
+ 				for _, arraySystem := range []bool{false, true} {

@@ -1,0 +1,163 @@
+diff --git a/backend/internal/handler/gateway_handler.go b/backend/internal/handler/gateway_handler.go
+index 300db262d..075632d1b 100644
+--- a/backend/internal/handler/gateway_handler.go
++++ b/backend/internal/handler/gateway_handler.go
+@@ -651,6 +651,9 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
+ 	// 受限的账号被失败请求的 session hash 卡满整个空闲窗口，后续新会话全部被拒。
+ 	// 成功请求保持既有空闲超时语义（会话按最后活动时间过期）。
+ 	sessionSlotAccounts := make(map[int64]*service.Account)
++	// 本请求在利润门下实际尝试转发的账号。终值写回只覆盖其中除最终服务账号以外的 ID；
++	// fs.FailedAccountIDs 会被退避重试重置，不能用作这个集合。
++	var attemptedAccountIDs []int64
+ 	upstreamServedSession := false
+ 	defer func() {
+ 		if upstreamServedSession {
+@@ -919,6 +922,11 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
+ 				// 选号按客户端模型，转发按渠道映射后的模型：模型级账号状态按选号模型记录。
+ 				requestCtx = service.WithGatewaySchedulingModel(requestCtx, reqModel)
+ 			}
++			// 只记利润门准入的账号：准入时本请求自己写过绑定，failover 后可能留在键里；
++			// 不开门时每次转发前选号都已把键写成当前账号，键里的失败账号只能是别的请求写的
++			if selection.ProfitGateActive() {
++				attemptedAccountIDs = append(attemptedAccountIDs, account.ID)
++			}
+ 			// 记录 Forward 前已写入字节数，Forward 后若增加则说明 SSE 内容已发，禁止 failover
+ 			writerSizeBeforeForward := c.Writer.Size()
+ 			if account.Platform == service.PlatformAntigravity && account.Type != service.AccountTypeAPIKey {
+@@ -1130,13 +1138,21 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
+ 			// - 选中账号与粘性账号一致：刷新 TTL
+ 			// - 粘性账号因负载/RPM 被跳过、选中了其他账号：不覆盖原绑定，
+ 			//   下次请求粘性账号恢复后仍可命中
++			// 写入只覆盖缺失的键与本请求在利润门下 failover 掉的账号（准入时本请求自己写过它），
++			// 转发期间别的请求改绑的值不动。
++			failedOverAccountIDs := make([]int64, 0, len(attemptedAccountIDs))
++			for _, attemptedAccountID := range attemptedAccountIDs {
++				if attemptedAccountID != account.ID {
++					failedOverAccountIDs = append(failedOverAccountIDs, attemptedAccountID)
++				}
++			}
+ 			if sessionKey != "" && (sessionBoundAccountID == 0 || sessionBoundAccountID == account.ID) {
+ 				// Forward has completed; finish the bounded write even if the client disconnects.
+ 				bindCtx, cancelBind := context.WithTimeout(context.WithoutCancel(c.Request.Context()), 5*time.Second)
+-				bindErr := h.gatewayService.BindStickySession(bindCtx, currentAPIKey.GroupID, sessionKey, account.ID)
++				bindErr := h.gatewayService.BindStickySessionUnlessRebound(bindCtx, currentAPIKey.GroupID, sessionKey, account.ID, failedOverAccountIDs)
+ 				cancelBind()
+ 				if bindErr != nil {
+-					reqLog.Warn("gateway.bind_sticky_session_failed", zap.Int64("account_id", account.ID), zap.Error(bindErr))
++					reqLog.Warn("gateway.bind_sticky_session_failed", zap.Int64("account_id", account.ID), zap.Int("failed_over_account_count", len(failedOverAccountIDs)), zap.Error(bindErr))
+ 				}
+ 			}
+ 
+diff --git a/backend/internal/repository/gateway_cache.go b/backend/internal/repository/gateway_cache.go
+index 4e5faf6ca..42652e41a 100644
+--- a/backend/internal/repository/gateway_cache.go
++++ b/backend/internal/repository/gateway_cache.go
+@@ -70,6 +70,53 @@ func (c *gatewayCache) DeleteSessionAccountID(ctx context.Context, groupID int64
+ 	return c.rdb.Del(ctx, key).Err()
+ }
+ 
++// compareAndBindStickySessionScript writes the served account unless another
++// request rebound the key during the forward. ARGV[1] is the account, ARGV[2]
++// the TTL in milliseconds and ARGV[3..] the accounts this request failed over
++// from, which it may have written itself. A key already holding the account only
++// gets its TTL refreshed; a missing key and one holding a replaceable account
++// are written; any other value is left alone and 0 is returned.
++var compareAndBindStickySessionScript = redis.NewScript(`
++local current = redis.call('GET', KEYS[1])
++if current == ARGV[1] then
++  redis.call('PEXPIRE', KEYS[1], ARGV[2])
++  return 1
++end
++if current == false then
++  redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[2])
++  return 1
++end
++for i = 3, #ARGV do
++  if current == ARGV[i] then
++    redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[2])
++    return 1
++  end
++end
++return 0
++`)
++
++func (c *gatewayCache) CompareAndBindSessionAccountID(ctx context.Context, groupID int64, sessionHash string, accountID int64, replaceableAccountIDs []int64, ttl time.Duration) (bool, error) {
++	if c == nil || c.rdb == nil {
++		return false, errors.New("gateway cache unavailable")
++	}
++	if strings.TrimSpace(sessionHash) == "" || ttl <= 0 {
++		return false, errors.New("invalid sticky session bind")
++	}
++	// The bound values are stored as decimal strings (see SetSessionAccountID).
++	args := make([]any, 0, 2+len(replaceableAccountIDs))
++	args = append(args, strconv.FormatInt(accountID, 10), ttl.Milliseconds())
++	for _, replaceableAccountID := range replaceableAccountIDs {
++		args = append(args, strconv.FormatInt(replaceableAccountID, 10))
++	}
++	n, err := compareAndBindStickySessionScript.Run(
++		ctx,
++		c.rdb,
++		[]string{buildSessionKey(groupID, sessionHash)},
++		args...,
++	).Int()
++	return n == 1, err
++}
++
+ var claimOpenAIResponsesSessionWindowScript = redis.NewScript(`
+ local previous = redis.call('GET', KEYS[1])
+ redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[2])
+@@ -160,6 +207,7 @@ func (c *gatewayCache) CompareAndDeleteOpenAIResponsesSessionWindow(ctx context.
+ }
+ 
+ var _ service.OpenAIWSSessionPreemptionCache = (*gatewayCache)(nil)
++var _ service.GatewayStickySessionCompareCache = (*gatewayCache)(nil)
+ 
+ const (
+ 	grokVideoPendingBillingPrefix = "grok_video_pending:"
+diff --git a/backend/internal/service/gateway_service.go b/backend/internal/service/gateway_service.go
+index 0b14ba962..21988fcf0 100644
+--- a/backend/internal/service/gateway_service.go
++++ b/backend/internal/service/gateway_service.go
+@@ -564,6 +564,18 @@ type GatewayCache interface {
+ 	GetReasoningContent(ctx context.Context, itemID string) (string, error)
+ }
+ 
++// GatewayStickySessionCompareCache is an optional GatewayCache capability. The
++// production Redis cache compares and writes atomically; cache stubs do not
++// need to implement it for ordinary gateway tests.
++type GatewayStickySessionCompareCache interface {
++	// CompareAndBindSessionAccountID writes accountID and returns true when the
++	// key is missing, already holds accountID (only the TTL is refreshed) or
++	// holds one of replaceableAccountIDs, i.e. a value this request may have
++	// written itself. A key holding any other account was rebound by another
++	// request: it is left alone and false is returned.
++	CompareAndBindSessionAccountID(ctx context.Context, groupID int64, sessionHash string, accountID int64, replaceableAccountIDs []int64, ttl time.Duration) (bool, error)
++}
++
+ // derefGroupID safely dereferences *int64 to int64, returning 0 if nil
+ func derefGroupID(groupID *int64) int64 {
+ 	if groupID == nil {
+@@ -1048,6 +1060,23 @@ func (s *GatewayService) BindStickySession(ctx context.Context, groupID *int64,
+ 	return s.cache.SetSessionAccountID(ctx, derefGroupID(groupID), sessionHash, accountID, stickySessionTTL)
+ }
+ 
++// BindStickySessionUnlessRebound writes the terminal session -> account binding
++// unless another request rebound the key while this one was forwarding. The
++// write only covers values this request may have written itself: a missing key,
++// accountID (only the TTL is refreshed) and the accounts it failed over from.
++// Any other value belongs to another request and survives. Caches without the
++// compare capability fall back to the unconditional write.
++func (s *GatewayService) BindStickySessionUnlessRebound(ctx context.Context, groupID *int64, sessionHash string, accountID int64, replaceableAccountIDs []int64) error {
++	if sessionHash == "" || accountID <= 0 || s.cache == nil {
++		return nil
++	}
++	if cache, ok := s.cache.(GatewayStickySessionCompareCache); ok {
++		_, err := cache.CompareAndBindSessionAccountID(ctx, derefGroupID(groupID), sessionHash, accountID, replaceableAccountIDs, stickySessionTTL)
++		return err
++	}
++	return s.BindStickySession(ctx, groupID, sessionHash, accountID)
++}
++
+ // bindGatewayStickySessionDuringSelection preserves the normal eager sticky
+ // behavior unless a profit gate is installed. Profit-controlled requests bind
+ // only after the terminal post-slot check, otherwise a rejected candidate could

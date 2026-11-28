@@ -24,6 +24,24 @@ func TestExtractContentModerationInput_AnthropicAgentToolLoopSkipsAudit(t *testi
 	require.Empty(t, input.Images)
 }
 
+func TestExtractContentModerationInput_AnthropicURLImageSources(t *testing.T) {
+	body := []byte(`{"messages":[
+		{"role":"user","content":[{"type":"image","source":{"type":"url","url":"https://example.test/old.png"}}]},
+		{"role":"assistant","content":[{"type":"tool_use","id":"tool_1","name":"lookup","input":{}}]},
+		{"role":"user","content":[
+			{"type":"tool_result","tool_use_id":"tool_1","content":[{"type":"image","source":{"type":"url","url":"https://example.test/tool.png"}}]},
+			{"type":"image","source":{"type":"url","url":"https://example.test/user.png"}},
+			{"type":"image","source":{"type":"url","url":"https://example.test/user.png"}},
+			{"type":"image","source":{"type":"url"}},
+			{"type":"image","source":{"type":"base64","media_type":"image/png","data":"YQ=="}},
+			{"type":"text","text":"current user"}
+		]}
+	]}`)
+	input := ExtractContentModerationInput(ContentModerationProtocolAnthropicMessages, body)
+	require.Equal(t, "current user", input.Text)
+	require.Equal(t, []string{"https://example.test/user.png", "data:image/png;base64,YQ=="}, input.Images)
+}
+
 func TestExtractContentModerationInput_AnthropicFirstTurnExtractsUser(t *testing.T) {
 	body := []byte(`{
 		"messages": [

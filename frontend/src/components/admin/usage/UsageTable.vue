@@ -186,8 +186,13 @@
             <!-- Token Detail Tooltip -->
             <div
               class="group relative"
+              tabindex="0"
+              :aria-label="t('usage.tokenDetails')"
               @mouseenter="showTokenTooltip($event, row)"
               @mouseleave="hideTokenTooltip"
+              @focus="showTokenTooltip($event, row)"
+              @blur="hideTokenTooltip"
+              @keydown.escape="hideTokenTooltip"
             >
               <div class="flex h-4 w-4 cursor-help items-center justify-center rounded-full bg-gray-100 transition-colors group-hover:bg-blue-100 dark:bg-gray-700 dark:group-hover:bg-blue-900/50">
                 <Icon name="infoCircle" size="xs" class="text-gray-400 group-hover:text-blue-500 dark:text-gray-500 dark:group-hover:text-blue-400" />
@@ -209,8 +214,13 @@
               <!-- Cost Detail Tooltip -->
               <div
                 class="group relative"
+                tabindex="0"
+                :aria-label="t('usage.costDetails')"
                 @mouseenter="showTooltip($event, row)"
                 @mouseleave="hideTooltip"
+                @focus="showTooltip($event, row)"
+                @blur="hideTooltip"
+                @keydown.escape="hideTooltip"
               >
                 <div class="flex h-4 w-4 cursor-help items-center justify-center rounded-full bg-gray-100 transition-colors group-hover:bg-blue-100 dark:bg-gray-700 dark:group-hover:bg-blue-900/50">
                   <Icon name="infoCircle" size="xs" class="text-gray-400 group-hover:text-blue-500 dark:text-gray-500 dark:group-hover:text-blue-400" />
@@ -288,14 +298,13 @@
   <!-- Token Tooltip Portal -->
   <Teleport to="body">
     <div
-      v-if="tokenTooltipVisible"
-      class="fixed z-[9999] pointer-events-none -translate-y-1/2"
-      :style="{
-        left: tokenTooltipPosition.x + 'px',
-        top: tokenTooltipPosition.y + 'px'
-      }"
+      v-if="tokenTooltipData"
+      ref="tokenTooltipPanel"
+      role="tooltip"
+      class="fixed z-[9999] pointer-events-none w-max max-w-[calc(100%-1rem)] max-h-[calc(100dvh-1rem)] overflow-auto [overflow-wrap:anywhere]"
+      :style="tokenTooltipStyle"
     >
-      <div class="whitespace-nowrap rounded-lg border border-gray-700 bg-gray-900 px-3 py-2.5 text-xs text-white shadow-xl dark:border-gray-600 dark:bg-gray-800">
+      <div class="rounded-lg border border-gray-700 bg-gray-900 px-3 py-2.5 text-xs text-white shadow-xl dark:border-gray-600 dark:bg-gray-800">
         <div class="space-y-1.5">
           <div>
             <div class="text-xs font-semibold text-gray-300 mb-1">{{ t('usage.tokenDetails') }}</div>
@@ -372,14 +381,13 @@
   <!-- Cost Tooltip Portal -->
   <Teleport to="body">
     <div
-      v-if="tooltipVisible"
-      class="fixed z-[9999] pointer-events-none -translate-y-1/2"
-      :style="{
-        left: tooltipPosition.x + 'px',
-        top: tooltipPosition.y + 'px'
-      }"
+      v-if="tooltipData"
+      ref="tooltipPanel"
+      role="tooltip"
+      class="fixed z-[9999] pointer-events-none w-max max-w-[calc(100%-1rem)] max-h-[calc(100dvh-1rem)] overflow-auto [overflow-wrap:anywhere]"
+      :style="tooltipStyle"
     >
-      <div class="whitespace-nowrap rounded-lg border border-gray-700 bg-gray-900 px-3 py-2.5 text-xs text-white shadow-xl dark:border-gray-600 dark:bg-gray-800">
+      <div class="rounded-lg border border-gray-700 bg-gray-900 px-3 py-2.5 text-xs text-white shadow-xl dark:border-gray-600 dark:bg-gray-800">
         <div class="space-y-1.5">
           <!-- Cost Breakdown -->
           <div class="mb-2 border-b border-gray-700 pb-1.5">
@@ -508,8 +516,9 @@
 </template>
 
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, ref, useTemplateRef } from 'vue'
 import { useI18n } from 'vue-i18n'
+import { useFloatingTooltip } from '@/composables/useFloatingTooltip'
 import { useAppStore } from '@/stores/app'
 import { formatDateTime, formatReasoningEffort, reasoningEffortValuesEqual } from '@/utils/format'
 import { formatCacheTokens, formatMultiplier } from '@/utils/formatters'
@@ -662,14 +671,16 @@ const copyRequestId = async (requestId: string) => {
 }
 
 // Tooltip state - cost
-const tooltipVisible = ref(false)
-const tooltipPosition = ref({ x: 0, y: 0 })
 const tooltipData = ref<AdminUsageLog | null>(null)
+const tooltipAnchor = ref<HTMLElement | null>(null)
+const tooltipPanel = useTemplateRef<HTMLElement>('tooltipPanel')
+const { style: tooltipStyle } = useFloatingTooltip(tooltipAnchor, tooltipPanel, 'right')
 
 // Tooltip state - token
-const tokenTooltipVisible = ref(false)
-const tokenTooltipPosition = ref({ x: 0, y: 0 })
 const tokenTooltipData = ref<AdminUsageLog | null>(null)
+const tokenTooltipAnchor = ref<HTMLElement | null>(null)
+const tokenTooltipPanel = useTemplateRef<HTMLElement>('tokenTooltipPanel')
+const { style: tokenTooltipStyle } = useFloatingTooltip(tokenTooltipAnchor, tokenTooltipPanel, 'right')
 
 const getRequestTypeLabel = (row: AdminUsageLog): string => {
   const requestType = resolveUsageRequestType(row)
@@ -708,32 +719,24 @@ const formatDuration = (ms: number | null | undefined): string => {
 }
 
 // Cost tooltip functions
-const showTooltip = (event: MouseEvent, row: AdminUsageLog) => {
-  const target = event.currentTarget as HTMLElement
-  const rect = target.getBoundingClientRect()
+const showTooltip = (event: Event, row: AdminUsageLog) => {
+  tooltipAnchor.value = event.currentTarget as HTMLElement
   tooltipData.value = row
-  tooltipPosition.value.x = rect.right + 8
-  tooltipPosition.value.y = rect.top + rect.height / 2
-  tooltipVisible.value = true
 }
 
 const hideTooltip = () => {
-  tooltipVisible.value = false
+  tooltipAnchor.value = null
   tooltipData.value = null
 }
 
 // Token tooltip functions
-const showTokenTooltip = (event: MouseEvent, row: AdminUsageLog) => {
-  const target = event.currentTarget as HTMLElement
-  const rect = target.getBoundingClientRect()
+const showTokenTooltip = (event: Event, row: AdminUsageLog) => {
+  tokenTooltipAnchor.value = event.currentTarget as HTMLElement
   tokenTooltipData.value = row
-  tokenTooltipPosition.value.x = rect.right + 8
-  tokenTooltipPosition.value.y = rect.top + rect.height / 2
-  tokenTooltipVisible.value = true
 }
 
 const hideTokenTooltip = () => {
-  tokenTooltipVisible.value = false
+  tokenTooltipAnchor.value = null
   tokenTooltipData.value = null
 }
 </script>

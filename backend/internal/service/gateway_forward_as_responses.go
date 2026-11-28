@@ -203,6 +203,8 @@ func (s *GatewayService) ForwardAsResponses(
 		return nil, fmt.Errorf("upstream error: %d %s", resp.StatusCode, upstreamMsg)
 	}
 
+	s.sampleAnthropicBridgeSessionWindow(ctx, account, resp)
+
 	reasoningEffort := NormalizeClaudeOutputEffort(gjson.GetBytes(forwardedBody, "output_config.effort").String())
 	reasoningEffort = ApplyThinkingEnabledFallback(reasoningEffort, forwardedBody, mappedModel)
 
@@ -228,6 +230,12 @@ func (s *GatewayService) ForwardAsResponses(
 	}
 
 	return result, handleErr
+}
+
+func (s *GatewayService) sampleAnthropicBridgeSessionWindow(ctx context.Context, account *Account, resp *http.Response) {
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 && s.rateLimitService != nil && account.IsAnthropicOAuthOrSetupToken() {
+		s.rateLimitService.UpdateSessionWindow(ctx, account, resp.Header)
+	}
 }
 
 func adaptResponsesClientToolsForAnthropic(body []byte) ([]byte, apicompat.ResponsesClientToolMapping, error) {
@@ -343,6 +351,10 @@ func mergeAnthropicUsage(dst *ClaudeUsage, src apicompat.AnthropicUsage) {
 	if src.OutputTokens > 0 {
 		dst.OutputTokens = src.OutputTokens
 	}
+	if details := src.OutputTokensDetails; details != nil && details.ThinkingTokens != nil {
+		tokens := *details.ThinkingTokens
+		dst.thinkingTokens = &tokens
+	}
 }
 
 func normalizeAnthropicPromptTotal(usage *ClaudeUsage, promptTokens int, promptCacheMissTokens *int) {
@@ -431,6 +443,9 @@ func normalizeAnthropicEventUsageForResponses(event *apicompat.AnthropicStreamEv
 		}
 		dst.InputTokens = usage.InputTokens
 		dst.OutputTokens = usage.OutputTokens
+		if usage.thinkingTokens != nil {
+			dst.OutputTokensDetails = &apicompat.AnthropicOutputTokensDetails{ThinkingTokens: usage.thinkingTokens}
+		}
 		dst.CacheReadInputTokens = usage.CacheReadInputTokens
 		dst.CacheCreationInputTokens = usage.CacheCreationInputTokens
 		dst.CacheCreationInputTokensPresent = true
@@ -659,6 +674,7 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 
 	stream := newAnthropicCompatStream(s.cfg, c, resp, "forward_as_responses", requestID)
 	defer stream.stop()
+	toolStream := newToolRewriteStream(toolNameRewriteFromContext(c))
 
 	resultWithUsage := func() *ForwardResult {
 		return &ForwardResult{
@@ -735,7 +751,17 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 		}
 	}
 
+	processReassembled := func(payload string) {
+		var event apicompat.AnthropicStreamEvent
+		if json.Unmarshal([]byte(payload), &event) == nil {
+			processEvent(&event)
+		}
+	}
+
 	finalizeStream := func() (*ForwardResult, error) {
+		if stream.outputStarted && !stream.clientDisconnected && (c.Request == nil || c.Request.Context().Err() == nil) {
+			toolStream.flush(processReassembled)
+		}
 		if failure := stream.failure(); failure != nil {
 			return finishAnthropicCompatStreamFailure(c, stream, failure, resultWithUsage(), func() error {
 				return writeAnthropicCompatResponsesStreamFailure(c, state, clientToolRestorer, failure)
@@ -804,7 +830,13 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 		if stream.upstreamErrType != "" {
 			break
 		}
-		processEvent(&event)
+		toolStream.prepare(payload, func(reassembled string) {
+			if reassembled == payload {
+				processEvent(&event)
+			} else {
+				processReassembled(reassembled)
+			}
+		})
 	}
 
 	return finalizeStream()

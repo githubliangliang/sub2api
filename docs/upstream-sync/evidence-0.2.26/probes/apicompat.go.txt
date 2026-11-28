@@ -1,0 +1,85 @@
+package apicompat
+
+import (
+ "encoding/json"
+ "testing"
+ "github.com/stretchr/testify/require"
+)
+
+func TestIntake026ObjectArguments(t *testing.T) {
+ var item ResponsesInputItem
+ require.NoError(t, json.Unmarshal([]byte(`{"type":"function_call","name":"lookup","arguments":{"city":"Phoenix"}}`), &item))
+ require.JSONEq(t, `{"city":"Phoenix"}`, item.Arguments)
+}
+
+func TestIntake026StringArgumentsControl(t *testing.T) {
+ var item ResponsesInputItem
+ require.NoError(t, json.Unmarshal([]byte(`{"type":"function_call","name":"lookup","arguments":"{\"city\":\"Phoenix\"}"}`), &item))
+ require.JSONEq(t, `{"city":"Phoenix"}`, item.Arguments)
+}
+
+func TestIntake026LengthTerminal(t *testing.T) {
+ state := NewChatCompletionsToResponsesStreamState("gpt-5")
+ state.FinishReason = "length"
+ events := FinalizeChatCompletionsResponsesStream(state)
+ require.NotEmpty(t, events)
+ last := events[len(events)-1]
+ require.Equal(t, "response.incomplete", last.Type)
+ require.Equal(t, "incomplete", last.Response.Status)
+}
+
+func TestIntake026StopTerminalControl(t *testing.T) {
+ state := NewChatCompletionsToResponsesStreamState("gpt-5")
+ state.FinishReason = "stop"
+ events := FinalizeChatCompletionsResponsesStream(state)
+ require.Equal(t, "response.completed", events[len(events)-1].Type)
+ require.Empty(t, FinalizeChatCompletionsResponsesStream(state))
+}
+
+func TestIntake026ParallelWithoutIndex(t *testing.T) {
+ state := NewChatCompletionsToResponsesStreamState("gemini-4-neon")
+ for _, raw := range []string{
+  `{"choices":[{"delta":{"tool_calls":[{"id":"call_a","type":"function","function":{"name":"exec","arguments":"{\"cmd\":\"a\"}"}}]}}]}`,
+  `{"choices":[{"delta":{"tool_calls":[{"id":"call_b","type":"function","function":{"name":"exec","arguments":"{\"cmd\":\"b\"}"}}]}}]}`,
+ } {
+  var chunk ChatCompletionsChunk
+  require.NoError(t, json.Unmarshal([]byte(raw), &chunk))
+  ChatCompletionsChunkToResponsesEvents(&chunk, state)
+ }
+ require.NoError(t, state.ValidateToolCallArguments())
+ require.Len(t, state.ToolCalls, 2)
+}
+
+func TestIntake026AssistantCommentary(t *testing.T) {
+ msgs, err := responsesInputToChatMessages("", json.RawMessage(`[
+ {"type":"function_call","name":"exec","call_id":"c1","arguments":"{}"},
+ {"type":"message","role":"assistant","content":[{"type":"output_text","text":"working"}]},
+ {"type":"function_call_output","call_id":"c1","output":"done"} ]`))
+ require.NoError(t, err)
+ require.NotEmpty(t, msgs)
+ require.Equal(t, "tool", msgs[len(msgs)-1].Role)
+ require.Equal(t, "working", chatMessageContentText(msgs[len(msgs)-2].Content))
+}
+
+func TestIntake026URLImage(t *testing.T) {
+ var req AnthropicRequest
+ require.NoError(t, json.Unmarshal([]byte(`{"model":"gpt-5","max_tokens":100,"messages":[{"role":"user","content":[{"type":"image","source":{"type":"url","url":"https://images.example.test/cat.png"}}]}]}`), &req))
+ resp, convertErr := AnthropicToResponses(&req)
+ require.NoError(t, convertErr)
+ raw, err := json.Marshal(resp)
+ require.NoError(t, err)
+ require.Contains(t, string(raw), "https://images.example.test/cat.png")
+}
+
+func TestIntake026Base64ImageControl(t *testing.T) {
+ require.Equal(t, "data:image/png;base64,YQ==", anthropicImageToDataURI(&AnthropicImageSource{Type:"base64",MediaType:"image/png",Data:"YQ=="}))
+}
+
+func TestIntake026ThinkingBreakdown(t *testing.T) {
+ var response AnthropicResponse
+ require.NoError(t, json.Unmarshal([]byte(`{"id":"msg_1","model":"claude-sonnet-5-5","content":[],"usage":{"input_tokens":2,"output_tokens":20,"output_tokens_details":{"thinking_tokens":7}}}`), &response))
+ got := AnthropicToResponsesResponse(&response)
+ require.NotNil(t, got.Usage.OutputTokensDetails)
+ require.Equal(t, 7, got.Usage.OutputTokensDetails.ReasoningTokens)
+ require.Equal(t, 20, got.Usage.OutputTokens)
+}

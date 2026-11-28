@@ -13,7 +13,9 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/antigravity"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
@@ -189,7 +191,7 @@ func TestAntigravityCompatToolSchemaItemsMatchSelectedType(t *testing.T) {
 func TestAntigravitySystemIdentityAcrossProtocols(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	const task = "\nKeep GPT-5.6, gpt-6 and Claude model ids unchanged."
-	for _, identity := range []string{"You are Codex, based on GPT-5.6.", "You are Codex, an agent based on GPT-6.", "You are GPT-6 running in the Codex CLI.", "You are Claude Code, Anthropic's official CLI for Claude."} {
+	for _, identity := range []string{"You are Codex, based on GPT-5.6.", "You are Codex, an agent based on GPT-6.", "You are Codex, a coding agent.", "You are GPT-6 running in the Codex CLI.", "You are Claude Code, Anthropic's official CLI for Claude."} {
 		for _, model := range []string{"gemini-3.1-pro-high", "claude-sonnet-4-6"} {
 			for _, protocol := range []string{"responses", "chat", "messages"} {
 				for _, arraySystem := range []bool{false, true} {
@@ -250,6 +252,32 @@ func TestAntigravitySystemIdentityAcrossProtocols(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+func TestAntigravityMCPInjectionUsesCurrentGroup(t *testing.T) {
+	svc := &AntigravityGatewayService{}
+	req := &antigravity.ClaudeRequest{
+		Model:    "gemini-3-pro",
+		Messages: []antigravity.ClaudeMessage{{Role: "user", Content: json.RawMessage(`"hello"`)}},
+		Tools:    []antigravity.ClaudeTool{{Name: "mcp__demo__ping", Description: "ping", InputSchema: map[string]any{"type": "object"}}},
+	}
+	base := context.Background()
+	for _, tc := range []struct {
+		name    string
+		ctx     context.Context
+		enabled bool
+	}{
+		{"absent", base, true},
+		{"typed nil", context.WithValue(base, ctxkey.Group, (*Group)(nil)), true},
+		{"enabled", context.WithValue(base, ctxkey.Group, &Group{MCPXMLInject: true}), true},
+		{"disabled", context.WithValue(base, ctxkey.Group, &Group{}), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wire, err := antigravity.TransformClaudeToGeminiWithOptions(req, "project", "gemini-3-pro", svc.getClaudeTransformOptions(tc.ctx))
+			require.NoError(t, err)
+			require.Equal(t, tc.enabled, strings.Contains(string(wire), "MCP XML 工具调用协议"))
+		})
 	}
 }
 

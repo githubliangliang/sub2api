@@ -1,0 +1,117 @@
+diff --git a/backend/internal/service/openai_compact_sse_keepalive_test.go b/backend/internal/service/openai_compact_sse_keepalive_test.go
+index e47ead103..b5185dc9c 100644
+--- a/backend/internal/service/openai_compact_sse_keepalive_test.go
++++ b/backend/internal/service/openai_compact_sse_keepalive_test.go
+@@ -1,11 +1,13 @@
+ package service
+ 
+ import (
++	"context"
+ 	"net/http"
+ 	"strings"
+ 	"testing"
+ 	"time"
+ 
++	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
+ 	"github.com/gin-gonic/gin"
+ 	"github.com/stretchr/testify/assert"
+ 	"github.com/stretchr/testify/require"
+@@ -109,6 +111,9 @@ func TestWriteOpenAICompactSSEBridge_AfterKeepaliveCommitAppendsEvents(t *testin
+ // 收尾（Codex 将其作为终止事件处理），并标记流内错误供 ops 采集。
+ func TestWriteOpenAICompactSSEBridge_AfterKeepaliveCommitFailureEmitsFailedEvent(t *testing.T) {
+ 	c, rec := newCompactBridgeTestContext(t, true)
++	c.Request = c.Request.WithContext(WithOpenAIForwardModel(
++		context.WithValue(c.Request.Context(), ctxkey.Model, "grok-build-0.1"), "grok-4.5", true,
++	))
+ 	stop := StartOpenAICompactSSEKeepalive(c, keepaliveTestInterval)
+ 	defer stop()
+ 	waitForKeepaliveBeats()
+@@ -119,6 +124,7 @@ func TestWriteOpenAICompactSSEBridge_AfterKeepaliveCommitFailureEmitsFailedEvent
+ 	require.Len(t, events, 1)
+ 	require.Equal(t, "response.failed", events[0][0])
+ 	require.Equal(t, "failed", gjson.Get(events[0][1], "response.status").String())
++	require.Equal(t, "grok-build-0.1", gjson.Get(events[0][1], "response.model").String())
+ 	require.Contains(t, gjson.Get(events[0][1], "response.error.message").String(), "upstream exploded")
+ 	require.NotEmpty(t, gjson.Get(events[0][1], "response.id").String())
+ 
+@@ -261,6 +267,19 @@ func TestOpenAICompactKeepaliveWriter_DelegatesWhenReady(t *testing.T) {
+ 	require.Equal(t, "ready", rec.Body.String())
+ }
+ 
++func TestWriteOpenAICompactSSEFailureWithCode_ReportsCompositePublicModel(t *testing.T) {
++	c, rec := newCompactBridgeTestContext(t, true)
++	ctx := context.WithValue(c.Request.Context(), ctxkey.Model, "upstream-model")
++	c.Request = c.Request.WithContext(WithCompositeRouteDecision(ctx, CompositeRouteDecision{
++		Matched: true, PublicModel: "public-alias", UpstreamModel: "upstream-model",
++	}))
++
++	writeOpenAICompactSSEFailureWithCode(c, http.StatusBadGateway, "upstream_error", "boom")
++	events := parseCompactBridgeSSE(t, rec.Body.String())
++	require.Len(t, events, 1)
++	require.Equal(t, "public-alias", gjson.Get(events[0][1], "response.model").String())
++}
++
+ // fast policy block 在心跳提交后必须降级为 response.failed 终止事件。
+ func TestWriteOpenAIFastPolicyBlockedResponse_AfterKeepaliveCommit(t *testing.T) {
+ 	c, rec := newCompactBridgeTestContext(t, true)
+diff --git a/backend/internal/service/openai_compact_stream_bridge.go b/backend/internal/service/openai_compact_stream_bridge.go
+index 47a4f4ea5..f28bc8fad 100644
+--- a/backend/internal/service/openai_compact_stream_bridge.go
++++ b/backend/internal/service/openai_compact_stream_bridge.go
+@@ -8,6 +8,7 @@ import (
+ 	"strings"
+ 	"time"
+ 
++	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
+ 	"github.com/gin-gonic/gin"
+ 	"github.com/google/uuid"
+ 	"github.com/tidwall/gjson"
+@@ -136,6 +137,12 @@ func writeOpenAICompactSSEFailureEvent(c *gin.Context, statusCode int, opsErrTyp
+ 		return
+ 	}
+ 	MarkOpsStreamError(c, opsErrType, message, statusCode)
++	model := ""
++	if c.Request != nil {
++		ctx := c.Request.Context()
++		model, _ = ctx.Value(ctxkey.Model).(string)
++		model = compositeClientModel(ctx, model)
++	}
+ 	payload, err := json.Marshal(map[string]any{
+ 		"type":            "response.failed",
+ 		"sequence_number": 0,
+@@ -145,6 +152,7 @@ func writeOpenAICompactSSEFailureEvent(c *gin.Context, statusCode int, opsErrTyp
+ 			// 严格客户端把 created_at 当必填字段，缺失会反序列化失败，
+ 			// 终止事件就白发了（退化成盲重连）。与 writeResponsesFailedSSE 对齐。
+ 			"created_at": time.Now().Unix(),
++			"model":      model,
+ 			"status":     "failed",
+ 			"output":     []any{},
+ 			"error": map[string]any{
+diff --git a/backend/internal/service/openai_compact_stream_failure_created_at_test.go b/backend/internal/service/openai_compact_stream_failure_created_at_test.go
+index 39d12ac23..5523d56a6 100644
+--- a/backend/internal/service/openai_compact_stream_failure_created_at_test.go
++++ b/backend/internal/service/openai_compact_stream_failure_created_at_test.go
+@@ -34,10 +34,11 @@ func TestWriteOpenAICompactSSEFailureMessage_CarriesCreatedAt(t *testing.T) {
+ 		Type           string `json:"type"`
+ 		SequenceNumber *int   `json:"sequence_number"`
+ 		Response       struct {
+-			ID        string `json:"id"`
+-			Object    string `json:"object"`
+-			CreatedAt int64  `json:"created_at"`
+-			Status    string `json:"status"`
++			ID        string  `json:"id"`
++			Object    string  `json:"object"`
++			CreatedAt int64   `json:"created_at"`
++			Model     *string `json:"model"`
++			Status    string  `json:"status"`
+ 		} `json:"response"`
+ 	}
+ 	require.NoError(t, json.Unmarshal([]byte(strings.TrimSpace(payload)), &event))
+@@ -47,6 +48,7 @@ func TestWriteOpenAICompactSSEFailureMessage_CarriesCreatedAt(t *testing.T) {
+ 	require.GreaterOrEqual(t, *event.SequenceNumber, 0)
+ 	require.Equal(t, "response", event.Response.Object)
+ 	require.Equal(t, "failed", event.Response.Status)
++	require.NotNil(t, event.Response.Model, "response.failed must include model so strict clients can read its error")
+ 	require.Greater(t, event.Response.CreatedAt, int64(0),
+ 		"response.failed 必须带有效的 created_at，否则严格客户端读不出这帧")
+ }

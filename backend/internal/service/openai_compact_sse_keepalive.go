@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -13,6 +14,28 @@ import (
 
 // openAICompactSSEKeepaliveKey 存放 body-signal compact 请求的下游 SSE 心跳器。
 const openAICompactSSEKeepaliveKey = "openai_compact_sse_keepalive"
+const openAIStreamKeepaliveBytesKey = "openai_stream_keepalive_bytes"
+
+func openAIStreamKeepaliveCounter(c *gin.Context) *atomic.Int64 {
+	if counter := getOpenAIStreamKeepaliveCounter(c); counter != nil {
+		return counter
+	}
+	counter := new(atomic.Int64)
+	c.Set(openAIStreamKeepaliveBytesKey, counter)
+	return counter
+}
+
+func getOpenAIStreamKeepaliveCounter(c *gin.Context) *atomic.Int64 {
+	value, _ := c.Get(openAIStreamKeepaliveBytesKey)
+	counter, _ := value.(*atomic.Int64)
+	return counter
+}
+
+func getOpenAICompactSSEKeepalive(c *gin.Context) *openAICompactSSEKeepalive {
+	value, _ := c.Get(openAICompactSSEKeepaliveKey)
+	keepalive, _ := value.(*openAICompactSSEKeepalive)
+	return keepalive
+}
 
 // openAICompactSSEKeepalive 在 compact 上游 unary 等待期间向下游写 SSE 注释行
 // 心跳。上游 /responses/compact 在模型处理期间不发送任何字节（大上下文可长达
@@ -32,7 +55,7 @@ type openAICompactSSEKeepalive struct {
 	// bytes 是心跳已写出的注释字节数。心跳不构成语义响应，handler 的
 	// "Forward 期间是否已写响应"判定（failover 放弃换号的依据）必须扣除
 	// 这部分字节，见 OpenAICompactKeepaliveAdjustedWrittenSize。
-	bytes int
+	bytes *atomic.Int64
 	stop  chan struct{}
 }
 
@@ -47,8 +70,15 @@ func StartOpenAICompactSSEKeepalive(c *gin.Context, interval time.Duration) func
 		return func() {}
 	}
 	originalWriter := c.Writer
+	if previous := getOpenAICompactSSEKeepalive(c); previous != nil {
+		previous.Stop()
+		if wrapped, ok := originalWriter.(*openAICompactKeepaliveWriter); ok && wrapped.k == previous {
+			originalWriter = wrapped.ResponseWriter
+		}
+	}
 	k := &openAICompactSSEKeepalive{
 		writer: originalWriter,
+		bytes:  openAIStreamKeepaliveCounter(c),
 		stop:   make(chan struct{}),
 	}
 	c.Set(openAICompactSSEKeepaliveKey, k)
@@ -104,7 +134,7 @@ func (k *openAICompactSSEKeepalive) beat() bool {
 		k.started = true
 	}
 	n, err := k.writer.Write([]byte(": keepalive\n\n"))
-	k.bytes += n
+	k.bytes.Add(int64(n))
 	if err != nil {
 		k.stopped = true
 		return false
@@ -136,17 +166,13 @@ func StopOpenAICompactSSEKeepaliveCommitted(c *gin.Context) bool {
 	if c == nil {
 		return false
 	}
-	value, ok := c.Get(openAICompactSSEKeepaliveKey)
-	if !ok {
-		return false
-	}
-	k, ok := value.(*openAICompactSSEKeepalive)
-	if !ok || k == nil {
+	k := getOpenAICompactSSEKeepalive(c)
+	if k == nil {
 		return false
 	}
 	k.mu.Lock()
 	k.markStoppedLocked()
-	committed := k.started
+	committed := k.started || k.bytes.Load() > 0
 	k.mu.Unlock()
 	return committed
 }
@@ -161,24 +187,21 @@ func OpenAICompactKeepaliveAdjustedWrittenSize(c *gin.Context) int {
 	if c == nil || c.Writer == nil {
 		return -1
 	}
-	streamKeepaliveBytes := 0
-	if value, ok := c.Get(openAIStreamKeepaliveBytesKey); ok {
-		streamKeepaliveBytes, _ = value.(int)
-	}
-	size := c.Writer.Size()
-	compactKeepaliveBytes := 0
-	if value, ok := c.Get(openAICompactSSEKeepaliveKey); ok {
-		if k, valid := value.(*openAICompactSSEKeepalive); valid && k != nil {
-			k.mu.Lock()
-			size = k.writer.Size()
-			compactKeepaliveBytes = k.bytes
-			k.mu.Unlock()
-		}
+	var size int
+	if k := getOpenAICompactSSEKeepalive(c); k != nil {
+		k.mu.Lock()
+		defer k.mu.Unlock()
+		size = k.writer.Size()
+	} else {
+		size = c.Writer.Size()
 	}
 	if size < 0 {
 		return size
 	}
-	keepaliveBytes := compactKeepaliveBytes + streamKeepaliveBytes
+	keepaliveBytes := 0
+	if counter := getOpenAIStreamKeepaliveCounter(c); counter != nil {
+		keepaliveBytes = int(counter.Load())
+	}
 	if keepaliveBytes <= 0 {
 		return size
 	}

@@ -171,6 +171,9 @@ func runGeminiAbortSQLiteHandlerWithOptions(t *testing.T, protocol string, ledge
 		stream += `,"usageMetadata":{"promptTokenCount":12,"candidatesTokenCount":7}`
 	}
 	stream += "}\n\n"
+	if withUsage {
+		stream += "data: {\"usageMetadata\":{}}\n\n"
+	}
 	upstream := &geminiAbortSQLiteUpstream{body: &geminiAbortSQLiteBody{reader: strings.NewReader(stream), cancel: cancel}}
 	gw := service.NewGatewayService(
 		nil, &fakeGroupRepo{group: group}, usageRepo, billingRepo, nil, nil, nil, nil, cfg,

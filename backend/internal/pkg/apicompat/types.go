@@ -110,9 +110,10 @@ func (b AnthropicContentBlock) MarshalJSON() ([]byte, error) {
 
 // AnthropicImageSource describes the source data for an image content block.
 type AnthropicImageSource struct {
-	Type      string `json:"type"` // "base64"
-	MediaType string `json:"media_type"`
-	Data      string `json:"data"`
+	Type      string `json:"type"` // "base64" or "url"
+	MediaType string `json:"media_type,omitempty"`
+	Data      string `json:"data,omitempty"`
+	URL       string `json:"url,omitempty"`
 }
 
 // AnthropicTool describes a tool available to the model.
@@ -202,11 +203,12 @@ type AnthropicCacheCreation struct {
 
 // AnthropicUsage holds token counts in Anthropic format.
 type AnthropicUsage struct {
-	InputTokens              int                     `json:"input_tokens"`
-	OutputTokens             int                     `json:"output_tokens"`
-	CacheCreationInputTokens int                     `json:"cache_creation_input_tokens"`
-	CacheReadInputTokens     int                     `json:"cache_read_input_tokens"`
-	CacheCreation            *AnthropicCacheCreation `json:"cache_creation,omitempty"`
+	InputTokens              int                           `json:"input_tokens"`
+	OutputTokens             int                           `json:"output_tokens"`
+	CacheCreationInputTokens int                           `json:"cache_creation_input_tokens"`
+	CacheReadInputTokens     int                           `json:"cache_read_input_tokens"`
+	CacheCreation            *AnthropicCacheCreation       `json:"cache_creation,omitempty"`
+	OutputTokensDetails      *AnthropicOutputTokensDetails `json:"output_tokens_details,omitempty"`
 	// Anthropic-compatible providers can also expose their native OpenAI-style
 	// total/cache fields. Preserve them so callers can normalize provider totals
 	// into Anthropic's mutually-exclusive billing buckets.
@@ -220,6 +222,10 @@ type AnthropicUsage struct {
 	CacheCreationInputTokensPresent bool `json:"-"`
 	CacheReadInputTokensPresent     bool `json:"-"`
 	CachedTokensPresent             bool `json:"-"`
+}
+
+type AnthropicOutputTokensDetails struct {
+	ThinkingTokens *int `json:"thinking_tokens,omitempty"`
 }
 
 func (usage *AnthropicUsage) UnmarshalJSON(data []byte) error {
@@ -386,13 +392,21 @@ func (i *ResponsesInputItem) UnmarshalJSON(data []byte) error {
 	type alias ResponsesInputItem
 	var wire struct {
 		*alias
-		Output json.RawMessage `json:"output"`
+		Arguments json.RawMessage `json:"arguments"`
+		Output    json.RawMessage `json:"output"`
 	}
 
 	*i = ResponsesInputItem{}
 	wire.alias = (*alias)(i)
 	if err := json.Unmarshal(data, &wire); err != nil {
 		return err
+	}
+	if args := bytes.TrimSpace(wire.Arguments); len(args) > 0 {
+		if args[0] == '{' {
+			i.Arguments = string(args)
+		} else if err := json.Unmarshal(args, &i.Arguments); err != nil {
+			return err
+		}
 	}
 
 	output := bytes.TrimSpace(wire.Output)
@@ -406,6 +420,17 @@ func (i *ResponsesInputItem) UnmarshalJSON(data []byte) error {
 	i.outputRaw = append(i.outputRaw[:0], output...)
 	i.Output = string(output)
 	return nil
+}
+
+func responsesHistoryArguments(raw json.RawMessage) string {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
+		return ""
+	}
+	if raw[0] == '{' {
+		return string(raw)
+	}
+	return rawString(raw)
 }
 
 // ResponsesContentPart is a typed content part in a Responses message.
@@ -725,6 +750,19 @@ type ResponsesOutputTokensDetails struct {
 	AudioTokens              int `json:"audio_tokens,omitempty"`
 	AcceptedPredictionTokens int `json:"accepted_prediction_tokens,omitempty"`
 	RejectedPredictionTokens int `json:"rejected_prediction_tokens,omitempty"`
+	reasoningTokensPresent   bool
+}
+
+func (details ResponsesOutputTokensDetails) MarshalJSON() ([]byte, error) {
+	type detailsAlias ResponsesOutputTokensDetails
+	var reasoningTokens *int
+	if details.reasoningTokensPresent || details.ReasoningTokens != 0 {
+		reasoningTokens = &details.ReasoningTokens
+	}
+	return json.Marshal(struct {
+		detailsAlias
+		ReasoningTokens *int `json:"reasoning_tokens,omitempty"`
+	}{detailsAlias: detailsAlias(details), ReasoningTokens: reasoningTokens})
 }
 
 // ---------------------------------------------------------------------------
@@ -931,6 +969,7 @@ type ChatTokenDetails struct {
 	AcceptedPredictionTokens int                     `json:"accepted_prediction_tokens,omitempty"`
 	RejectedPredictionTokens int                     `json:"rejected_prediction_tokens,omitempty"`
 	cacheWriteTokensPresent  bool
+	reasoningTokensPresent   bool
 }
 
 func (details *ChatTokenDetails) UnmarshalJSON(data []byte) error {
@@ -954,14 +993,18 @@ func (details *ChatTokenDetails) UnmarshalJSON(data []byte) error {
 
 func (details ChatTokenDetails) MarshalJSON() ([]byte, error) {
 	type detailsAlias ChatTokenDetails
-	var cacheWriteTokens *int
+	var cacheWriteTokens, reasoningTokens *int
 	if details.cacheWriteTokensPresent || details.CacheWriteTokens != 0 {
 		cacheWriteTokens = &details.CacheWriteTokens
+	}
+	if details.reasoningTokensPresent || details.ReasoningTokens != 0 {
+		reasoningTokens = &details.ReasoningTokens
 	}
 	return json.Marshal(struct {
 		detailsAlias
 		CacheWriteTokens *int `json:"cache_write_tokens,omitempty"`
-	}{detailsAlias: detailsAlias(details), CacheWriteTokens: cacheWriteTokens})
+		ReasoningTokens  *int `json:"reasoning_tokens,omitempty"`
+	}{detailsAlias: detailsAlias(details), CacheWriteTokens: cacheWriteTokens, ReasoningTokens: reasoningTokens})
 }
 
 func (details *ChatTokenDetails) cacheCreationInputTokens() int {

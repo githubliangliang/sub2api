@@ -457,12 +457,13 @@ func completionDetailsFromResponses(src *ResponsesOutputTokensDetails) *ChatToke
 	if src == nil {
 		return nil
 	}
-	if src.ReasoningTokens == 0 && src.AudioTokens == 0 &&
+	if !src.reasoningTokensPresent && src.ReasoningTokens == 0 && src.AudioTokens == 0 &&
 		src.AcceptedPredictionTokens == 0 && src.RejectedPredictionTokens == 0 {
 		return nil
 	}
 	return &ChatTokenDetails{
 		ReasoningTokens:          src.ReasoningTokens,
+		reasoningTokensPresent:   src.reasoningTokensPresent,
 		AudioTokens:              src.AudioTokens,
 		AcceptedPredictionTokens: src.AcceptedPredictionTokens,
 		RejectedPredictionTokens: src.RejectedPredictionTokens,

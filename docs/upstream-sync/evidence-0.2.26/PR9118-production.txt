@@ -1,0 +1,141 @@
+diff --git a/frontend/src/components/common/ProxySelector.vue b/frontend/src/components/common/ProxySelector.vue
+index a441d6cee..9e25ccbdf 100644
+--- a/frontend/src/components/common/ProxySelector.vue
++++ b/frontend/src/components/common/ProxySelector.vue
+@@ -85,13 +85,6 @@
+             <div class="min-w-0 flex-1">
+               <div class="flex items-center gap-2">
+                 <span class="truncate font-medium">{{ proxy.name }}</span>
+-                <!-- Account count badge -->
+-                <span
+-                  v-if="proxy.account_count !== undefined"
+-                  class="inline-flex flex-shrink-0 items-center rounded bg-gray-100 px-1.5 py-0.5 text-xs text-gray-600 dark:bg-dark-600 dark:text-gray-400"
+-                >
+-                  {{ proxy.account_count }}
+-                </span>
+                 <!-- Test result badges -->
+                 <template v-if="testResults[proxy.id]">
+                   <span
+@@ -118,6 +111,16 @@
+               </div>
+             </div>
+ 
++            <!-- Account count: accounts currently bound to this proxy -->
++            <span
++              v-if="proxy.account_count !== undefined"
++              class="account-count-badge"
++              :title="t('admin.proxies.selectorAccountCountTitle')"
++              data-test="proxy-account-count"
++            >
++              {{ t('admin.proxies.selectorAccountCount', proxy.account_count) }}
++            </span>
++
+             <!-- Individual test button -->
+             <button
+               type="button"
+@@ -399,6 +402,11 @@ onUnmounted(() => {
+   @apply text-gray-500 dark:text-dark-400;
+ }
+ 
++.account-count-badge {
++  @apply inline-flex flex-shrink-0 items-center whitespace-nowrap rounded px-1.5 py-0.5 text-xs tabular-nums;
++  @apply bg-gray-100 text-gray-600 dark:bg-dark-600 dark:text-gray-400;
++}
++
+ .test-btn {
+   @apply flex-shrink-0 rounded p-1;
+   @apply text-gray-400 hover:text-emerald-600 dark:hover:text-emerald-400;
+diff --git a/frontend/src/i18n/locales/en/admin/resources.ts b/frontend/src/i18n/locales/en/admin/resources.ts
+index 4fa1d3b45..e97396375 100644
+--- a/frontend/src/i18n/locales/en/admin/resources.ts
++++ b/frontend/src/i18n/locales/en/admin/resources.ts
+@@ -76,6 +76,8 @@ export default {
+       copyProxyUrl: 'Copy Proxy URL',
+       urlCopied: 'Proxy URL copied',
+       searchProxies: 'Search proxies...',
++      selectorAccountCount: '{count} account | {count} accounts',
++      selectorAccountCountTitle: 'Accounts currently using this proxy',
+       allProtocols: 'All Protocols',
+       allStatus: 'All Status',
+       protocols: {
+diff --git a/frontend/src/i18n/locales/zh/admin/resources.ts b/frontend/src/i18n/locales/zh/admin/resources.ts
+index 270f93419..7574e54fb 100644
+--- a/frontend/src/i18n/locales/zh/admin/resources.ts
++++ b/frontend/src/i18n/locales/zh/admin/resources.ts
+@@ -112,6 +112,8 @@ export default {
+       allProtocols: '全部协议',
+       allStatus: '全部状态',
+       searchProxies: '搜索代理...',
++      selectorAccountCount: '{count} 个账号',
++      selectorAccountCountTitle: '当前绑定此代理的账号数',
+       protocols: {
+         http: 'HTTP',
+         https: 'HTTPS',
+diff --git a/frontend/src/views/admin/AccountsView.vue b/frontend/src/views/admin/AccountsView.vue
+index 0f46ea3b7..6c79d925f 100644
+--- a/frontend/src/views/admin/AccountsView.vue
++++ b/frontend/src/views/admin/AccountsView.vue
+@@ -467,7 +467,7 @@
+       </template>
+       <template #pagination><Pagination v-if="pagination.total > 0" :page="pagination.page" :total="pagination.total" :page-size="pagination.page_size" @update:page="handlePageChange" @update:pageSize="handlePageSizeChange" /></template>
+     </TablePageLayout>
+-    <CreateAccountModal :show="showCreate" :proxies="proxies" :groups="groups" @close="showCreate = false" @created="reload" />
++    <CreateAccountModal :show="showCreate" :proxies="proxies" :groups="groups" @close="showCreate = false" @created="handleAccountsCreated" />
+     <EditAccountModal :show="showEdit" :account="edAcc" :proxies="proxies" :groups="groups" @close="showEdit = false" @updated="handleAccountUpdated" />
+     <ReAuthAccountModal :show="showReAuth" :account="reAuthAcc" @close="closeReAuthModal" @reauthorized="handleAccountUpdated" />
+     <AccountTestModal :show="showTest" :account="testingAcc" @close="closeTestModal" />
+@@ -622,6 +622,36 @@ const showTest = ref(false)
+ const showStats = ref(false)
+ const showErrorPassthrough = ref(false)
+ const showTLSFingerprintProfiles = ref(false)
++
++// Proxy account counts change whenever accounts are created, deleted, imported
++// or rebound, so reload them each time a proxy-picking dialog opens. Only a
++// response newer than the last applied one is used, so a slow older response
++// never overwrites fresher counts, while a failed newer request does not
++// discard an older success; a failed refresh keeps the previous list.
++let proxiesLoadSeq = 0
++let proxiesAppliedSeq = 0
++const loadProxies = async (): Promise<void> => {
++  const seq = ++proxiesLoadSeq
++  try {
++    const list: AccountProxy[] = await adminAPI.proxies.getAllWithCount()
++    if (seq > proxiesAppliedSeq) {
++      proxiesAppliedSeq = seq
++      proxies.value = list
++    }
++  } catch (error: unknown) {
++    console.error('Failed to load proxies:', error)
++  }
++}
++watch([showCreate, showEdit, showBulkEdit], (open: boolean[], wasOpen: boolean[] | undefined) => {
++  if (open.some((isOpen: boolean, i: number) => isOpen && !wasOpen?.[i])) void loadProxies()
++})
++// Batch creation can partially succeed and keep the dialog open for the
++// remaining items, so refresh counts on every successful creation too.
++const handleAccountsCreated = (): void => {
++  void reload()
++  void loadProxies()
++}
++
+ const edAcc = ref<Account | null>(null)
+ const tempUnschedAcc = ref<Account | null>(null)
+ const deletingAcc = ref<Account | null>(null)
+@@ -2621,15 +2651,10 @@ onMounted(async () => {
+ 
+   load()
+   loadUpstreamBillingProbeGlobalState()
+-  const [proxiesResult, groupsResult] = await Promise.allSettled([
+-    adminAPI.proxies.getAllWithCount(),
++  const [, groupsResult] = await Promise.allSettled([
++    loadProxies(),
+     adminAPI.groups.getAll()
+   ])
+-  if (proxiesResult.status === 'fulfilled') {
+-    proxies.value = proxiesResult.value
+-  } else {
+-    console.error('Failed to load proxies:', proxiesResult.reason)
+-  }
+   if (groupsResult.status === 'fulfilled') {
+     groups.value = groupsResult.value
+   } else {

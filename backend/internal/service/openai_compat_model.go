@@ -135,10 +135,17 @@ func openAICompatAnthropicReasoningEffort(req *apicompat.AnthropicRequest, upstr
 	if convertedEffort == "none" {
 		return convertedEffort
 	}
-	if req == nil || req.OutputConfig == nil || !strings.EqualFold(strings.TrimSpace(req.OutputConfig.Effort), "max") {
+	effort := ""
+	if req != nil && req.OutputConfig != nil {
+		effort = strings.TrimSpace(req.OutputConfig.Effort)
+	}
+	if effort == "" && convertedEffort == "medium" && isDeepSeekCodexModel(upstreamModel) {
+		return "high"
+	}
+	if !strings.EqualFold(effort, "max") {
 		return convertedEffort
 	}
-	if normalized := normalizeOpenAIReasoningEffortForModel(req.OutputConfig.Effort, upstreamModel); normalized != "" {
+	if normalized := normalizeOpenAIReasoningEffortForModel(effort, upstreamModel); normalized != "" {
 		return normalized
 	}
 	return convertedEffort

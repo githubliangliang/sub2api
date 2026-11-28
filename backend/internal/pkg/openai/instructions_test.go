@@ -19,6 +19,8 @@ func TestCodexBaseInstructionsForModel(t *testing.T) {
 		model    string
 		wantHead string
 	}{
+		{"gpt-5.6", "You are Codex, an agent based on GPT-5"},
+		{"vendor/GPT-5.6_SOL-2026-09-01", "You are Codex, an agent based on GPT-5"},
 		{"gpt-6-astra", "You are Codex, an agent based on GPT-6"},
 		{"gpt-6", "You are Codex, an agent based on GPT-6"},
 		{"openai/gpt-6-astra", "You are Codex, an agent based on GPT-6"},
@@ -48,5 +50,27 @@ func TestCodexBaseInstructionsForModel(t *testing.T) {
 		if !strings.HasPrefix(got, c.wantHead) {
 			t.Errorf("model %q: got prefix %q, want %q", c.model, firstLine(got), c.wantHead)
 		}
+	}
+}
+
+func TestCodexBaseInstructionsSelectFrozenTemplate(t *testing.T) {
+	for model, want := range map[string]string{
+		"vendor/GPT-6_SOL-2026-09-01":   instructionsGPT6Sol,
+		"openai/gpt-6-luna-none":        instructionsGPT6Luna,
+		"openai/gpt-6-luna-2026-09-01":  instructionsGPT6Luna,
+		"openai/gpt-5.6-sol":            instructionsGPT56,
+		"gpt-6":                         instructionsGPT6Astra,
+		"gpt-6.1-sol-high":              codexInstructionsTemplate(CodexGPT61SolMetadata),
+		"gpt-6.1-terra":                 codexInstructionsTemplate(CodexGPT61TerraMetadata),
+		"openai/gpt-6.2-sol-2026-09-01": codexInstructionsTemplate(CodexGPT62SolMetadata),
+		"openai/gpt-6.2-astra-max":      codexInstructionsTemplate(CodexGPT62AstraMetadata),
+		"gpt-5.4":                       instructionsGPT55,
+		"gpt-5.60-unknown":              instructionsGPT55,
+	} {
+		t.Run(model, func(t *testing.T) {
+			if got := CodexBaseInstructionsForModel(model); got != want || strings.TrimSpace(got) == "" {
+				t.Fatalf("template head = %q, expected %q", firstLine(got), firstLine(want))
+			}
+		})
 	}
 }

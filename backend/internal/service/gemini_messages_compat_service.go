@@ -3011,35 +3011,44 @@ func isValidBase64(data string) bool {
 
 func extractGeminiUsage(data []byte) *ClaudeUsage {
 	usage := gjson.GetBytes(data, "usageMetadata")
-	if !usage.Exists() {
+	if !usage.IsObject() {
 		return nil
 	}
-	prompt := int(usage.Get("promptTokenCount").Int())
-	cand := int(usage.Get("candidatesTokenCount").Int())
-	cached := int(usage.Get("cachedContentTokenCount").Int())
-	thoughts := int(usage.Get("thoughtsTokenCount").Int())
+	prompt := usage.Get("promptTokenCount")
+	cand := usage.Get("candidatesTokenCount")
+	cached := usage.Get("cachedContentTokenCount")
+	thoughts := usage.Get("thoughtsTokenCount")
 
 	// 从 candidatesTokensDetails 提取 IMAGE 模态 token 数
-	imageTokens := 0
+	var imageTokens gjson.Result
 	candidateDetails := usage.Get("candidatesTokensDetails")
-	if candidateDetails.Exists() {
+	if candidateDetails.IsArray() {
 		candidateDetails.ForEach(func(_, detail gjson.Result) bool {
 			if detail.Get("modality").String() == "IMAGE" {
-				imageTokens = int(detail.Get("tokenCount").Int())
-				return false
+				if tokens := detail.Get("tokenCount"); tokens.Type == gjson.Number {
+					imageTokens = tokens
+					return false
+				}
 			}
 			return true
 		})
+	}
+	// A metadata-only frame must not replace usage from an earlier frame.
+	// An explicitly reported zero is still a reading.
+	if prompt.Type != gjson.Number && cand.Type != gjson.Number && cached.Type != gjson.Number &&
+		thoughts.Type != gjson.Number && imageTokens.Type != gjson.Number {
+		return nil
 	}
 
 	// 注意：Gemini 的 promptTokenCount 包含 cachedContentTokenCount，
 	// 但 Claude 的 input_tokens 不包含 cache_read_input_tokens，需要减去。
 	// prompt 被拦截时上游可能只报 cachedContentTokenCount，差值下限为 0。
+	cacheReadTokens := int(cached.Int())
 	return &ClaudeUsage{
-		InputTokens:          max(prompt-cached, 0),
-		OutputTokens:         cand + thoughts,
-		CacheReadInputTokens: cached,
-		ImageOutputTokens:    imageTokens,
+		InputTokens:          max(int(prompt.Int())-cacheReadTokens, 0),
+		OutputTokens:         int(cand.Int() + thoughts.Int()),
+		CacheReadInputTokens: cacheReadTokens,
+		ImageOutputTokens:    int(imageTokens.Int()),
 	}
 }
 

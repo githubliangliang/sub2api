@@ -844,19 +844,13 @@ type openaiNonStreamingResultPassthrough struct {
 	imageOutputSizes []string
 }
 
-const openAIStreamKeepaliveBytesKey = "openai_stream_keepalive_bytes"
-
 // recordOpenAIStreamKeepaliveBytes 累计写给客户端的 SSE 心跳注释字节。
 // 心跳不是语义输出，failover 判定用的"已写出字节"必须把它扣掉。
 func recordOpenAIStreamKeepaliveBytes(c *gin.Context, written int) {
 	if c == nil || written <= 0 {
 		return
 	}
-	current := 0
-	if value, ok := c.Get(openAIStreamKeepaliveBytesKey); ok {
-		current, _ = value.(int)
-	}
-	c.Set(openAIStreamKeepaliveBytesKey, current+written)
+	openAIStreamKeepaliveCounter(c).Add(int64(written))
 }
 
 func openAIStreamClientOutputStarted(c *gin.Context, localStarted bool) bool {

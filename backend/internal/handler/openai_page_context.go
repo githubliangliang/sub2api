@@ -14,7 +14,19 @@ var codexSelectedPageName = regexp.MustCompile(`^codex_apps_selected_page_part_(
 // Codex injects external context without a model tool call. Keep it as untrusted
 // user text, including on history replay and mixed bootstrap turns.
 func normalizeCodexPageContext(body []byte) ([]byte, bool) {
-	if !mayContainCodexCallOutputCandidate(body, "codex_apps_open_page", "codex_apps_selected_page_part_", "browser_info", "goal_objective", "untrusted_context", "ide_context", "untrusted_content", "proposed_plan") || !hasUniqueJSONMembers(body) {
+	return normalizeCodexContext(body, "")
+}
+
+func normalizeCodexTerminalContext(body []byte) ([]byte, bool) {
+	return normalizeCodexContext(body, "terminal_info")
+}
+
+func normalizeCodexContext(body []byte, onlyName string) ([]byte, bool) {
+	names := []string{"codex_apps_open_page", "codex_apps_selected_page_part_", "browser_info", "terminal_info", "goal_objective", "untrusted_context", "ide_context", "untrusted_content", "proposed_plan"}
+	if onlyName != "" {
+		names = []string{onlyName}
+	}
+	if !mayContainCodexCallOutputCandidate(body, names...) || !hasUniqueJSONMembers(body) {
 		return body, false
 	}
 	var request map[string]json.RawMessage
@@ -46,6 +58,9 @@ func normalizeCodexPageContext(body []byte) ([]byte, bool) {
 			}
 		}
 		name := readString("name")
+		if onlyName != "" && name != onlyName {
+			continue
+		}
 		var output *string
 		if json.Unmarshal(item["output"], &output) != nil || output == nil || !validCodexUntrustedContext(name, *output) {
 			continue
@@ -86,7 +101,7 @@ func normalizeCodexPageContext(body []byte) ([]byte, bool) {
 
 func validCodexUntrustedContext(name, output string) bool {
 	switch name {
-	case "browser_info", "goal_objective", "untrusted_context", "ide_context":
+	case "browser_info", "terminal_info", "goal_objective", "untrusted_context", "ide_context":
 		return strings.TrimSpace(output) != ""
 	case "untrusted_content":
 		return true // An unnamed external source may carry empty text.

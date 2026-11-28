@@ -1,11 +1,17 @@
 package service
 
 import (
+	"context"
+	"encoding/json"
+	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
+	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
@@ -108,6 +114,9 @@ func TestWriteOpenAICompactSSEBridge_AfterKeepaliveCommitAppendsEvents(t *testin
 // 收尾（Codex 将其作为终止事件处理），并标记流内错误供 ops 采集。
 func TestWriteOpenAICompactSSEBridge_AfterKeepaliveCommitFailureEmitsFailedEvent(t *testing.T) {
 	c, rec := newCompactBridgeTestContext(t, true)
+	ctx := context.WithValue(c.Request.Context(), ctxkey.Model, "mapped-upstream")
+	ctx = WithCompositeRouteDecision(ctx, CompositeRouteDecision{Matched: true, PublicModel: "client-model", UpstreamModel: "mapped-upstream", TargetPlatform: PlatformOpenAI})
+	c.Request = c.Request.WithContext(ctx)
 	stop := StartOpenAICompactSSEKeepalive(c, keepaliveTestInterval)
 	defer stop()
 	waitForKeepaliveBeats()
@@ -120,6 +129,10 @@ func TestWriteOpenAICompactSSEBridge_AfterKeepaliveCommitFailureEmitsFailedEvent
 	require.Equal(t, "failed", gjson.Get(events[0][1], "response.status").String())
 	require.Contains(t, gjson.Get(events[0][1], "response.error.message").String(), "upstream exploded")
 	require.NotEmpty(t, gjson.Get(events[0][1], "response.id").String())
+	require.Equal(t, "client-model", gjson.Get(events[0][1], "response.model").String())
+	createdAt := gjson.Get(events[0][1], "response.created_at")
+	require.Equal(t, gjson.Number, createdAt.Type)
+	require.Positive(t, createdAt.Int())
 
 	streamErr, ok := GetOpsStreamError(c)
 	require.True(t, ok)
@@ -310,6 +323,75 @@ func TestOpenAIStreamClientOutputStarted_IgnoresCompactKeepaliveBytes(t *testing
 	_, err := c.Writer.Write([]byte("real-output"))
 	require.NoError(t, err)
 	require.True(t, openAIStreamClientOutputStarted(c, false))
+}
+
+func TestOpenAICompactKeepaliveCounterSurvivesReplacement(t *testing.T) {
+	c, _ := newCompactBridgeTestContext(t, true)
+	initialWriter := c.Writer
+	stop1 := StartOpenAICompactSSEKeepalive(c, time.Hour)
+	defer stop1()
+	first := getOpenAICompactSSEKeepalive(c)
+	require.True(t, first.beat())
+	stop2 := StartOpenAICompactSSEKeepalive(c, time.Hour)
+	require.False(t, first.beat())
+	second := getOpenAICompactSSEKeepalive(c)
+	require.True(t, second.beat())
+	require.Equal(t, -1, OpenAICompactKeepaliveAdjustedWrittenSize(c))
+	stop2()
+	require.Same(t, initialWriter, c.Writer)
+	_, err := c.Writer.WriteString(": stream\n\n")
+	require.NoError(t, err)
+	recordOpenAIStreamKeepaliveBytes(c, len(": stream\n\n"))
+	stop3 := StartOpenAICompactSSEKeepalive(c, time.Hour)
+	defer stop3()
+	require.Equal(t, -1, OpenAICompactKeepaliveAdjustedWrittenSize(c))
+	require.True(t, StopOpenAICompactSSEKeepaliveCommitted(c))
+	_, err = c.Writer.WriteString("data")
+	require.NoError(t, err)
+	require.Equal(t, 4, OpenAICompactKeepaliveAdjustedWrittenSize(c))
+}
+
+func TestOpenAICompactFailureFieldsAcrossHTTP(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	router := gin.New()
+	router.POST("/v1/responses/compact", func(c *gin.Context) {
+		c.Request = c.Request.WithContext(context.WithValue(c.Request.Context(), ctxkey.Model, "client-model"))
+		MarkOpenAICompactClientStream(c)
+		stop := StartOpenAICompactSSEKeepalive(c, time.Hour)
+		defer stop()
+		getOpenAICompactSSEKeepalive(c).beat()
+		NextOpenAIResponsesSequence(c)
+		writeOpenAICompactSSEBridge(c, http.StatusBadGateway, []byte(`{"error":{"message":"synthetic failure"}}`))
+		writeOpenAICompactSSEFailureMessage(c, 502, "upstream_error", "duplicate")
+	})
+	srv := httptest.NewServer(router)
+	defer srv.Close()
+	client := srv.Client()
+	client.Timeout = time.Second
+	reply, err := client.Post(srv.URL+"/v1/responses/compact", "application/json", strings.NewReader("{}"))
+	require.NoError(t, err)
+	defer func() { _ = reply.Body.Close() }()
+	body, err := io.ReadAll(reply.Body)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, reply.StatusCode)
+	events := parseCompactBridgeSSE(t, stripKeepaliveComments(string(body)))
+	require.Len(t, events, 1)
+	require.Equal(t, "response.failed", events[0][0])
+	var event struct {
+		Type           string `json:"type"`
+		SequenceNumber int64  `json:"sequence_number"`
+		Response       struct {
+			Model     string `json:"model"`
+			Status    string `json:"status"`
+			CreatedAt int64  `json:"created_at"`
+		} `json:"response"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(events[0][1]), &event))
+	require.Equal(t, events[0][0], event.Type)
+	require.EqualValues(t, 1, event.SequenceNumber)
+	require.Equal(t, "client-model", event.Response.Model)
+	require.Equal(t, "failed", event.Response.Status)
+	require.Positive(t, event.Response.CreatedAt)
 }
 
 // fast policy block 在心跳未提交时保持 403 JSON 原语义。

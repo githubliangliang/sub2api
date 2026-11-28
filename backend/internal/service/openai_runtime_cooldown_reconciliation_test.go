@@ -39,7 +39,7 @@ func TestRuntimeCooldownSnapshotLagFailsOpenBeforeDBRecheck(t *testing.T) {
 	cache := &openAISnapshotCacheStub{snapshotAccounts: []*Account{&stale}, accountsByID: map[int64]*Account{93: &stale}}
 	snapshot := NewSchedulerSnapshotService(cache, nil, repo, nil, nil)
 	svc := &OpenAIGatewayService{cfg: &config.Config{RunMode: config.RunModeSimple}, schedulerSnapshot: snapshot, accountRepo: repo}
-	svc.tempUnscheduleOpenAITransportError(ctx, account, "proxy credential expired")
+	svc.tempUnscheduleOpenAITransportError(ctx, account, "proxy credential expired", openAITransportErrorTempUnschedDuration)
 	require.True(t, svc.isOpenAIAccountRuntimeBlocked(account))
 	candidates, err := svc.listSchedulableAccounts(ctx, nil, PlatformOpenAI)
 	require.NoError(t, err)
@@ -57,7 +57,7 @@ func TestRuntimeCooldownSnapshotLagFailsOpenBeforeDBRecheck(t *testing.T) {
 func TestRuntimeCooldownPersistenceFailureFailsOpen(t *testing.T) {
 	account := &Account{ID: 94, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Status: StatusActive, Schedulable: true}
 	svc := &OpenAIGatewayService{accountRepo: &cooldownReconciliationRepo{account: account, writeErr: errors.New("database write failed")}}
-	svc.tempUnscheduleOpenAITransportError(context.Background(), account, "proxy refused")
+	svc.tempUnscheduleOpenAITransportError(context.Background(), account, "proxy refused", openAIReachabilityTempUnschedDuration)
 	require.True(t, svc.isOpenAIAccountRuntimeBlocked(account))
 	require.False(t, svc.isOpenAIAccountRequestRuntimeBlocked(account, "gpt-5"))
 	require.False(t, svc.isOpenAIAccountRuntimeBlocked(account))

@@ -85,5 +85,21 @@ describe('buildAccountUsageRefreshKey', () => {
     expect(buildAccountUsageRefreshKey(base)).toBe(buildOpenAIUsageRefreshKey(base))
     expect(buildAccountUsageRefreshKey({ ...base, platform: 'anthropic', type: 'apikey' })).toBe('')
     expect(buildAccountUsageRefreshKey({ ...base, platform: 'antigravity' })).toBe('')
+    expect(buildAccountUsageRefreshKey({ ...base, platform: 'grok' })).toBe('')
+  })
+
+  it.each([
+    ['oauth_type', 'code_assist', 'google_one'],
+    ['project_id', '', 'legacy-project'],
+    ['tier_id', 'free-tier', 'standard-tier'],
+    ['base_url', '', 'https://example.test']
+  ])('refreshes Gemini usage when %s changes', (field, previous, next) => {
+    const account = {
+      id: 1, platform: 'gemini' as const, type: 'oauth' as const,
+      updated_at: '', credentials: { [field]: previous, access_token: 'old' },
+    }
+    const key = buildAccountUsageRefreshKey(account)
+    expect(buildAccountUsageRefreshKey({ ...account, credentials: { ...account.credentials, [field]: next } })).not.toBe(key)
+    expect(buildAccountUsageRefreshKey({ ...account, credentials: { ...account.credentials, access_token: 'new' } })).toBe(key)
   })
 })

@@ -66,7 +66,7 @@ func (r *compatStreamUsageBillingRepo) Apply(ctx context.Context, cmd *service.U
 }
 
 const compatStreamUsagePartialStream = "event: message_start\n" +
-	`data: {"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","content":[],"model":"claude-sonnet-4.5","usage":{"input_tokens":12,"output_tokens":1}}}` + "\n\n" +
+	`data: {"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","content":[],"model":"claude-sonnet-4.5","usage":{"input_tokens":12,"output_tokens":1,"output_tokens_details":{"thinking_tokens":1}}}}` + "\n\n" +
 	"event: content_block_start\n" +
 	`data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}` + "\n\n" +
 	"event: content_block_delta\n" +
@@ -136,26 +136,51 @@ func runCompatStreamUsageHandlerWithLedger(t *testing.T, endpoint, upstreamStrea
 	}
 
 	body := `{"model":"claude-sonnet-4.5","stream":true,"input":"hello"}`
-	if endpoint == "chat/completions" {
+	if endpoint == "chat/completions" || endpoint == "messages" {
 		body = `{"model":"claude-sonnet-4.5","stream":true,"messages":[{"role":"user","content":"hello"}]}`
 	}
-	c, _ := gin.CreateTestContext(run.rec)
-	c.Request = httptest.NewRequest(http.MethodPost, "/v1/"+endpoint, bytes.NewBufferString(body))
-	c.Request.Header.Set("Content-Type", "application/json")
-	if cancelDuringUpstream {
-		ctx, cancel := context.WithCancel(c.Request.Context())
-		defer cancel()
-		c.Request = c.Request.WithContext(ctx)
-		run.upstream.cancelClient = cancel
-	}
 	apiKey := &service.APIKey{ID: 9302, UserID: 9303, GroupID: &groupID, Group: group, User: &service.User{ID: 9303, Balance: 100}}
-	c.Set(string(middleware.ContextKeyAPIKey), apiKey)
-	c.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: 9303})
-
-	if endpoint == "chat/completions" {
-		h.ChatCompletions(c)
+	handle := func(c *gin.Context) {
+		if cancelDuringUpstream {
+			ctx, cancel := context.WithCancel(c.Request.Context())
+			defer cancel()
+			c.Request = c.Request.WithContext(ctx)
+			run.upstream.cancelClient = cancel
+		}
+		c.Set(string(middleware.ContextKeyAPIKey), apiKey)
+		c.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: 9303})
+		switch endpoint {
+		case "messages":
+			h.Messages(c)
+		case "chat/completions":
+			h.ChatCompletions(c)
+		default:
+			h.Responses(c)
+		}
+	}
+	path := "/v1/" + endpoint
+	if endpoint == "messages" {
+		finished := make(chan struct{})
+		router := gin.New()
+		router.POST(path, func(c *gin.Context) {
+			defer close(finished)
+			handle(c)
+		})
+		server := httptest.NewServer(router)
+		defer server.Close()
+		resp, err := server.Client().Post(server.URL+path, "application/json", strings.NewReader(body))
+		require.NoError(t, err)
+		_, err = io.Copy(run.rec.Body, resp.Body)
+		require.NoError(t, err)
+		require.NoError(t, resp.Body.Close())
+		run.rec.Code = resp.StatusCode
+		run.rec.HeaderMap = resp.Header.Clone()
+		<-finished
 	} else {
-		h.Responses(c)
+		c, _ := gin.CreateTestContext(run.rec)
+		c.Request = httptest.NewRequest(http.MethodPost, path, bytes.NewBufferString(body))
+		c.Request.Header.Set("Content-Type", "application/json")
+		handle(c)
 	}
 	return run
 }

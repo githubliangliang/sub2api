@@ -1,0 +1,339 @@
+diff --git a/backend/internal/handler/openai_images.go b/backend/internal/handler/openai_images.go
+index 9510fb060..d7d3055f3 100644
+--- a/backend/internal/handler/openai_images.go
++++ b/backend/internal/handler/openai_images.go
+@@ -292,6 +292,7 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
+ 						h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, requestModel, false, result), false, nil, err)
+ 					} else {
+ 						h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, requestModel, false, result), true, nil)
++						h.recordOpenAIImagesSafetyRefusal(c, apiKey, account, clientRequestModel, parsed.Prompt, imageUpstreamErr)
+ 					}
+ 					logEvent := "openai.images.upstream_user_error"
+ 					if retryableServerError {
+diff --git a/backend/internal/handler/openai_images_safety.go b/backend/internal/handler/openai_images_safety.go
+new file mode 100644
+index 000000000..548024209
+--- /dev/null
++++ b/backend/internal/handler/openai_images_safety.go
+@@ -0,0 +1,61 @@
++package handler
++
++import (
++	"context"
++	"time"
++
++	"github.com/Wei-Shaw/sub2api/internal/service"
++	"github.com/gin-gonic/gin"
++)
++
++const imageSafetyRecordTimeout = 30 * time.Second
++
++// recordOpenAIImagesSafetyRefusal 在图像上游以安全系统拒绝终结请求时，异步把事件
++// 写入风控中心。拒绝已经返回给用户，这里只做留证，不影响响应。
++func (h *OpenAIGatewayHandler) recordOpenAIImagesSafetyRefusal(c *gin.Context, apiKey *service.APIKey, account *service.Account, model string, prompt string, upErr *service.OpenAIImagesUpstreamError) {
++	cmSvc := h.contentModerationService
++	if cmSvc == nil || c == nil || !service.IsOpenAIImagesSafetyRefusal(upErr) {
++		return
++	}
++	// 在 gin.Context 回收前把需要的值拍成标量。
++	// request_id 取 context 中网关自己的 ID（与运维错误日志、转发前审核日志同源）：
++	// 响应头里的 X-Request-Id 属于可透传头，可能已被上游的 x-request-id 覆盖。
++	requestID := ""
++	if c.Request != nil {
++		requestID = contentModerationRequestID(c.Request.Context())
++	}
++	if requestID == "" {
++		requestID = c.Writer.Header().Get("X-Request-Id")
++	}
++	in := service.ImageSafetyRecordInput{
++		RequestID:         requestID,
++		Endpoint:          GetInboundEndpoint(c),
++		Model:             model,
++		Prompt:            prompt,
++		UpstreamStatus:    upErr.StatusCode,
++		UpstreamType:      upErr.ErrorType,
++		UpstreamCode:      upErr.Code,
++		UpstreamMessage:   upErr.Message,
++		UpstreamRequestID: upErr.UpstreamRequestID,
++	}
++	if apiKey != nil {
++		in.APIKeyID = apiKey.ID
++		in.APIKeyName = apiKey.Name
++		in.GroupID = apiKey.GroupID
++		if apiKey.User != nil {
++			in.UserID = apiKey.User.ID
++			in.UserEmail = apiKey.User.Email
++		}
++		if apiKey.Group != nil {
++			in.GroupName = apiKey.Group.Name
++		}
++	}
++	if account != nil {
++		in.Provider = account.Platform
++	}
++	go func() {
++		ctx, cancel := context.WithTimeout(context.Background(), imageSafetyRecordTimeout)
++		defer cancel()
++		cmSvc.RecordImageSafetyEvent(ctx, in)
++	}()
++}
+diff --git a/backend/internal/repository/content_moderation_repo.go b/backend/internal/repository/content_moderation_repo.go
+index 20142bfd5..2e31a506b 100644
+--- a/backend/internal/repository/content_moderation_repo.go
++++ b/backend/internal/repository/content_moderation_repo.go
+@@ -280,7 +280,9 @@ func buildContentModerationLogWhere(filter service.ContentModerationLogFilter) (
+ 	case "pass", "allow":
+ 		where = append(where, "l.flagged = FALSE AND l.error = ''")
+ 	case "error":
+-		where = append(where, "l.error <> ''")
++		// image_safety keeps the upstream rejection in error; it is a hit, not an
++		// audit failure. Literal must match service.ContentModerationActionImageSafety.
++		where = append(where, "l.error <> '' AND l.action <> 'image_safety'")
+ 	}
+ 	if filter.GroupID != nil {
+ 		add("l.group_id = $%d", *filter.GroupID)
+diff --git a/backend/internal/service/content_moderation_image_safety.go b/backend/internal/service/content_moderation_image_safety.go
+new file mode 100644
+index 000000000..4b80dfd07
+--- /dev/null
++++ b/backend/internal/service/content_moderation_image_safety.go
+@@ -0,0 +1,185 @@
++package service
++
++import (
++	"context"
++	"fmt"
++	"log/slog"
++	"net/http"
++	"strings"
++	"time"
++)
++
++// ContentModerationActionImageSafety 是上游图像安全系统拒绝生图时写入风控中心的 action。
++const ContentModerationActionImageSafety = "image_safety"
++
++// IsOpenAIImagesSafetyRefusal 判断一次终态图像上游错误是否为上游安全系统拒绝。
++//
++// 只认 400：上游安全拒绝（如 "Your request was rejected by the safety system"）
++// 与 Responses 生图兜底合成的 content_policy_violation 都是 400；其余状态码
++// 描述的是账号/上游故障而不是用户内容。
++//
++// 判定顺序：
++//  1. 明确的安全类 error.code 直接认定（包括 Azure 带 param=prompt 的
++//     content_filter）；response.incomplete 只有在 content_filter/moderation
++//     原因下才会是 400，同样认定。
++//  2. 只能看文案时更保守：带 error.param 的 400 是参数校验错误，排除；文案
++//     是"未知/不支持的参数"之类时排除；关键词表不含单独的 "moderation"——
++//     images 接口自身有 moderation 参数，兼容上游常回
++//     "Unrecognized request argument supplied: moderation" 且 param 为 null。
++//     误报会留存无辜用户的提示词，宁可漏记也不误记。
++func IsOpenAIImagesSafetyRefusal(err *OpenAIImagesUpstreamError) bool {
++	if err == nil || err.StatusCode != http.StatusBadRequest {
++		return false
++	}
++	code := strings.ToLower(strings.TrimSpace(err.Code))
++	if code == "response_incomplete" ||
++		code == "moderation_blocked" ||
++		code == "contentfilter" ||
++		strings.Contains(code, "content_filter") ||
++		strings.Contains(code, "content_policy") ||
++		strings.Contains(code, "policy_violation") ||
++		strings.Contains(code, "safety_violation") ||
++		strings.Contains(code, "responsibleaipolicyviolation") {
++		return true
++	}
++	if strings.TrimSpace(err.Param) != "" {
++		return false
++	}
++	return isImageSafetyRefusalMessage(err.Message)
++}
++
++var imageSafetyParameterErrorMarkers = []string{
++	"unrecognized request argument",
++	"unknown parameter",
++	"unsupported parameter",
++	"unexpected parameter",
++	"invalid parameter",
++	"invalid value",
++	"unrecognized parameter",
++}
++
++var imageSafetyRefusalMarkers = []string{
++	"safety system", "safety policy", "safety violation",
++	"content policy", "content_policy", "content filter", "content_filter",
++	"content management policy", "moderation_blocked",
++	"安全系统", "安全策略", "安全政策", "内容政策", "内容审核", "违规内容", "不适合生成",
++}
++
++func isImageSafetyRefusalMessage(message string) bool {
++	lower := strings.ToLower(message)
++	for _, marker := range imageSafetyParameterErrorMarkers {
++		if strings.Contains(lower, marker) {
++			return false
++		}
++	}
++	for _, marker := range imageSafetyRefusalMarkers {
++		if strings.Contains(lower, marker) {
++			return true
++		}
++	}
++	return false
++}
++
++// ImageSafetyRecordInput 是一次图像上游安全拒绝的风控记录入参。
++type ImageSafetyRecordInput struct {
++	RequestID         string
++	UserID            int64
++	UserEmail         string
++	APIKeyID          int64
++	APIKeyName        string
++	GroupID           *int64
++	GroupName         string
++	Endpoint          string
++	Provider          string
++	Model             string
++	Prompt            string
++	UpstreamStatus    int
++	UpstreamType      string
++	UpstreamCode      string
++	UpstreamMessage   string
++	UpstreamRequestID string
++}
++
++// RecordImageSafetyEvent 把一次图像上游安全拒绝写入风控中心日志，仅作留证。
++//
++// 拒绝已由网关原样返回给用户；本方法是事后记录，不改变响应。上游安全系统对
++// 图像存在误判，因此记录固定为 risk_control_log_only：不写哈希黑名单、不计入
++// 自动封号次数、不发邮件。受 risk_control_enabled 总开关与内容审核
++// group/model scope 约束，不受内容审核 Enabled/Mode/sample 约束（与
++// cyber_policy 记录一致）。
++func (s *ContentModerationService) RecordImageSafetyEvent(ctx context.Context, in ImageSafetyRecordInput) {
++	if s == nil || s.repo == nil {
++		return
++	}
++	runtimeSnapshot, err := s.loadRuntimeSnapshot(ctx)
++	if err != nil {
++		slog.Warn("content_moderation.image_safety_runtime_snapshot_load_failed", "error", err)
++		return
++	}
++	if !runtimeSnapshot.riskControlEnabled {
++		return
++	}
++	cfg := runtimeSnapshot.config
++	if !cfg.includesGroup(in.GroupID) || !cfg.includesModel(in.Model) {
++		return
++	}
++	var userID *int64
++	if in.UserID > 0 {
++		userID = &in.UserID
++	}
++	var apiKeyID *int64
++	if in.APIKeyID > 0 {
++		apiKeyID = &in.APIKeyID
++	}
++	provider := strings.TrimSpace(in.Provider)
++	if provider == "" {
++		provider = PlatformOpenAI
++	}
++	log := &ContentModerationLog{
++		RequestID:       in.RequestID,
++		UserID:          userID,
++		UserEmail:       in.UserEmail,
++		APIKeyID:        apiKeyID,
++		APIKeyName:      in.APIKeyName,
++		GroupID:         cloneInt64Ptr(in.GroupID),
++		GroupName:       in.GroupName,
++		Endpoint:        in.Endpoint,
++		Provider:        provider,
++		Model:           in.Model,
++		Mode:            ContentModerationModeRiskControlLogOnly,
++		Action:          ContentModerationActionImageSafety,
++		Flagged:         true,
++		HighestCategory: ContentModerationActionImageSafety,
++		HighestScore:    1.0,
++		InputExcerpt:    trimRunes(redactContentModerationSecrets(strings.TrimSpace(in.Prompt)), maxModerationExcerptRunes),
++		Error:           trimRunes(redactContentModerationSecrets(formatImageSafetyUpstreamDetail(in)), maxModerationExcerptRunes*4),
++		CreatedAt:       time.Now(),
++	}
++	if err := s.repo.CreateLog(ctx, log); err != nil {
++		slog.Warn("content_moderation.image_safety_create_log_failed", "user_id", in.UserID, "endpoint", in.Endpoint, "error", err)
++	}
++}
++
++func formatImageSafetyUpstreamDetail(in ImageSafetyRecordInput) string {
++	parts := make([]string, 0, 4)
++	if in.UpstreamStatus > 0 {
++		parts = append(parts, fmt.Sprintf("upstream_status=%d", in.UpstreamStatus))
++	}
++	if v := strings.TrimSpace(in.UpstreamType); v != "" {
++		parts = append(parts, "type="+v)
++	}
++	if v := strings.TrimSpace(in.UpstreamCode); v != "" {
++		parts = append(parts, "code="+v)
++	}
++	if v := strings.TrimSpace(in.UpstreamRequestID); v != "" {
++		parts = append(parts, "upstream_request_id="+v)
++	}
++	detail := strings.Join(parts, " ")
++	if msg := strings.TrimSpace(in.UpstreamMessage); msg != "" {
++		if detail != "" {
++			detail += "\n"
++		}
++		detail += msg
++	}
++	return detail
++}
+diff --git a/frontend/src/i18n/locales/en/admin/channels.ts b/frontend/src/i18n/locales/en/admin/channels.ts
+index 27edf020d..2d26bbac9 100644
+--- a/frontend/src/i18n/locales/en/admin/channels.ts
++++ b/frontend/src/i18n/locales/en/admin/channels.ts
+@@ -528,6 +528,7 @@ export default {
+         block: 'Blocked',
+         keywordBlock: 'Keyword Blocked',
+         cyberPolicy: 'Cyber policy',
++        imageSafety: 'Image safety rejection',
+         error: 'Error',
+       },
+     },
+diff --git a/frontend/src/i18n/locales/zh/admin/channels.ts b/frontend/src/i18n/locales/zh/admin/channels.ts
+index 5f120d048..25c639ba8 100644
+--- a/frontend/src/i18n/locales/zh/admin/channels.ts
++++ b/frontend/src/i18n/locales/zh/admin/channels.ts
+@@ -528,6 +528,7 @@ export default {
+         block: '拦截',
+         keywordBlock: '关键词拦截',
+         cyberPolicy: '网络安全策略',
++        imageSafety: '生图安全拒绝',
+         error: '异常',
+       },
+     },
+diff --git a/frontend/src/views/admin/RiskControlView.vue b/frontend/src/views/admin/RiskControlView.vue
+index 2b7276c22..e377bfc54 100644
+--- a/frontend/src/views/admin/RiskControlView.vue
++++ b/frontend/src/views/admin/RiskControlView.vue
+@@ -1091,7 +1091,7 @@
+               {{ engineLabel(inputDetailRow.engine_meta.engine) }} · {{ inputDetailRow.engine_meta.model || '-' }} · {{ inputDetailRow.engine_meta.rules_version || '-' }}
+               <span v-if="inputDetailRow.engine_meta.skipped_images"> · {{ t('admin.riskControl.skippedImages', { count: inputDetailRow.engine_meta.skipped_images }) }}</span>
+             </template>
+-            <template v-else>{{ ['cyber_policy', 'keyword_block', 'hash_block'].includes(inputDetailRow.action) ? '-' : t('admin.riskControl.legacyAuditSource') }}</template>
++            <template v-else>{{ ['cyber_policy', 'image_safety', 'keyword_block', 'hash_block'].includes(inputDetailRow.action) ? '-' : t('admin.riskControl.legacyAuditSource') }}</template>
+           </div>
+           <div class="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+             <div class="rounded-lg border border-gray-100 bg-gray-50 p-4 dark:border-dark-700 dark:bg-dark-800/70">
+@@ -2231,6 +2231,7 @@ function modeDescription(mode: ModerationMode): string {
+ 
+ function resultLabel(row: ContentModerationLog): string {
+   if (row.action === 'cyber_policy') return t('admin.riskControl.action.cyberPolicy')
++  if (row.action === 'image_safety') return t('admin.riskControl.action.imageSafety')
+   if (row.action === 'keyword_block') return t('admin.riskControl.action.keywordBlock')
+   if (row.action === 'block') return t('admin.riskControl.action.block')
+   if (row.action === 'error' || row.error) return t('admin.riskControl.action.error')
+@@ -2240,6 +2241,8 @@ function resultLabel(row: ContentModerationLog): string {
+ 
+ function resultBadgeClass(row: ContentModerationLog): string {
+   if (row.action === 'block' || row.action === 'keyword_block' || row.action === 'cyber_policy') return 'bg-red-100 text-red-700 dark:bg-red-900/30 dark:text-red-300'
++  // image_safety stores the upstream rejection in `error`; it is a log-only hit, not an audit failure.
++  if (row.action === 'image_safety') return 'bg-pink-100 text-pink-700 dark:bg-pink-900/30 dark:text-pink-300'
+   if (row.action === 'error' || row.error) return 'bg-amber-100 text-amber-700 dark:bg-amber-900/30 dark:text-amber-300'
+   if (row.flagged) return 'bg-pink-100 text-pink-700 dark:bg-pink-900/30 dark:text-pink-300'
+   return 'bg-green-100 text-green-700 dark:bg-green-900/30 dark:text-green-300'

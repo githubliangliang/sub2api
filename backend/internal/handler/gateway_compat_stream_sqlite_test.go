@@ -5,6 +5,7 @@ package handler
 import (
 	"database/sql"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/Wei-Shaw/sub2api/internal/repository"
@@ -15,7 +16,7 @@ import (
 
 func TestCompatibilityPartialUsageSettlesDeletedKeyOnceSQLite(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	for _, endpoint := range []string{"chat/completions", "responses"} {
+	for _, endpoint := range []string{"messages", "chat/completions", "responses"} {
 		for _, tc := range []struct {
 			name   string
 			remove bool
@@ -54,6 +55,11 @@ func TestCompatibilityPartialUsageSettlesDeletedKeyOnceSQLite(t *testing.T) {
 				require.Len(t, run.billingRepo.commands, 1)
 				cmd := run.billingRepo.commands[0]
 				require.Equal(t, 12, cmd.InputTokens)
+				if tc.cancel {
+					require.Equal(t, 7, cmd.OutputTokens)
+				} else {
+					require.Equal(t, 1, cmd.OutputTokens)
+				}
 				require.Positive(t, cmd.BalanceCost)
 				require.Positive(t, cmd.AccountQuotaCost)
 				var balance, quota float64
@@ -63,8 +69,11 @@ func TestCompatibilityPartialUsageSettlesDeletedKeyOnceSQLite(t *testing.T) {
 				require.InDelta(t, cmd.AccountQuotaCost, quota, 1e-10)
 				// Replay through the actual handler and recorder; the same request
 				// must not settle the user/account a second time, even after deletion.
-				replay := runCompatStreamUsageHandlerWithLedger(t, endpoint, stream, true, ledger, tc.cancel)
+				replayStream := strings.Replace(stream, `,"output_tokens_details":{"thinking_tokens":1}`, "", 1)
+				replay := runCompatStreamUsageHandlerWithLedger(t, endpoint, replayStream, true, ledger, tc.cancel)
 				require.Len(t, replay.billingRepo.commands, 1)
+				require.Equal(t, cmd.BalanceCost, replay.billingRepo.commands[0].BalanceCost)
+				require.Equal(t, cmd.AccountQuotaCost, replay.billingRepo.commands[0].AccountQuotaCost)
 				var afterBalance, afterQuota float64
 				var dedup int
 				require.NoError(t, db.QueryRow(`SELECT balance FROM users WHERE id=9303`).Scan(&afterBalance))

@@ -973,6 +973,9 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 				}()
 			}
 			if isResponseCreate {
+				if hooks != nil && hooks.NormalizeClientPayload != nil {
+					payload, _ = hooks.NormalizeClientPayload(payload)
+				}
 				if account.IsOpenAI() && isOpenAIResponsesLiteWebSocketPayload(payload) {
 					litePayload, _, liteErr := normalizeOpenAIResponsesLitePayloadForAccount(payload, account)
 					if liteErr != nil {

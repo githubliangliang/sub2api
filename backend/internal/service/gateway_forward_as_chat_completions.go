@@ -203,6 +203,8 @@ func (s *GatewayService) ForwardAsChatCompletions(
 		return nil, fmt.Errorf("upstream error: %d %s", resp.StatusCode, upstreamMsg)
 	}
 
+	s.sampleAnthropicBridgeSessionWindow(ctx, account, resp)
+
 	reasoningEffort := NormalizeClaudeOutputEffort(gjson.GetBytes(forwardedBody, "output_config.effort").String())
 	reasoningEffort = ApplyThinkingEnabledFallback(reasoningEffort, forwardedBody, mappedModel)
 
@@ -437,6 +439,7 @@ func (s *GatewayService) handleCCStreamingFromAnthropic(
 
 	stream := newAnthropicCompatStream(s.cfg, c, resp, "forward_as_cc", requestID)
 	defer stream.stop()
+	toolStream := newToolRewriteStream(toolNameRewriteFromContext(c))
 
 	resultWithUsage := func() *ForwardResult {
 		return &ForwardResult{
@@ -516,6 +519,12 @@ func (s *GatewayService) handleCCStreamingFromAnthropic(
 		}
 		stream.flush(c)
 	}
+	processReassembled := func(payload string) {
+		var event apicompat.AnthropicStreamEvent
+		if json.Unmarshal([]byte(payload), &event) == nil {
+			processAnthropicEvent(&event)
+		}
+	}
 
 	for {
 		line, ok := stream.nextLine()
@@ -552,9 +561,18 @@ func (s *GatewayService) handleCCStreamingFromAnthropic(
 		if stream.upstreamErrType != "" {
 			break
 		}
-		processAnthropicEvent(&event)
+		toolStream.prepare(payload, func(reassembled string) {
+			if reassembled == payload {
+				processAnthropicEvent(&event)
+			} else {
+				processReassembled(reassembled)
+			}
+		})
 	}
 
+	if stream.outputStarted && !stream.clientDisconnected && (c.Request == nil || c.Request.Context().Err() == nil) {
+		toolStream.flush(processReassembled)
+	}
 	if failure := stream.failure(); failure != nil {
 		return finishAnthropicCompatStreamFailure(c, stream, failure, resultWithUsage(), func() error {
 			return writeAnthropicCompatCCStreamFailure(c, failure)

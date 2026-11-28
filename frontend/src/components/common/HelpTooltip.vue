@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref, useTemplateRef, nextTick } from 'vue'
+import { computed, ref, useId, useTemplateRef, watch } from 'vue'
+import { useFloatingTooltip } from '@/composables/useFloatingTooltip'
 
 const props = withDefaults(defineProps<{
   content?: string
@@ -13,11 +14,14 @@ const props = withDefaults(defineProps<{
 const show = ref(false)
 const triggerRef = useTemplateRef<HTMLElement>('trigger')
 const tooltipRef = useTemplateRef<HTMLElement>('tooltip')
-const tooltipStyle = ref({ top: '0px', left: '0px' })
+const tooltipId = useId()
+const { style: tooltipStyle, below, arrowLeft } = useFloatingTooltip(
+  computed(() => show.value ? triggerRef.value : null),
+  tooltipRef,
+)
 
 function openTooltip() {
   show.value = true
-  nextTick(updatePosition)
 }
 
 function closeTooltip() {
@@ -29,9 +33,16 @@ function onEnter() {
   openTooltip()
 }
 
-function onLeave() {
+function onLeave(event: MouseEvent) {
   if (props.trigger !== 'hover') return
+  if (event.relatedTarget instanceof Node && tooltipRef.value?.contains(event.relatedTarget)) return
+  if (triggerRef.value?.contains(document.activeElement)) return
   closeTooltip()
+}
+
+function onTooltipLeave(event: MouseEvent) {
+  if (event.relatedTarget instanceof Node && triggerRef.value?.contains(event.relatedTarget)) return
+  if (props.trigger === 'hover' && !triggerRef.value?.contains(document.activeElement)) closeTooltip()
 }
 
 function onClick(event: MouseEvent) {
@@ -53,48 +64,32 @@ function onDocumentClick(event: MouseEvent) {
 }
 
 function onDocumentKeydown(event: KeyboardEvent) {
-  if (props.trigger !== 'click') return
   if (event.key === 'Escape') {
     closeTooltip()
   }
 }
 
-function onViewportChange() {
-  if (!show.value) return
-  updatePosition()
-}
-
-function updatePosition() {
-  const el = triggerRef.value
-  if (!el) return
-  const rect = el.getBoundingClientRect()
-  tooltipStyle.value = {
-    top: `${rect.top + window.scrollY}px`,
-    left: `${rect.left + rect.width / 2 + window.scrollX}px`,
-  }
-}
-
-onMounted(() => {
+watch(show, (visible, _, onCleanup) => {
+  if (!visible) return
   document.addEventListener('click', onDocumentClick, true)
   document.addEventListener('keydown', onDocumentKeydown)
-  window.addEventListener('resize', onViewportChange)
-  window.addEventListener('scroll', onViewportChange, true)
-})
-
-onBeforeUnmount(() => {
-  document.removeEventListener('click', onDocumentClick, true)
-  document.removeEventListener('keydown', onDocumentKeydown)
-  window.removeEventListener('resize', onViewportChange)
-  window.removeEventListener('scroll', onViewportChange, true)
+  onCleanup(() => {
+    document.removeEventListener('click', onDocumentClick, true)
+    document.removeEventListener('keydown', onDocumentKeydown)
+  })
 })
 </script>
 
 <template>
-  <div
+  <span
     ref="trigger"
     class="group relative ml-1 inline-flex items-center align-middle"
+    :tabindex="props.trigger === 'hover' && !$slots.trigger ? 0 : undefined"
+    :aria-describedby="show ? tooltipId : undefined"
     @mouseenter="onEnter"
     @mouseleave="onLeave"
+    @focusin="onEnter"
+    @focusout="props.trigger === 'hover' && closeTooltip()"
     @click="onClick"
   >
     <!-- Trigger Icon -->
@@ -119,12 +114,15 @@ onBeforeUnmount(() => {
       <div
         ref="tooltip"
         v-show="show"
+        :id="tooltipId"
         role="tooltip"
         :class="[
-          'fixed z-[99999] -translate-x-1/2 -translate-y-full rounded-lg bg-gray-900 p-3 text-xs leading-relaxed text-white shadow-xl ring-1 ring-white/10 dark:bg-gray-800',
+          'fixed z-[99999] rounded-lg bg-gray-900 text-xs leading-relaxed text-white shadow-xl ring-1 ring-white/10 before:absolute before:inset-x-0 before:h-2.5 dark:bg-gray-800',
+          below ? 'before:bottom-full' : 'before:top-full',
           props.widthClass,
         ]"
-        :style="{ top: `calc(${tooltipStyle.top} - 8px)`, left: tooltipStyle.left }"
+        :style="{ ...tooltipStyle, maxWidth: 'min(100% - 16px, 32rem)' }"
+        @mouseleave="onTooltipLeave"
       >
         <button
           v-if="props.trigger === 'click'"
@@ -137,9 +135,14 @@ onBeforeUnmount(() => {
             <path stroke-linecap="round" stroke-linejoin="round" d="M6 18L18 6M6 6l12 12" />
           </svg>
         </button>
-        <slot>{{ content }}</slot>
-        <div class="absolute -bottom-1 left-1/2 h-2 w-2 -translate-x-1/2 rotate-45 bg-gray-900 dark:bg-gray-800"></div>
+        <div class="max-h-[calc(100dvh-1rem)] overflow-auto p-3 [overflow-wrap:anywhere]" :class="{ 'pr-8': props.trigger === 'click' }">
+          <slot>{{ content }}</slot>
+        </div>
+        <div
+          :class="['pointer-events-none absolute h-2 w-2 -translate-x-1/2 rotate-45 bg-gray-900 dark:bg-gray-800', below ? '-top-1' : '-bottom-1']"
+          :style="{ left: arrowLeft }"
+        ></div>
       </div>
     </Teleport>
-  </div>
+  </span>
 </template>

@@ -1,0 +1,335 @@
+diff --git a/backend/internal/handler/dto/mappers.go b/backend/internal/handler/dto/mappers.go
+index ab8884240..79f43eae9 100644
+--- a/backend/internal/handler/dto/mappers.go
++++ b/backend/internal/handler/dto/mappers.go
+@@ -763,6 +763,28 @@ func UsageLogFromService(l *service.UsageLog) *UsageLog {
+ 	return &u
+ }
+ 
++// ApplyResponseModel fills ResponseModel with the final response model of l
++// (upstream_response_model → upstream_model → model). It is left empty when the
++// final model equals the client-facing requested model, so users only ever see
++// "requested model" and "final response model", never the mapping chain.
++func (u *UsageLog) ApplyResponseModel(l *service.UsageLog) {
++	if u == nil || l == nil {
++		return
++	}
++	final := strings.TrimSpace(derefString(l.UpstreamResponseModel))
++	if final == "" {
++		final = strings.TrimSpace(derefString(l.UpstreamModel))
++	}
++	if final == "" {
++		final = strings.TrimSpace(l.Model)
++	}
++	if final == "" || final == u.Model {
++		u.ResponseModel = nil
++		return
++	}
++	u.ResponseModel = &final
++}
++
+ // UsageLogFromServiceAdmin converts a service UsageLog to DTO for admin users.
+ // It includes minimal Account info (ID, Name only) and IP address.
+ func UsageLogFromServiceAdmin(l *service.UsageLog) *AdminUsageLog {
+diff --git a/backend/internal/handler/dto/types.go b/backend/internal/handler/dto/types.go
+index d79f33f69..3c1c63f7c 100644
+--- a/backend/internal/handler/dto/types.go
++++ b/backend/internal/handler/dto/types.go
+@@ -604,6 +604,11 @@ type UsageLog struct {
+ 	AccountID int64  `json:"account_id"`
+ 	RequestID string `json:"request_id"`
+ 	Model     string `json:"model"`
++	// ResponseModel is the final model that actually answered the request. It is
++	// only populated for regular users when the record's channel enables
++	// features_config.expose_response_model and it differs from Model. The
++	// intermediate mapping chain is never exposed.
++	ResponseModel *string `json:"response_model,omitempty"`
+ 	// ServiceTier records the OpenAI service tier used for billing, e.g. "priority" / "flex".
+ 	ServiceTier *string `json:"service_tier,omitempty"`
+ 	// ReasoningEffort is the client-requested effort (mapping-hidden, like Model).
+diff --git a/backend/internal/handler/usage_handler.go b/backend/internal/handler/usage_handler.go
+index eb212679c..70303e5a2 100644
+--- a/backend/internal/handler/usage_handler.go
++++ b/backend/internal/handler/usage_handler.go
+@@ -50,6 +50,7 @@ type UsageHandler struct {
+ 	apiKeyService  *service.APIKeyService
+ 	opsService     *service.OpsService
+ 	settingService *service.SettingService
++	channelService *service.ChannelService
+ }
+ 
+ // NewUsageHandler creates a new UsageHandler
+@@ -58,15 +59,51 @@ func NewUsageHandler(
+ 	apiKeyService *service.APIKeyService,
+ 	opsService *service.OpsService,
+ 	settingService *service.SettingService,
++	channelService *service.ChannelService,
+ ) *UsageHandler {
+ 	return &UsageHandler{
+ 		usageService:   usageService,
+ 		apiKeyService:  apiKeyService,
+ 		opsService:     opsService,
+ 		settingService: settingService,
++		channelService: channelService,
+ 	}
+ }
+ 
++// userUsageLogs 将使用记录转换为普通用户 DTO。对于所属渠道开启了
++// "向用户显示实际响应模型"的记录，额外填充 response_model。
++// 渠道开关一次性从渠道内存缓存中批量读取，不产生额外数据库查询。
++func (h *UsageHandler) userUsageLogs(c *gin.Context, records []service.UsageLog) []dto.UsageLog {
++	var exposed map[int64]bool
++	if h.channelService != nil && len(records) > 0 {
++		seen := make(map[int64]struct{}, 2)
++		ids := make([]int64, 0, 2)
++		for i := range records {
++			if records[i].ChannelID == nil {
++				continue
++			}
++			id := *records[i].ChannelID
++			if _, ok := seen[id]; ok {
++				continue
++			}
++			seen[id] = struct{}{}
++			ids = append(ids, id)
++		}
++		exposed = h.channelService.ResponseModelExposedChannels(c.Request.Context(), ids)
++	}
++
++	acceptLanguage := c.GetHeader("Accept-Language")
++	out := make([]dto.UsageLog, 0, len(records))
++	for i := range records {
++		item := dto.UsageLogFromService(&records[i]).Localized(acceptLanguage)
++		if records[i].ChannelID != nil && exposed[*records[i].ChannelID] {
++			item.ApplyResponseModel(&records[i])
++		}
++		out = append(out, *item)
++	}
++	return out
++}
++
+ func (h *UsageHandler) parseUserUsageFilters(c *gin.Context, requireRange bool) (*userUsageFilters, bool) {
+ 	subject, ok := middleware2.GetAuthSubjectFromContext(c)
+ 	if !ok {
+@@ -252,11 +289,7 @@ func (h *UsageHandler) List(c *gin.Context) {
+ 		return
+ 	}
+ 
+-	out := make([]dto.UsageLog, 0, len(records))
+-	for i := range records {
+-		out = append(out, *dto.UsageLogFromService(&records[i]).Localized(c.GetHeader("Accept-Language")))
+-	}
+-	response.Paginated(c, out, result.Total, page, pageSize)
++	response.Paginated(c, h.userUsageLogs(c, records), result.Total, page, pageSize)
+ }
+ 
+ // ListErrors handles listing the current user's failed requests (redacted).
+@@ -400,7 +433,7 @@ func (h *UsageHandler) GetByID(c *gin.Context) {
+ 		return
+ 	}
+ 
+-	response.Success(c, dto.UsageLogFromService(record).Localized(c.GetHeader("Accept-Language")))
++	response.Success(c, &h.userUsageLogs(c, []service.UsageLog{*record})[0])
+ }
+ 
+ // Stats handles getting usage statistics
+diff --git a/backend/internal/service/channel.go b/backend/internal/service/channel.go
+index 05eddd058..65d4d4b83 100644
+--- a/backend/internal/service/channel.go
++++ b/backend/internal/service/channel.go
+@@ -312,6 +312,20 @@ func (c *Channel) IsBedrockCCCompatEnabled(platform string) bool {
+ 	return ok && enabled
+ }
+ 
++// featureKeyExposeResponseModel is the Channel.FeaturesConfig key that lets
++// regular users see the final upstream response model in their usage records.
++const featureKeyExposeResponseModel = "expose_response_model"
++
++// IsResponseModelExposed 返回该渠道是否允许普通用户在使用记录中看到实际响应模型。
++// 默认关闭；仅暴露请求模型与最终响应模型，不暴露中间映射链。
++func (c *Channel) IsResponseModelExposed() bool {
++	if c == nil || c.FeaturesConfig == nil {
++		return false
++	}
++	enabled, ok := c.FeaturesConfig[featureKeyExposeResponseModel].(bool)
++	return ok && enabled
++}
++
+ // deepCopyFeaturesConfig creates a deep copy of FeaturesConfig to prevent cache pollution.
+ func deepCopyFeaturesConfig(src map[string]any) map[string]any {
+ 	dst := make(map[string]any, len(src))
+diff --git a/backend/internal/service/channel_service.go b/backend/internal/service/channel_service.go
+index 4fc1da079..1346258d4 100644
+--- a/backend/internal/service/channel_service.go
++++ b/backend/internal/service/channel_service.go
+@@ -507,6 +507,28 @@ func (s *ChannelService) GetChannelForGroup(ctx context.Context, groupID int64)
+ 	return ch.Clone(), nil
+ }
+ 
++// ResponseModelExposedChannels 返回给定渠道 ID 中开启了"向用户显示实际响应模型"的集合。
++// 只读取内存缓存（与网关热路径共用），不会产生额外的数据库查询。
++func (s *ChannelService) ResponseModelExposedChannels(ctx context.Context, ids []int64) map[int64]bool {
++	if s == nil || len(ids) == 0 {
++		return nil
++	}
++	cache, err := s.loadCache(ctx)
++	if err != nil || cache == nil {
++		return nil
++	}
++	var out map[int64]bool
++	for _, id := range ids {
++		if ch, ok := cache.byID[id]; ok && ch.IsResponseModelExposed() {
++			if out == nil {
++				out = make(map[int64]bool, len(ids))
++			}
++			out[id] = true
++		}
++	}
++	return out
++}
++
+ // GetGroupPlatform 获取分组的平台标识（从缓存）
+ func (s *ChannelService) GetGroupPlatform(ctx context.Context, groupID int64) string {
+ 	cache, err := s.loadCache(ctx)
+diff --git a/frontend/src/components/admin/usage/UsageTable.vue b/frontend/src/components/admin/usage/UsageTable.vue
+index 2ea6a2678..6b3b8483e 100644
+--- a/frontend/src/components/admin/usage/UsageTable.vue
++++ b/frontend/src/components/admin/usage/UsageTable.vue
+@@ -70,6 +70,14 @@
+                 <span class="mr-0.5">↳</span>{{ row.upstream_model }}
+               </div>
+             </div>
++            <div v-else-if="row.response_model && row.response_model !== row.model" class="space-y-0.5">
++              <div class="break-all font-medium text-gray-900 dark:text-white">
++                {{ row.model }}
++              </div>
++              <div class="break-all text-gray-500 dark:text-gray-400" :title="t('usage.responseModel')">
++                <span class="mr-0.5">↳</span>{{ row.response_model }}
++              </div>
++            </div>
+             <span v-else class="font-medium text-gray-900 dark:text-white">{{ row.model }}</span>
+             <div
+               v-if="row.upstream_model_mismatch === true && row.upstream_response_model"
+diff --git a/frontend/src/i18n/locales/en/admin/channels.ts b/frontend/src/i18n/locales/en/admin/channels.ts
+index d2ac27d2b..27edf020d 100644
+--- a/frontend/src/i18n/locales/en/admin/channels.ts
++++ b/frontend/src/i18n/locales/en/admin/channels.ts
+@@ -205,6 +205,8 @@ export default {
+         noGroupsMatch: 'No groups match your search',
+         restrictModels: 'Restrict Models',
+         restrictModelsHint: 'When enabled, only models in the pricing list are allowed. Others will be rejected.',
++        exposeResponseModel: 'Show Actual Model to Users',
++        exposeResponseModelHint: 'When enabled, users can see both the requested model and the actual response model in their usage records (the intermediate mapping chain stays hidden).',
+         defaultPerRequestPrice: 'Default per-request price (fallback when no tier matches)',
+         defaultImagePrice: 'Default image price (fallback when no tier matches)',
+         defaultVideoPrice: 'Default video price per second (fallback when no tier matches)',
+diff --git a/frontend/src/i18n/locales/en/dashboard.ts b/frontend/src/i18n/locales/en/dashboard.ts
+index 5b41a4b23..02e1df348 100644
+--- a/frontend/src/i18n/locales/en/dashboard.ts
++++ b/frontend/src/i18n/locales/en/dashboard.ts
+@@ -372,6 +372,7 @@ export default {
+     model: 'Model',
+     requestedModel: 'Requested',
+     upstreamModel: 'Upstream',
++    responseModel: 'Actual response model',
+ 	  sentUpstreamModel: 'Sent upstream',
+ 	  upstreamResponseModel: 'Upstream response',
+ 	  upstreamModelMismatch: 'Response model mismatch',
+diff --git a/frontend/src/i18n/locales/zh/admin/channels.ts b/frontend/src/i18n/locales/zh/admin/channels.ts
+index 3e7bc09d3..5f120d048 100644
+--- a/frontend/src/i18n/locales/zh/admin/channels.ts
++++ b/frontend/src/i18n/locales/zh/admin/channels.ts
+@@ -205,6 +205,8 @@ export default {
+         noGroupsMatch: '没有匹配的分组',
+         restrictModels: '限制模型',
+         restrictModelsHint: '开启后，仅允许模型定价列表中的模型。不在列表中的模型请求将被拒绝。',
++        exposeResponseModel: '向用户显示实际模型',
++        exposeResponseModelHint: '开启后，用户可在使用记录中看到请求模型与实际响应模型（不包含中间映射链）。',
+         defaultPerRequestPrice: '默认单次价格（未命中层级时使用）',
+         defaultImagePrice: '默认图片价格（未命中层级时使用）',
+         defaultVideoPrice: '默认视频每秒价格（未命中层级时使用）',
+diff --git a/frontend/src/i18n/locales/zh/dashboard.ts b/frontend/src/i18n/locales/zh/dashboard.ts
+index 4bbd070fa..535da0dd4 100644
+--- a/frontend/src/i18n/locales/zh/dashboard.ts
++++ b/frontend/src/i18n/locales/zh/dashboard.ts
+@@ -377,6 +377,7 @@ export default {
+     model: '模型',
+     requestedModel: '请求',
+     upstreamModel: '上游',
++    responseModel: '实际响应模型',
+ 	  sentUpstreamModel: '发往上游',
+ 	  upstreamResponseModel: '上游响应',
+ 	  upstreamModelMismatch: '上游响应模型不一致',
+diff --git a/frontend/src/types/index.ts b/frontend/src/types/index.ts
+index 89eee0887..b1cc2e27c 100644
+--- a/frontend/src/types/index.ts
++++ b/frontend/src/types/index.ts
+@@ -1836,6 +1836,8 @@ export interface UsageLog {
+   account_id: number | null
+   request_id: string
+   model: string
++  /** Final response model; only present for user rows when the channel enables expose_response_model. */
++  response_model?: string | null
+   service_tier?: string | null
+   reasoning_effort?: string | null
+   inbound_endpoint?: string | null
+diff --git a/frontend/src/views/admin/ChannelsView.vue b/frontend/src/views/admin/ChannelsView.vue
+index c53bb7809..4bbcda3fd 100644
+--- a/frontend/src/views/admin/ChannelsView.vue
++++ b/frontend/src/views/admin/ChannelsView.vue
+@@ -219,6 +219,22 @@
+               </p>
+             </div>
+ 
++            <!-- Expose actual response model to users -->
++            <div>
++              <label class="flex items-center gap-2 cursor-pointer">
++                <input
++                  type="checkbox"
++                  v-model="form.expose_response_model"
++                  data-testid="channel-expose-response-model"
++                  class="h-4 w-4 rounded border-gray-300 text-primary-600 focus:ring-primary-500"
++                />
++                <span class="input-label mb-0">{{ t('admin.channels.form.exposeResponseModel', 'Show Actual Model to Users') }}</span>
++              </label>
++              <p class="mt-1 ml-6 text-xs text-gray-400">
++                {{ t('admin.channels.form.exposeResponseModelHint') }}
++              </p>
++            </div>
++
+             <!-- Billing Basis -->
+             <div>
+               <label class="input-label">{{ t('admin.channels.form.billingModelSource', 'Billing Basis') }}</label>
+@@ -771,6 +787,7 @@ const form = reactive({
+   description: '',
+   status: 'active',
+   restrict_models: false,
++  expose_response_model: false,
+   billing_model_source: 'channel_mapped' as string,
+   platforms: [] as PlatformSection[],
+   apply_pricing_to_account_stats: false,
+@@ -1203,6 +1220,8 @@ function formToAPI(): { group_ids: number[], model_pricing: ChannelModelPricing[
+   featuresConfig.bedrock_cc_compat = form.platforms.some(
+     section => section.enabled && section.platform === 'anthropic' && section.bedrock_cc_compat
+   )
++  // Channel-level boolean: lets users see the actual response model in usage records.
++  featuresConfig.expose_response_model = !!form.expose_response_model
+ 
+   return { group_ids: uniqueGroupIds, model_pricing, model_mapping, features_config: featuresConfig }
+ }
+@@ -1373,6 +1392,7 @@ function resetForm() {
+   form.description = ''
+   form.status = 'active'
+   form.restrict_models = false
++  form.expose_response_model = false
+   form.billing_model_source = 'channel_mapped'
+   form.platforms = []
+   form.apply_pricing_to_account_stats = false
+@@ -1395,6 +1415,7 @@ async function openEditDialog(channel: Channel) {
+   form.description = channel.description || ''
+   form.status = channel.status
+   form.restrict_models = channel.restrict_models || false
++  form.expose_response_model = channel.features_config?.expose_response_model === true
+   form.billing_model_source = channel.billing_model_source || 'channel_mapped'
+   form.apply_pricing_to_account_stats = channel.apply_pricing_to_account_stats || false
+   // Must load groups first so apiToForm can map groupID → platform

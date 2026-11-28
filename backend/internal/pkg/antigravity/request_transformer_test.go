@@ -716,6 +716,7 @@ func TestTransformClaudeToGemini_ToolResultImagesReachUpstream(t *testing.T) {
 							{"type":"image","source":{"type":"base64","media_type":"image/png","data":"aGVsbG8="}}
 						]
 					},
+					{"type":"text","text":"Keep this notice."},
 					{
 						"type":"tool_result",
 						"tool_use_id":"toolu_img_1",
@@ -736,7 +737,7 @@ func TestTransformClaudeToGemini_ToolResultImagesReachUpstream(t *testing.T) {
 	require.Len(t, req.Request.Contents, 2)
 
 	userParts := req.Request.Contents[1].Parts
-	require.Len(t, userParts, 4)
+	require.Len(t, userParts, 5)
 
 	require.NotNil(t, userParts[0].FunctionResponse)
 	require.Equal(t, "read_image", userParts[0].FunctionResponse.Name)
@@ -747,11 +748,12 @@ func TestTransformClaudeToGemini_ToolResultImagesReachUpstream(t *testing.T) {
 	require.Equal(t, "read_image", userParts[1].FunctionResponse.Name)
 	require.Equal(t, "Command executed successfully.", userParts[1].FunctionResponse.Response["result"])
 
-	require.NotNil(t, userParts[2].InlineData)
-	require.Equal(t, "image/png", userParts[2].InlineData.MimeType)
-	require.Equal(t, "aGVsbG8=", userParts[2].InlineData.Data)
-
+	require.Equal(t, "Keep this notice.", userParts[2].Text)
 	require.NotNil(t, userParts[3].InlineData)
-	require.Equal(t, "image/jpeg", userParts[3].InlineData.MimeType)
-	require.Equal(t, "d29ybGQ=", userParts[3].InlineData.Data)
+	require.Equal(t, "image/png", userParts[3].InlineData.MimeType)
+	require.Equal(t, "aGVsbG8=", userParts[3].InlineData.Data)
+
+	require.NotNil(t, userParts[4].InlineData)
+	require.Equal(t, "image/jpeg", userParts[4].InlineData.MimeType)
+	require.Equal(t, "d29ybGQ=", userParts[4].InlineData.Data)
 }

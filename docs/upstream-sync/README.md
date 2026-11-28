@@ -1,5 +1,18 @@
 # 上游合并指南
 
+**v0.2.26 第一、第二档已实施（2026-11-28）：** [第一档 41/41](../../openspec/changes/port-upstream-0.2.26-tier1/verification.md) 与[第二档 44/44](../../openspec/changes/port-upstream-0.2.26-tier2/verification.md) 均通过验收。两批共 25 簇。[实施记录](./implementation-0.2.26/README.md) 收录验证结果、最终文件哈希和独立提交复验。下方 Release 评估保留评估当时的状态。
+
+**最新Release评估（2026-11-28）：** [PORTING-0.2.26.md](./PORTING-0.2.26.md) / [证据](./evidence-0.2.26/MANIFEST.md) / [59候选完整决策](./evidence-0.2.26/decisions.md)。v0.2.26于11月28日16:23:08上海时间发布；当前HEAD `04aa2cb7c` / VERSION1.1.28，包含历史两轮完成项、模型广场已提交人工价，以及启动时20份已有tracked修改/3份新源码和原Fast诊断。78非merge、57整PR+VERSION+最终直接revert，257条文件态A2/C158/X85/N12，全部先反后正。建议[第一档F01–F12，41项未勾任务](../../openspec/changes/port-upstream-0.2.26-tier1/README.md)和[第二档S01–S13，44项未勾任务](../../openspec/changes/port-upstream-0.2.26-tier2/README.md)，**均未实施，实施验收槽为空**。
+
+- [x] 官方latest/列表/main与Git交叉冻结；整PR及最终revert完整覆盖，当前dirty工作区私有快照与所有原文件保护。
+- [x] 优先已有Claude Code/Codex/Grok及共享协议/用量/调度：工具历史、缺index并行/截断终态、URL图片、原生部分输出/额度采样、AI Studio签名、粘性CAS/跨重试心跳/能力换号/冷却。
+- [x] 当前6包1798顶层/3625含子例、仅fixture98/213与前端65测试通过；backend22目标顶层失败/13控制或观察、前端4目标失败分开记录。
+- [x] 审核队列实际空闲预留28000000字节，单P构造器28000800→608B/op；仅隔离单文件候选可行性，不是worker/race或生产容量验收。
+- [x] 新两份完整提案和严格校验；旧19变更/494完成任务、历史21实现哈希、模型广场用户修改、原Fast诊断与版本/依赖/schema/生成代码/默认资源均保持。
+- [ ] 后续按选定两档实施；K3.1 Pro、人工图片能力、raw reasoning开关、渠道实际响应模型及新展示仍按需，支付排除。评估不提交/推送/发布/归档/操作实例。
+
+本轮教训：revert标题不能误当merge；按实际dirty快照评估；同名文件逐函数查消费者；透传parser与通用parser分别核验；fixture分支要匹配；构造器28MB收益不能冒充完整生产节省。详见[报告§9](./PORTING-0.2.26.md#9-本轮通用教训)。下方各轮状态保留原时点，不用历史“未实施”覆盖后续完成。
+
 **2026-11-26 用户选择的第二轮历史第一/第二档已实施并完成验收：** [F01–F03 13/13](../../openspec/changes/port-upstream-historical-followup-tier1/verification.md) 修正有效映射目标的Codex生成身份、S3沿用secret加密及属性string/显式清空；[S01–S03 14/14](../../openspec/changes/port-upstream-historical-followup-tier2/verification.md) 隔离用户/分组读取保存及step-up、共享FileReader、管理员模板picker读取/apply会话。真实起点`89060f532`，[实施证据](./implementation-historical-followup/README.md)保存原失败/完整SQLite/Ent/AES/本地HTTP、固定quota/dedup/独立成本/miniredis、backend55包10829/22536（16既有skip）、最终admin445/620、五包race126/253及保护race16/53、前端2329通过/2既有skip、build/lint/typecheck/strict与桌面/移动Chrome。9源/12新增测试最终哈希及历史范围保护独立记录。用户授权本地commit；无push/发布/归档/业务实例操作。版本/依赖/schema/Ent/Wire和资源默认保持；旧17活动变更467任务及18旧实现哈希保留，新27任务完成后总数19/494。下方复评及其未勾选状态保留评估当时的历史原文。
 
 旧项第二轮复评（2026-11-26）：[报告](./UNMERGED-REVIEW-2026-11-26.md) / [24整PR判断](./unmerged-review-2026-11-26/decisions.md) / [证据](./unmerged-review-2026-11-26/README.md)。上一批Token统计/Gemini信号已在`89060f532`完成11任务；18份最终实现文件哈希匹配。以该提交重查上轮未逐项重放的24个旧第三档PR，61文件A0/C46/X13/N2，整PR来源哈希保持。建议[第一档F01–F03，13项未实施任务](../../openspec/changes/port-upstream-historical-followup-tier1/README.md)：非GPT Codex生成身份、S3沿用secret仍加密、属性string/显式清空；[第二档S01–S03，14项未实施任务](../../openspec/changes/port-upstream-historical-followup-tier2/README.md)：用户/分组保存归属、共享FileReader、管理员模板关联列表。均有当前消费者及失败证据，明确从旧第三档子集调整；未开发新按需功能。

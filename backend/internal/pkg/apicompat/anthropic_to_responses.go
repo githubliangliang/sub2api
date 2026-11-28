@@ -394,10 +394,15 @@ func fromResponsesCallID(id string) string {
 	return id
 }
 
-// anthropicImageToDataURI converts an AnthropicImageSource to a data URI string.
-// Returns "" if the source is nil or has no data.
+// anthropicImageToDataURI returns the URL or creates a data URI from inline data.
 func anthropicImageToDataURI(src *AnthropicImageSource) string {
-	if src == nil || src.Data == "" {
+	if src == nil {
+		return ""
+	}
+	if src.Type == "url" {
+		return strings.TrimSpace(src.URL)
+	}
+	if src.Data == "" {
 		return ""
 	}
 	mediaType := src.MediaType

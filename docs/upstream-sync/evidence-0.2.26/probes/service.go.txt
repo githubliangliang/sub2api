@@ -1,0 +1,149 @@
+//go:build unit
+
+package service
+
+import (
+ "context"
+ "errors"
+ "strings"
+ "net/http"
+ "net/http/httptest"
+ "testing"
+ "time"
+ "unsafe"
+ "github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
+ "github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
+ "github.com/stretchr/testify/require"
+ "github.com/tidwall/gjson"
+)
+
+func TestIntake026MessageStartOutput(t *testing.T) {
+ for name, parse := range map[string]func(string,*ClaudeUsage){"standard":newMinimalGatewayService().parseSSEUsage,"passthrough":newMinimalGatewayService().parseSSEUsagePassthrough} {
+  t.Run(name,func(t *testing.T){
+   usage := &ClaudeUsage{}
+   parse(`{"type":"message_start","message":{"usage":{"input_tokens":2,"output_tokens":8,"cache_read_input_tokens":1000}}}`, usage)
+   require.Equal(t,8,usage.OutputTokens)
+  })
+ }
+}
+
+func TestIntake026MessageDeltaControl(t *testing.T) {
+ usage := &ClaudeUsage{}
+ svc := newMinimalGatewayService()
+ svc.parseSSEUsage(`{"type":"message_start","message":{"usage":{"input_tokens":2,"output_tokens":8}}}`,usage)
+ svc.parseSSEUsage(`{"type":"message_delta","usage":{"output_tokens":20}}`,usage)
+ require.Equal(t,20,usage.OutputTokens)
+}
+
+func TestIntake026GeminiEmptyMetadata(t *testing.T) {
+ require.Nil(t,extractGeminiUsage([]byte(`{"usageMetadata":{}}`)))
+}
+
+func TestIntake026GeminiZeroControl(t *testing.T) {
+ got := extractGeminiUsage([]byte(`{"usageMetadata":{"promptTokenCount":0,"candidatesTokenCount":0}}`))
+ require.NotNil(t,got)
+ require.Zero(t,got.OutputTokens)
+}
+
+func TestIntake026ModerationURLImage(t *testing.T) {
+ got := ExtractContentModerationInput(ContentModerationProtocolAnthropicMessages,[]byte(`{"messages":[{"role":"user","content":[{"type":"image","source":{"type":"url","url":"https://images.example.test/cat.png"}}]}]}`))
+ require.Equal(t,[]string{"https://images.example.test/cat.png"},got.Images)
+}
+
+func TestIntake026MCPGroupOverride(t *testing.T) {
+ svc := &AntigravityGatewayService{}
+ ctx := context.WithValue(context.Background(),ctxkey.Group,&Group{MCPXMLInject:false})
+ require.False(t,svc.getClaudeTransformOptions(ctx).EnableMCPXML)
+}
+
+func TestIntake026DeepSeekDefault(t *testing.T) {
+ require.Equal(t,"high",openAICompatAnthropicReasoningEffort(&apicompat.AnthropicRequest{},"deepseek-v4-flash","medium"))
+}
+
+func TestIntake026ExplicitDisabledEffortControl(t *testing.T) {
+ require.Equal(t,"none",openAICompatAnthropicReasoningEffort(&apicompat.AnthropicRequest{},"deepseek-v4-flash","none"))
+}
+
+func TestIntake026CompactFailureIdentity(t *testing.T) {
+ c, rec := newCompactBridgeTestContext(t,true)
+ c.Request = httptest.NewRequest(http.MethodPost,"/v1/responses/compact",nil).WithContext(context.WithValue(context.Background(),ctxkey.Model,"gpt-6.2-sol"))
+ writeOpenAICompactSSEFailureEvent(c,502,"upstream_error","upstream_error","synthetic failure")
+ events := parseCompactBridgeSSE(t,rec.Body.String())
+ require.Len(t,events,1)
+ require.Equal(t,"gpt-6.2-sol",gjson.Get(events[0][1],"response.model").String())
+ require.Positive(t,gjson.Get(events[0][1],"response.created_at").Int())
+}
+
+func TestIntake026CompactSingleTerminalControl(t *testing.T) {
+ c, rec := newCompactBridgeTestContext(t,true)
+ writeOpenAICompactSSEFailureEvent(c,502,"upstream_error","upstream_error","synthetic failure")
+ writeOpenAICompactSSEFailureEvent(c,502,"upstream_error","upstream_error","synthetic failure")
+ require.Len(t,parseCompactBridgeSSE(t,rec.Body.String()),1)
+}
+
+func TestIntake026KeepaliveAcrossAttempts(t *testing.T) {
+ c, _ := newCompactBridgeTestContext(t,true)
+ stop := StartOpenAICompactSSEKeepalive(c,time.Hour)
+ v, _ := c.Get(openAICompactSSEKeepaliveKey)
+ require.True(t,v.(*openAICompactSSEKeepalive).beat())
+ stop()
+ stop2 := StartOpenAICompactSSEKeepalive(c,time.Hour)
+ defer stop2()
+ require.Equal(t,-1,OpenAICompactKeepaliveAdjustedWrittenSize(c))
+}
+
+func TestIntake026IdleModerationQueueObservation(t *testing.T) {
+ svc := NewContentModerationService(nil,nil,nil,nil,nil,nil,nil,nil)
+ t.Logf("eager capacity=%d task bytes=%d reserved payload bytes=%d",cap(svc.asyncQueue),unsafe.Sizeof(contentModerationTask{}),uintptr(cap(svc.asyncQueue))*unsafe.Sizeof(contentModerationTask{}))
+ require.Equal(t,100000,cap(svc.asyncQueue))
+}
+
+var intake026ModerationSink *ContentModerationService
+func BenchmarkIntake026ModerationConstructor(b *testing.B) {
+ b.ReportAllocs()
+ for i:=0;i<b.N;i++ { intake026ModerationSink=NewContentModerationService(nil,nil,nil,nil,nil,nil,nil,nil) }
+}
+
+
+func TestIntake026LegacyGeminiJS(t *testing.T) {
+ require.True(t,geminiClientRejectsSSEComments("google-genai-sdk/1.30.0 gl-node/v24.22.3"))
+}
+func TestIntake026ModernGeminiJSControl(t *testing.T) {
+ require.False(t,geminiClientRejectsSSEComments("google-genai-sdk/1.32.0 gl-node/v24.22.3"))
+}
+func TestIntake026CompactCreatedAt(t *testing.T) {
+ c, rec := newCompactBridgeTestContext(t,true)
+ writeOpenAICompactSSEFailureEvent(c,502,"upstream_error","upstream_error","synthetic failure")
+ events := parseCompactBridgeSSE(t,rec.Body.String())
+ require.Positive(t,gjson.Get(events[0][1],"response.created_at").Int())
+}
+func TestIntake026ReachabilityCooldown(t *testing.T) {
+ repo:=&openaiTransportAccountRepoStub{}
+ svc:=&OpenAIGatewayService{accountRepo:repo}
+ c,_:=newOpenAITransportErrTestContext()
+ before:=time.Now()
+ err:=svc.handleOpenAIUpstreamTransportError(context.Background(),c,&Account{ID:26,Platform:PlatformOpenAI},errors.New("connection refused"),false)
+ require.Error(t,err)
+ require.Len(t,repo.tempUnschedCalls,1)
+ require.WithinDuration(t,before.Add(30*time.Second),repo.tempUnschedCalls[0].until,2*time.Second)
+}
+func TestIntake026ProxyAuthCooldownControl(t *testing.T) {
+ repo:=&openaiTransportAccountRepoStub{}
+ svc:=&OpenAIGatewayService{accountRepo:repo}
+ c,_:=newOpenAITransportErrTestContext()
+ before:=time.Now()
+ _=svc.handleOpenAIUpstreamTransportError(context.Background(),c,&Account{ID:27,Platform:PlatformOpenAI},errors.New("proxy authentication required"),false)
+ require.Len(t,repo.tempUnschedCalls,1)
+ require.WithinDuration(t,before.Add(10*time.Minute),repo.tempUnschedCalls[0].until,2*time.Second)
+}
+func TestIntake026ResponsesToolsCapabilityFailover(t *testing.T) {
+ svc:=&OpenAIGatewayService{accountRepo:&openaiTransportAccountRepoStub{}}
+ body:=[]byte(`{"model":"gpt-6.1-sol","input":"hello","tools":[{"type":"function","name":"exec","parameters":{"type":"object"}}]}`)
+ c,rec:=newOpenAITransportErrTestContext()
+ c.Request=httptest.NewRequest(http.MethodPost,"/v1/responses",strings.NewReader(string(body)))
+ _,err:=svc.forwardResponsesViaRawChatCompletions(context.Background(),c,&Account{ID:26,Platform:PlatformOpenAI,Type:AccountTypeAPIKey},body,time.Now())
+ var failure *UpstreamFailoverError
+ require.ErrorAs(t,err,&failure)
+ require.False(t,failure.ShouldReportAccountScheduleFailure())
+ require.Zero(t,rec.Body.Len())
+}

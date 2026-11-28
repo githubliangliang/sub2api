@@ -1,0 +1,93 @@
+diff --git a/backend/internal/service/openai_gateway_chat_completions_raw.go b/backend/internal/service/openai_gateway_chat_completions_raw.go
+index b94cd845c..ec708af9a 100644
+--- a/backend/internal/service/openai_gateway_chat_completions_raw.go
++++ b/backend/internal/service/openai_gateway_chat_completions_raw.go
+@@ -183,7 +183,7 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletionsWithStartTime(
+ 			return nil, fmt.Errorf("sanitize Grok unsupported fields: %w", err)
+ 		}
+ 	}
+-	upstreamBody = applyOllamaCloudRawChatCompletionsRequest(account, upstreamBody)
++	upstreamBody = applyRawChatCompletionsReasoningCompatRequest(account, upstreamBody)
+ 	upstreamBody = clampOllamaCloudUpstreamMaxTokens(account, upstreamBody)
+ 
+ 	logger.L().Debug("openai chat_completions raw: forwarding without protocol conversion",
+@@ -382,7 +382,7 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
+ 				}
+ 			}
+ 		}
+-		line = applyOllamaCloudRawChatCompletionsSSELine(account, line)
++		line = applyRawChatCompletionsReasoningCompatSSELine(account, line)
+ 		line = stripEmptyChatToolCallIdentityFromSSELine(line)
+ 
+ 		line = s.replaceModelInSSELine(line, upstreamModel, originalModel)
+@@ -549,7 +549,7 @@ func (s *OpenAIGatewayService) bufferRawChatCompletions(
+ 		upstreamRequestID := firstNonEmpty(requestID, resp.Header.Get("xai-request-id"))
+ 		return nil, newGrokMissingUsageFailoverError(c, account, upstreamRequestID)
+ 	}
+-	respBody = applyOllamaCloudRawChatCompletionsResponse(account, respBody)
++	respBody = applyRawChatCompletionsReasoningCompatResponse(account, respBody)
+ 	respBody = s.replaceModelInResponseBody(respBody, upstreamModel, originalModel)
+ 
+ 	if s.responseHeaderFilter != nil {
+diff --git a/backend/internal/service/openai_gateway_ollama_cloud_cc_reasoning.go b/backend/internal/service/openai_gateway_ollama_cloud_cc_reasoning.go
+index d5fecb426..e377a21b9 100644
+--- a/backend/internal/service/openai_gateway_ollama_cloud_cc_reasoning.go
++++ b/backend/internal/service/openai_gateway_ollama_cloud_cc_reasoning.go
+@@ -11,7 +11,14 @@ import (
+ 
+ // Ollama Cloud 的 OpenAI 兼容 /v1/chat/completions 把思维放在 reasoning / thinking，
+ // 而 DeepSeek/OpenAI 客户端只认 reasoning_content。仅在 raw CC 直转路径上做 wire JSON
+-// 双向补齐，不改 CC↔Responses / Anthropic / Grok 桥。
++// 双向补齐，不改 CC↔Responses / Anthropic / Grok 桥。vLLM、SGLang 等自托管上游同样
++// 返回 reasoning，其 OpenAI API Key 账号可通过 OpenAIChatReasoningContentExtraKey 启用
++// 同一套补齐。
++
++// OpenAIChatReasoningContentExtraKey 是账号 extra 中的可选开关，通过 admin 账号更新 API
++// 的 extra 字段设置。为 true 时，OpenAI API Key 账号在 raw CC 直转路径上启用与 Ollama
++// Cloud 相同的 reasoning 字段补齐。
++const OpenAIChatReasoningContentExtraKey = "openai_chat_reasoning_content"
+ 
+ func isOllamaCloudRawChatCompletionsAccount(account *Account) bool {
+ 	if account == nil || account.Platform != PlatformOpenAI || account.Type != AccountTypeAPIKey {
+@@ -47,24 +54,34 @@ func accountHasOllamaCloudUsageExtra(account *Account) bool {
+ 	return false
+ }
+ 
+-// applyOllamaCloudRawChatCompletionsRequest 只做 Ollama Cloud reasoning 归一化；
++// rawChatCompletionsReasoningCompatEnabled 判定 raw CC 直转是否补齐 reasoning 字段：
++// Ollama Cloud 账号默认启用，其余 OpenAI API Key 账号按 OpenAIChatReasoningContentExtraKey 开启。
++func rawChatCompletionsReasoningCompatEnabled(account *Account) bool {
++	if isOllamaCloudRawChatCompletionsAccount(account) {
++		return true
++	}
++	return account != nil && account.Platform == PlatformOpenAI && account.Type == AccountTypeAPIKey &&
++		account.getExtraBool(OpenAIChatReasoningContentExtraKey)
++}
++
++// applyRawChatCompletionsReasoningCompatRequest 只做 reasoning 归一化；
+ // max_tokens clamp 已解耦到独立钩子 clampOllamaCloudUpstreamMaxTokens，由出站方依次调用。
+-func applyOllamaCloudRawChatCompletionsRequest(account *Account, body []byte) []byte {
+-	if !isOllamaCloudRawChatCompletionsAccount(account) || len(body) == 0 {
++func applyRawChatCompletionsReasoningCompatRequest(account *Account, body []byte) []byte {
++	if !rawChatCompletionsReasoningCompatEnabled(account) || len(body) == 0 {
+ 		return body
+ 	}
+ 	return normalizeOllamaCloudChatCompletionsRequest(body)
+ }
+ 
+-func applyOllamaCloudRawChatCompletionsResponse(account *Account, body []byte) []byte {
+-	if !isOllamaCloudRawChatCompletionsAccount(account) || len(body) == 0 {
++func applyRawChatCompletionsReasoningCompatResponse(account *Account, body []byte) []byte {
++	if !rawChatCompletionsReasoningCompatEnabled(account) || len(body) == 0 {
+ 		return body
+ 	}
+ 	return normalizeOllamaCloudChatCompletionsResponseJSON(body)
+ }
+ 
+-func applyOllamaCloudRawChatCompletionsSSELine(account *Account, line string) string {
+-	if !isOllamaCloudRawChatCompletionsAccount(account) || line == "" {
++func applyRawChatCompletionsReasoningCompatSSELine(account *Account, line string) string {
++	if !rawChatCompletionsReasoningCompatEnabled(account) || line == "" {
+ 		return line
+ 	}
+ 	return normalizeOllamaCloudChatCompletionsSSELine(line)

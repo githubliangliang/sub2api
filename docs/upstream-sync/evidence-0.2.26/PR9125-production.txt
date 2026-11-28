@@ -1,0 +1,32 @@
+diff --git a/backend/internal/service/gateway_anthropic_passthrough.go b/backend/internal/service/gateway_anthropic_passthrough.go
+index 23db54eb3..e66726f32 100644
+--- a/backend/internal/service/gateway_anthropic_passthrough.go
++++ b/backend/internal/service/gateway_anthropic_passthrough.go
+@@ -651,6 +651,10 @@ func parseSSEUsagePassthrough(data string, usage *ClaudeUsage) {
+ 		msgUsage := parsed.Get("message.usage")
+ 		if msgUsage.Exists() {
+ 			usage.InputTokens = int(msgUsage.Get("input_tokens").Int())
++			// 与通用解析一致：保留 message_start 已上报的输出用量，message_delta 的累计值随后覆盖。
++			if v := msgUsage.Get("output_tokens").Int(); v > 0 {
++				usage.OutputTokens = int(v)
++			}
+ 
+ 			mergeRawAnthropicCacheCreationUsage(msgUsage, usage)
+ 		}
+diff --git a/backend/internal/service/gateway_upstream_response.go b/backend/internal/service/gateway_upstream_response.go
+index 49e4bc49d..a798d80bc 100644
+--- a/backend/internal/service/gateway_upstream_response.go
++++ b/backend/internal/service/gateway_upstream_response.go
+@@ -1389,6 +1389,12 @@ func (s *GatewayService) extractSSEUsagePatch(event map[string]any) *sseUsagePat
+ 			patch.hasCacheReadInput = true
+ 		}
+ 		applyAnthropicCacheReadAliases(patch, usageObj)
++		// message_start 可能已带非零 output_tokens；流在 message_delta 前中断时它是
++		// 唯一已观测到的输出用量。message_delta 的 output_tokens 是累计值，后续覆盖即可。
++		if v, ok := parseSSEUsageInt(usageObj["output_tokens"]); ok && v > 0 {
++			patch.outputTokens = v
++			patch.hasOutputTokens = true
++		}
+ 		if cc, ok := usageObj["cache_creation"].(map[string]any); ok {
+ 			if v, exists := parseSSEUsageInt(cc["ephemeral_5m_input_tokens"]); exists {
+ 				patch.cacheCreation5mTokens = v

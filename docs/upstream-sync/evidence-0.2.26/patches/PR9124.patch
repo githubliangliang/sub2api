@@ -1,0 +1,167 @@
+diff --git a/backend/internal/pkg/apicompat/chatcompletions_responses_bridge.go b/backend/internal/pkg/apicompat/chatcompletions_responses_bridge.go
+index 27a6d368e..13346e3d8 100644
+--- a/backend/internal/pkg/apicompat/chatcompletions_responses_bridge.go
++++ b/backend/internal/pkg/apicompat/chatcompletions_responses_bridge.go
+@@ -1845,15 +1845,20 @@ func FinalizeChatCompletionsResponsesStream(state *ChatCompletionsToResponsesStr
+ 	// Mirrors cc-switch's finalize_tools.
+ 	events = append(events, closeChatToolItems(state)...)
+ 
++	// 终止事件名必须与 response.status 一致：被 max_tokens 截断的流以
++	// response.incomplete 收尾（与 Anthropic→Responses 转换器及原生上游一致），
++	// 否则只看事件类型的客户端会把截断当作正常完成。
++	eventType := "response.completed"
+ 	status := "completed"
+ 	var incompleteDetails *ResponsesIncompleteDetails
+ 	if state.FinishReason == "length" {
++		eventType = "response.incomplete"
+ 		status = "incomplete"
+ 		incompleteDetails = &ResponsesIncompleteDetails{Reason: "max_output_tokens"}
+ 	}
+ 
+ 	state.CompletedSent = true
+-	events = append(events, chatToResponsesEvent(state, "response.completed", &ResponsesStreamEvent{
++	events = append(events, chatToResponsesEvent(state, eventType, &ResponsesStreamEvent{
+ 		Response: &ResponsesResponse{
+ 			ID:                state.ResponseID,
+ 			Object:            "response",
+diff --git a/backend/internal/pkg/apicompat/chatcompletions_responses_stream_lifecycle_test.go b/backend/internal/pkg/apicompat/chatcompletions_responses_stream_lifecycle_test.go
+index 1a986b60d..3158afa45 100644
+--- a/backend/internal/pkg/apicompat/chatcompletions_responses_stream_lifecycle_test.go
++++ b/backend/internal/pkg/apicompat/chatcompletions_responses_stream_lifecycle_test.go
+@@ -53,7 +53,7 @@ func TestStream_ReasoningOnlySynthesizesVisibleText(t *testing.T) {
+ 	})
+ 
+ 	open := map[int]string{}
+-	var sawTextDelta, sawTextDone, sawMessageDone bool
++	var sawTextDelta, sawTextDone, sawMessageDone, sawIncomplete bool
+ 	for _, e := range events {
+ 		switch e.Type {
+ 		case "response.output_item.added":
+@@ -72,6 +72,9 @@ func TestStream_ReasoningOnlySynthesizesVisibleText(t *testing.T) {
+ 				require.Equal(t, "thinking before final", e.Item.Content[0].Text)
+ 			}
+ 		case "response.completed":
++			t.Fatalf("length-truncated stream must terminate with response.incomplete, got response.completed")
++		case "response.incomplete":
++			sawIncomplete = true
+ 			require.NotNil(t, e.Response)
+ 			require.Equal(t, "incomplete", e.Response.Status)
+ 			require.NotNil(t, e.Response.IncompleteDetails)
+@@ -85,6 +88,7 @@ func TestStream_ReasoningOnlySynthesizesVisibleText(t *testing.T) {
+ 	require.True(t, sawTextDelta, "reasoning-only stream must produce visible text delta")
+ 	require.True(t, sawTextDone, "reasoning-only stream must close visible text part")
+ 	require.True(t, sawMessageDone, "reasoning-only stream must close synthesized message item")
++	require.True(t, sawIncomplete, "length-truncated stream must emit a response.incomplete terminal event")
+ }
+ 
+ func TestStream_ReasoningOnlyBlankDoesNotSynthesizeVisibleText(t *testing.T) {
+@@ -278,6 +282,8 @@ func TestStream_ValidToolCallAtOutputLimitKeepsIncompleteResponse(t *testing.T)
+ 			sawArgsDone = true
+ 			require.Equal(t, `{}`, event.Arguments)
+ 		case "response.completed":
++			t.Fatalf("length-truncated stream must terminate with response.incomplete, got response.completed")
++		case "response.incomplete":
+ 			require.NotNil(t, event.Response)
+ 			sawIncomplete = event.Response.Status == "incomplete"
+ 		}
+diff --git a/backend/internal/pkg/apicompat/chatcompletions_responses_terminal_event_test.go b/backend/internal/pkg/apicompat/chatcompletions_responses_terminal_event_test.go
+new file mode 100644
+index 000000000..4fd431bda
+--- /dev/null
++++ b/backend/internal/pkg/apicompat/chatcompletions_responses_terminal_event_test.go
+@@ -0,0 +1,95 @@
++package apicompat
++
++import (
++	"strings"
++	"testing"
++
++	"github.com/stretchr/testify/require"
++)
++
++// terminalEvents returns every response-level terminal event in order.
++func terminalEvents(events []ResponsesStreamEvent) []ResponsesStreamEvent {
++	var out []ResponsesStreamEvent
++	for _, e := range events {
++		switch e.Type {
++		case "response.completed", "response.incomplete", "response.failed", "response.done":
++			out = append(out, e)
++		}
++	}
++	return out
++}
++
++// A Chat Completions stream truncated by max_tokens (finish_reason=length) must
++// terminate with response.incomplete, matching response.status; a client that
++// switches on the event type otherwise treats the truncation as a normal finish.
++func TestChatBridgeTerminalEvent_LengthEmitsIncomplete(t *testing.T) {
++	events := collectStreamEvents(t, []string{
++		`{"choices":[{"index":0,"delta":{"role":"assistant","content":"partial ans"}}]}`,
++		`{"choices":[{"index":0,"delta":{},"finish_reason":"length"}]}`,
++	})
++
++	terminals := terminalEvents(events)
++	require.Len(t, terminals, 1, "exactly one terminal event")
++	term := terminals[0]
++	require.Equal(t, "response.incomplete", term.Type)
++	require.Equal(t, term.Type, events[len(events)-1].Type, "terminal event must be last")
++	require.NotNil(t, term.Response)
++	require.Equal(t, "incomplete", term.Response.Status)
++	require.NotNil(t, term.Response.IncompleteDetails)
++	require.Equal(t, "max_output_tokens", term.Response.IncompleteDetails.Reason)
++	require.Len(t, term.Response.Output, 1)
++	require.Equal(t, "partial ans", term.Response.Output[0].Content[0].Text)
++
++	sse, err := ResponsesEventToSSE(term)
++	require.NoError(t, err)
++	require.True(t, strings.HasPrefix(sse, "event: response.incomplete\n"), sse)
++}
++
++// Invariant: every non-length finish keeps response.completed / status=completed.
++func TestChatBridgeTerminalEvent_NonLengthKeepsCompleted(t *testing.T) {
++	cases := map[string][]string{
++		"stop": {
++			`{"choices":[{"index":0,"delta":{"role":"assistant","content":"done"}}]}`,
++			`{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`,
++		},
++		"tool_calls": {
++			`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_a","type":"function","function":{"name":"exec","arguments":"{}"}}]}}]}`,
++			`{"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}`,
++		},
++		"no_finish_reason": {
++			`{"choices":[{"index":0,"delta":{"role":"assistant","content":"eof"}}]}`,
++		},
++	}
++	for name, chunks := range cases {
++		t.Run(name, func(t *testing.T) {
++			terminals := terminalEvents(collectStreamEvents(t, chunks))
++			require.Len(t, terminals, 1)
++			require.Equal(t, "response.completed", terminals[0].Type)
++			require.NotNil(t, terminals[0].Response)
++			require.Equal(t, "completed", terminals[0].Response.Status)
++			require.Nil(t, terminals[0].Response.IncompleteDetails)
++		})
++	}
++}
++
++// Round trip through the repo's own Responses→Chat converter: the renamed
++// terminal event is still recognized and maps back to finish_reason=length.
++func TestChatBridgeTerminalEvent_IncompleteRoundTripsToLength(t *testing.T) {
++	events := collectStreamEvents(t, []string{
++		`{"choices":[{"index":0,"delta":{"role":"assistant","content":"cut"}}]}`,
++		`{"choices":[{"index":0,"delta":{},"finish_reason":"length"}]}`,
++	})
++	state := NewResponsesEventToChatState()
++	state.Model = "gpt-4o"
++	var finish string
++	for i := range events {
++		for _, chunk := range ResponsesEventToChatChunks(&events[i], state) {
++			for _, choice := range chunk.Choices {
++				if choice.FinishReason != nil {
++					finish = *choice.FinishReason
++				}
++			}
++		}
++	}
++	require.Equal(t, "length", finish)
++}

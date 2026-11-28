@@ -1,0 +1,103 @@
+diff --git a/backend/internal/config/config.go b/backend/internal/config/config.go
+index 3e264053d..6dad5c972 100644
+--- a/backend/internal/config/config.go
++++ b/backend/internal/config/config.go
+@@ -1193,6 +1193,8 @@ type GatewayConfig struct {
+ 	// Gemini 同账号重试次数（429/5xx 等可重试错误在换号前对同一账号的重发次数，不含首次请求）
+ 	MaxSameAccountRetriesGemini int `mapstructure:"max_same_account_retries_gemini"`
+ 
++	// Let the upstream decide whether to stream thought summaries on Antigravity Gemini compatibility requests.
++	AntigravityGeminiOmitIncludeThoughts bool `mapstructure:"antigravity_gemini_omit_include_thoughts"`
+ 	// Antigravity 429 fallback 限流时间（分钟），解析重置时间失败时使用
+ 	AntigravityFallbackCooldownMinutes int `mapstructure:"antigravity_fallback_cooldown_minutes"`
+ 
+@@ -2621,6 +2623,7 @@ func setDefaults() {
+ 	viper.SetDefault("gateway.image_concurrency.overflow_mode", ImageConcurrencyOverflowModeReject)
+ 	viper.SetDefault("gateway.image_concurrency.wait_timeout_seconds", 30)
+ 	viper.SetDefault("gateway.image_concurrency.max_waiting_requests", 100)
++	viper.SetDefault("gateway.antigravity_gemini_omit_include_thoughts", false)
+ 	viper.SetDefault("gateway.antigravity_fallback_cooldown_minutes", 1)
+ 	viper.SetDefault("gateway.antigravity_extra_retries", 10)
+ 	viper.SetDefault("gateway.max_body_size", int64(256*1024*1024))
+diff --git a/backend/internal/config/config_test.go b/backend/internal/config/config_test.go
+index 9c17de959..0160b4b65 100644
+--- a/backend/internal/config/config_test.go
++++ b/backend/internal/config/config_test.go
+@@ -132,6 +132,14 @@ func TestLoadMinOutputTokensFromEnv(t *testing.T) {
+ 	require.Equal(t, 16, cfg.Gateway.MinOutputTokens)
+ }
+ 
++func TestLoadAntigravityGeminiOmitIncludeThoughtsFromEnv(t *testing.T) {
++	resetViperWithJWTSecret(t)
++	t.Setenv("GATEWAY_ANTIGRAVITY_GEMINI_OMIT_INCLUDE_THOUGHTS", "true")
++	cfg, err := Load()
++	require.NoError(t, err)
++	require.True(t, cfg.Gateway.AntigravityGeminiOmitIncludeThoughts)
++}
++
+ func TestLoadGeminiSameAccountRetries(t *testing.T) {
+ 	resetViperWithJWTSecret(t)
+ 	cfg, err := Load()
+diff --git a/backend/internal/service/antigravity_gateway_compat.go b/backend/internal/service/antigravity_gateway_compat.go
+index 639edef8b..7d6c2c49b 100644
+--- a/backend/internal/service/antigravity_gateway_compat.go
++++ b/backend/internal/service/antigravity_gateway_compat.go
+@@ -322,7 +322,11 @@ func (s *AntigravityGatewayService) buildAntigravityCompatGeminiBody(
+ 			return nil, err
+ 		}
+ 		body = ensureGeminiFunctionCallThoughtSignatures(body)
+-		body = applyGeminiCompatThinkingConfig(body, claudeBody, mappedModel, claudeRequest != nil && claudeRequest.Stream)
++		includeThoughts := claudeRequest != nil && claudeRequest.Stream
++		if s.settingService != nil && s.settingService.cfg != nil && s.settingService.cfg.Gateway.AntigravityGeminiOmitIncludeThoughts {
++			includeThoughts = false
++		}
++		body = applyGeminiCompatThinkingConfig(body, claudeBody, mappedModel, includeThoughts)
+ 		body, err = injectIdentityPatchToGeminiRequest(body)
+ 		if err != nil {
+ 			return nil, err
+diff --git a/backend/internal/service/antigravity_gateway_compat_test.go b/backend/internal/service/antigravity_gateway_compat_test.go
+index f830286d9..d73abc4ee 100644
+--- a/backend/internal/service/antigravity_gateway_compat_test.go
++++ b/backend/internal/service/antigravity_gateway_compat_test.go
+@@ -1416,6 +1416,25 @@ func TestAntigravityCompatGeminiThinkingConfig(t *testing.T) {
+ 		require.True(t, cfg.Get("includeThoughts").Bool(), "thinkingConfig=%s", cfg.Raw)
+ 	})
+ 
++	t.Run("streaming chat can omit includeThoughts and keep the requested effort", func(t *testing.T) {
++		reply := antigravityCompatSuccessResponse()
++		reply.Body = io.NopCloser(strings.NewReader(`data: {"response":{"candidates":[{"content":{"parts":[{"thought":true,"text":"summary"},{"text":"answer"}]},"finishReason":"STOP"}]}}` + "\n\n"))
++		upstream := &queuedHTTPUpstreamStub{responses: []*http.Response{reply}}
++		svc := newAntigravityCompatService(config.GatewayConfig{AntigravityGeminiOmitIncludeThoughts: true}, upstream)
++		account := newAntigravityCompatAccount(AccountTypeOAuth)
++		account.Credentials["model_mapping"] = map[string]any{"gemini-3.5-flash": "gemini-3.5-flash"}
++		body := []byte(`{"model":"gemini-3.5-flash","reasoning_effort":"medium","stream":true,"messages":[{"role":"user","content":"hello"}]}`)
++		c, recorder := newAntigravityCompatContext(http.MethodPost, "/v1/chat/completions", body)
++		_, err := svc.ForwardAsChatCompletions(context.Background(), c, account, body, nil)
++		require.NoError(t, err)
++		require.Len(t, upstream.requestBodies, 1)
++		cfg := gjson.GetBytes(upstream.requestBodies[0], "request.generationConfig.thinkingConfig")
++		require.False(t, cfg.Get("includeThoughts").Exists())
++		require.Equal(t, "medium", cfg.Get("thinkingLevel").String())
++		require.Contains(t, recorder.Body.String(), `"reasoning_content":"summary"`)
++		require.Contains(t, recorder.Body.String(), `"content":"answer"`)
++	})
++
+ 	t.Run("non-streaming responses do not force includeThoughts", func(t *testing.T) {
+ 		upstream := &queuedHTTPUpstreamStub{responses: []*http.Response{antigravityCompatSuccessResponse()}}
+ 		svc := newAntigravityCompatService(config.GatewayConfig{MaxLineSize: defaultMaxLineSize}, upstream)
+diff --git a/deploy/config.example.yaml b/deploy/config.example.yaml
+index 113bd35de..66cac1278 100644
+--- a/deploy/config.example.yaml
++++ b/deploy/config.example.yaml
+@@ -523,6 +523,11 @@ gateway:
+   # Concurrency slot expiration time (minutes)
+   # 并发槽位过期时间（分钟）
+   concurrency_slot_ttl_minutes: 30
++  # On Antigravity Gemini Chat Completions and Responses streams, let the upstream decide
++  # whether to return thought summaries. Long silent thinking periods may hit the stream timeout.
++  # 让上游决定是否返回思考摘要。长时间没有数据的思考阶段可能触发流超时。
++  # Env: GATEWAY_ANTIGRAVITY_GEMINI_OMIT_INCLUDE_THOUGHTS
++  antigravity_gemini_omit_include_thoughts: false
+   # Stream data interval timeout (seconds), 0=disable
+   # 流数据间隔超时（秒），0=禁用
+   stream_data_interval_timeout: 180

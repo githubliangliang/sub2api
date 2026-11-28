@@ -50,11 +50,11 @@ func TestUpstream024AntigravityQuotaForwardEndpoint(t *testing.T) {
 			if tc.daily {
 				require.Equal(t, int32(1), dailyHits.Load())
 				require.Zero(t, prodHits.Load())
-				require.Equal(t, 75, result.UsageInfo.AntigravityQuota["gemini-3-flash"].Utilization)
+				require.Equal(t, 75.0, result.UsageInfo.AntigravityQuota["gemini-3-flash"].Utilization)
 			} else {
 				require.Equal(t, int32(1), prodHits.Load())
 				require.Zero(t, dailyHits.Load())
-				require.Equal(t, 25, result.UsageInfo.AntigravityQuota["gemini-3-flash"].Utilization)
+				require.Equal(t, 25.0, result.UsageInfo.AntigravityQuota["gemini-3-flash"].Utilization)
 			}
 		})
 	}

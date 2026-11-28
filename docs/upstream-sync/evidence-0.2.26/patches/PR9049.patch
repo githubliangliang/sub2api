@@ -1,0 +1,373 @@
+diff --git a/backend/internal/pkg/apicompat/anthropic_thinking_tokens_usage_test.go b/backend/internal/pkg/apicompat/anthropic_thinking_tokens_usage_test.go
+new file mode 100644
+index 000000000..d0b5ab0a1
+--- /dev/null
++++ b/backend/internal/pkg/apicompat/anthropic_thinking_tokens_usage_test.go
+@@ -0,0 +1,104 @@
++//go:build unit
++
++package apicompat
++
++import (
++	"encoding/json"
++	"testing"
++
++	"github.com/stretchr/testify/require"
++)
++
++func TestAnthropicUsageOutputTokensDetailsRoundtrip(t *testing.T) {
++	var usage AnthropicUsage
++	require.NoError(t, json.Unmarshal([]byte(`{"input_tokens":12,"output_tokens":120,"output_tokens_details":{"thinking_tokens":40}}`), &usage))
++	require.NotNil(t, usage.OutputTokensDetails)
++	require.Equal(t, 40, usage.OutputTokensDetails.ThinkingTokens)
++
++	encoded, err := json.Marshal(usage)
++	require.NoError(t, err)
++	require.Contains(t, string(encoded), `"output_tokens_details":{"thinking_tokens":40}`)
++
++	encoded, err = json.Marshal(AnthropicUsage{InputTokens: 1, OutputTokens: 2})
++	require.NoError(t, err)
++	require.NotContains(t, string(encoded), "output_tokens_details")
++}
++
++func TestAnthropicThinkingTokensBecomeReasoningTokens(t *testing.T) {
++	for _, test := range []struct {
++		name    string
++		details *AnthropicOutputTokensDetails
++		want    int
++	}{
++		{"reported", &AnthropicOutputTokensDetails{ThinkingTokens: 40}, 40},
++		{"bounded by output_tokens", &AnthropicOutputTokensDetails{ThinkingTokens: 500}, 120},
++		{"reported zero", &AnthropicOutputTokensDetails{ThinkingTokens: 0}, 0},
++		{"absent", nil, 0},
++	} {
++		t.Run(test.name, func(t *testing.T) {
++			resp := &AnthropicResponse{
++				ID:         "msg_thinking",
++				Type:       "message",
++				Role:       "assistant",
++				Model:      "claude-sonnet-4-5",
++				StopReason: AnthropicStopReasonPtr("end_turn"),
++				Content:    []AnthropicContentBlock{{Type: "text", Text: "ok"}},
++				Usage:      AnthropicUsage{InputTokens: 12, OutputTokens: 120, OutputTokensDetails: test.details},
++			}
++			responses := AnthropicToResponsesResponse(resp)
++			chat := ResponsesToChatCompletions(responses, "claude-sonnet-4-5")
++			require.NotNil(t, chat.Usage)
++			require.Equal(t, 120, chat.Usage.CompletionTokens)
++			if test.want == 0 {
++				require.Nil(t, responses.Usage.OutputTokensDetails)
++				require.Nil(t, chat.Usage.CompletionTokensDetails)
++				return
++			}
++			require.NotNil(t, responses.Usage.OutputTokensDetails)
++			require.Equal(t, test.want, responses.Usage.OutputTokensDetails.ReasoningTokens)
++			require.NotNil(t, chat.Usage.CompletionTokensDetails)
++			require.Equal(t, test.want, chat.Usage.CompletionTokensDetails.ReasoningTokens)
++		})
++	}
++}
++
++func TestAnthropicStreamThinkingTokensUseLatestReportedValue(t *testing.T) {
++	for _, test := range []struct {
++		name  string
++		delta string
++		want  int
++	}{
++		{"delta reports thinking", `,"output_tokens_details":{"thinking_tokens":40}`, 40},
++		{"delta reports zero", `,"output_tokens_details":{"thinking_tokens":0}`, 0},
++		{"delta omits details", ``, 25},
++	} {
++		t.Run(test.name, func(t *testing.T) {
++			state := NewAnthropicEventToResponsesState()
++			var completed *ResponsesUsage
++			for _, payload := range []string{
++				`{"type":"message_start","message":{"id":"msg_s","type":"message","role":"assistant","content":[],"model":"claude-sonnet-4-5","usage":{"input_tokens":12,"output_tokens":1,"output_tokens_details":{"thinking_tokens":25}}}}`,
++				`{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`,
++				`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}`,
++				`{"type":"content_block_stop","index":0}`,
++				`{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":120` + test.delta + `}}`,
++				`{"type":"message_stop"}`,
++			} {
++				var event AnthropicStreamEvent
++				require.NoError(t, json.Unmarshal([]byte(payload), &event))
++				for _, out := range AnthropicEventToResponsesEvents(&event, state) {
++					if out.Type == "response.completed" {
++						completed = out.Response.Usage
++					}
++				}
++			}
++			require.NotNil(t, completed)
++			require.Equal(t, 120, completed.OutputTokens)
++			if test.want == 0 {
++				require.Nil(t, completed.OutputTokensDetails)
++				return
++			}
++			require.NotNil(t, completed.OutputTokensDetails)
++			require.Equal(t, test.want, completed.OutputTokensDetails.ReasoningTokens)
++		})
++	}
++}
+diff --git a/backend/internal/pkg/apicompat/anthropic_to_responses_response.go b/backend/internal/pkg/apicompat/anthropic_to_responses_response.go
+index 61c7cbf24..4f7c3ed3d 100644
+--- a/backend/internal/pkg/apicompat/anthropic_to_responses_response.go
++++ b/backend/internal/pkg/apicompat/anthropic_to_responses_response.go
+@@ -162,10 +162,24 @@ func AnthropicToResponsesResponse(resp *AnthropicResponse) *ResponsesResponse {
+ 			CachedTokens: resp.Usage.CacheReadInputTokens,
+ 		}
+ 	}
++	if details := resp.Usage.OutputTokensDetails; details != nil {
++		out.Usage.OutputTokensDetails = responsesReasoningTokensDetails(details.ThinkingTokens, resp.Usage.OutputTokens)
++	}
+ 
+ 	return out
+ }
+ 
++// responsesReasoningTokensDetails reports Anthropic thinking tokens as
++// Responses reasoning_tokens, bounded by the output total they belong to.
++// Returns nil when there is nothing to report.
++func responsesReasoningTokensDetails(thinkingTokens, outputTokens int) *ResponsesOutputTokensDetails {
++	reasoningTokens := min(max(thinkingTokens, 0), max(outputTokens, 0))
++	if reasoningTokens == 0 {
++		return nil
++	}
++	return &ResponsesOutputTokensDetails{ReasoningTokens: reasoningTokens}
++}
++
+ // anthropicStopReasonToResponsesStatus maps Anthropic stop_reason to Responses status.
+ func anthropicStopReasonToResponsesStatus(stopReason string, blocks []AnthropicContentBlock) string {
+ 	switch stopReason {
+@@ -238,6 +252,7 @@ type AnthropicEventToResponsesState struct {
+ 	// emitting the OpenAI Responses usage.
+ 	InputTokens              int
+ 	OutputTokens             int
++	ReasoningTokens          int // output_tokens_details.thinking_tokens; a reported value (even 0) replaces the previous one
+ 	CacheReadInputTokens     int
+ 	CacheCreationInputTokens int
+ 	CacheCreation            AnthropicCacheCreation
+@@ -343,6 +358,9 @@ func anthToResHandleMessageStart(evt *AnthropicStreamEvent, state *AnthropicEven
+ 		if evt.Message.Usage.CacheReadInputTokens > 0 {
+ 			state.CacheReadInputTokens = evt.Message.Usage.CacheReadInputTokens
+ 		}
++		if details := evt.Message.Usage.OutputTokensDetails; details != nil {
++			state.ReasoningTokens = details.ThinkingTokens
++		}
+ 		state.mergeCacheCreationUsage(evt.Message.Usage)
+ 	}
+ 
+@@ -611,6 +629,9 @@ func anthToResHandleMessageDelta(evt *AnthropicStreamEvent, state *AnthropicEven
+ 		if evt.Usage.CacheReadInputTokens > 0 {
+ 			state.CacheReadInputTokens = evt.Usage.CacheReadInputTokens
+ 		}
++		if details := evt.Usage.OutputTokensDetails; details != nil {
++			state.ReasoningTokens = details.ThinkingTokens
++		}
+ 		state.mergeCacheCreationUsage(*evt.Usage)
+ 	}
+ 	if evt.Delta != nil && evt.Delta.StopReason != "" {
+@@ -755,6 +776,7 @@ func makeResponsesCompletedEvent(
+ 			CachedTokens: state.CacheReadInputTokens,
+ 		}
+ 	}
++	usage.OutputTokensDetails = responsesReasoningTokensDetails(state.ReasoningTokens, state.OutputTokens)
+ 
+ 	eventType := "response.completed"
+ 	if status == "incomplete" {
+diff --git a/backend/internal/pkg/apicompat/types.go b/backend/internal/pkg/apicompat/types.go
+index a4d2be4fc..5fe77a69d 100644
+--- a/backend/internal/pkg/apicompat/types.go
++++ b/backend/internal/pkg/apicompat/types.go
+@@ -205,6 +205,11 @@ type AnthropicCacheCreation struct {
+ 	Ephemeral1hInputTokens *int `json:"ephemeral_1h_input_tokens,omitempty"`
+ }
+ 
++// AnthropicOutputTokensDetails is Anthropic's usage.output_tokens_details.
++type AnthropicOutputTokensDetails struct {
++	ThinkingTokens int `json:"thinking_tokens"`
++}
++
+ // AnthropicUsage holds token counts in Anthropic format.
+ type AnthropicUsage struct {
+ 	InputTokens              int                     `json:"input_tokens"`
+@@ -212,6 +217,9 @@ type AnthropicUsage struct {
+ 	CacheCreationInputTokens int                     `json:"cache_creation_input_tokens"`
+ 	CacheReadInputTokens     int                     `json:"cache_read_input_tokens"`
+ 	CacheCreation            *AnthropicCacheCreation `json:"cache_creation,omitempty"`
++	// OutputTokensDetails breaks output_tokens down. thinking_tokens is a
++	// subset of output_tokens, which stays the billed total.
++	OutputTokensDetails *AnthropicOutputTokensDetails `json:"output_tokens_details,omitempty"`
+ 	// Anthropic-compatible providers can also expose their native OpenAI-style
+ 	// total/cache fields. Preserve them so callers can normalize provider totals
+ 	// into Anthropic's mutually-exclusive billing buckets.
+diff --git a/backend/internal/service/gateway_forward_as_chat_completions_test.go b/backend/internal/service/gateway_forward_as_chat_completions_test.go
+index efec97439..e00f69796 100644
+--- a/backend/internal/service/gateway_forward_as_chat_completions_test.go
++++ b/backend/internal/service/gateway_forward_as_chat_completions_test.go
+@@ -249,3 +249,89 @@ func TestHandleCCStreamingFromAnthropic_PreservesMessageStartCacheUsageAndReason
+ 	require.Equal(t, "medium", *result.ReasoningEffort)
+ 	require.Contains(t, rec.Body.String(), `[DONE]`)
+ }
++
++// Anthropic 在 usage.output_tokens_details.thinking_tokens 单列思考 token（output_tokens 的子集），
++// 转成 Chat Completions 后应出现在 completion_tokens_details.reasoning_tokens，计费用的 output_tokens 不变。
++func TestHandleCCFromAnthropic_ThinkingTokensBecomeReasoningTokens(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++	upstream := func() *http.Response {
++		return &http.Response{
++			Header: http.Header{"x-request-id": []string{"rid_cc_thinking"}},
++			Body: io.NopCloser(strings.NewReader(strings.Join([]string{
++				`event: message_start`,
++				`data: {"type":"message_start","message":{"id":"msg_t","type":"message","role":"assistant","content":[],"model":"claude-sonnet-4.5","stop_reason":"","usage":{"input_tokens":12,"output_tokens":1}}}`,
++				``,
++				`event: content_block_start`,
++				`data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}`,
++				``,
++				`event: content_block_delta`,
++				`data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"brief summary"}}`,
++				``,
++				`event: content_block_stop`,
++				`data: {"type":"content_block_stop","index":0}`,
++				``,
++				`event: content_block_start`,
++				`data: {"type":"content_block_start","index":1,"content_block":{"type":"text","text":"hello"}}`,
++				``,
++				`event: content_block_stop`,
++				`data: {"type":"content_block_stop","index":1}`,
++				``,
++				`event: message_delta`,
++				`data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":120,"output_tokens_details":{"thinking_tokens":40}}}`,
++				``,
++				`event: message_stop`,
++				`data: {"type":"message_stop"}`,
++				``,
++			}, "\n"))),
++		}
++	}
++
++	t.Run("buffered", func(t *testing.T) {
++		rec := httptest.NewRecorder()
++		c, _ := gin.CreateTestContext(rec)
++		result, err := (&GatewayService{}).handleCCBufferedFromAnthropic(upstream(), c, "claude-sonnet-4.5", "claude-sonnet-4.5", nil, time.Now())
++		require.NoError(t, err)
++		require.Equal(t, 120, result.Usage.OutputTokens)
++
++		var body struct {
++			Usage struct {
++				CompletionTokens        int `json:"completion_tokens"`
++				CompletionTokensDetails struct {
++					ReasoningTokens int `json:"reasoning_tokens"`
++				} `json:"completion_tokens_details"`
++			} `json:"usage"`
++		}
++		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
++		require.Equal(t, 120, body.Usage.CompletionTokens)
++		require.Equal(t, 40, body.Usage.CompletionTokensDetails.ReasoningTokens)
++	})
++
++	t.Run("streaming", func(t *testing.T) {
++		rec := httptest.NewRecorder()
++		c, _ := gin.CreateTestContext(rec)
++		result, err := (&GatewayService{}).handleCCStreamingFromAnthropic(upstream(), c, "claude-sonnet-4.5", "claude-sonnet-4.5", nil, time.Now())
++		require.NoError(t, err)
++		require.Equal(t, 120, result.Usage.OutputTokens)
++
++		usageChunks := 0
++		for _, line := range strings.Split(rec.Body.String(), "\n") {
++			payload, ok := strings.CutPrefix(line, "data: ")
++			if !ok || payload == "[DONE]" || !strings.Contains(payload, `"usage":{`) {
++				continue
++			}
++			var chunk struct {
++				Usage struct {
++					CompletionTokens        int `json:"completion_tokens"`
++					CompletionTokensDetails struct {
++						ReasoningTokens int `json:"reasoning_tokens"`
++					} `json:"completion_tokens_details"`
++				} `json:"usage"`
++			}
++			require.NoError(t, json.Unmarshal([]byte(payload), &chunk))
++			require.Equal(t, 120, chunk.Usage.CompletionTokens)
++			require.Equal(t, 40, chunk.Usage.CompletionTokensDetails.ReasoningTokens)
++			usageChunks++
++		}
++		require.Equal(t, 1, usageChunks)
++	})
++}
+diff --git a/backend/internal/service/gateway_forward_as_responses.go b/backend/internal/service/gateway_forward_as_responses.go
+index 8effc0aec..a0c9a1e86 100644
+--- a/backend/internal/service/gateway_forward_as_responses.go
++++ b/backend/internal/service/gateway_forward_as_responses.go
+@@ -345,6 +345,10 @@ func mergeAnthropicUsage(dst *ClaudeUsage, src apicompat.AnthropicUsage) {
+ 	if src.OutputTokens > 0 {
+ 		dst.OutputTokens = src.OutputTokens
+ 	}
++	if src.OutputTokensDetails != nil {
++		dst.thinkingTokens = src.OutputTokensDetails.ThinkingTokens
++		dst.thinkingTokensPresent = true
++	}
+ }
+ 
+ func normalizeAnthropicPromptTotal(usage *ClaudeUsage, promptTokens int, promptCacheMissTokens *int) {
+@@ -418,6 +422,9 @@ func normalizeAnthropicEventUsageForResponses(event *apicompat.AnthropicStreamEv
+ 		dst.CacheCreationInputTokens = usage.CacheCreationInputTokens
+ 		dst.CacheCreationInputTokensPresent = true
+ 		dst.CacheCreation = nil
++		if usage.thinkingTokensPresent {
++			dst.OutputTokensDetails = &apicompat.AnthropicOutputTokensDetails{ThinkingTokens: usage.thinkingTokens}
++		}
+ 	}
+ 	normalize(event.Usage)
+ 	if event.Message != nil {
+diff --git a/backend/internal/service/gateway_forward_as_responses_test.go b/backend/internal/service/gateway_forward_as_responses_test.go
+index c35bf0b74..ee8fb5c94 100644
+--- a/backend/internal/service/gateway_forward_as_responses_test.go
++++ b/backend/internal/service/gateway_forward_as_responses_test.go
+@@ -670,3 +670,32 @@ func TestClaude55BridgeUsesMappedModelBeforeThinkingConversion(t *testing.T) {
+ 		}
+ 	}
+ }
++
++func TestHandleResponsesBufferedStreamingResponse_ThinkingTokensBecomeReasoningTokens(t *testing.T) {
++	t.Parallel()
++	gin.SetMode(gin.TestMode)
++
++	rec := httptest.NewRecorder()
++	c, _ := gin.CreateTestContext(rec)
++
++	resp := &http.Response{
++		Header: http.Header{"x-request-id": []string{"rid_buffered_thinking"}},
++		Body: io.NopCloser(strings.NewReader(strings.Join([]string{
++			`event: message_start`,
++			`data: {"type":"message_start","message":{"id":"msg_t","type":"message","role":"assistant","content":[],"model":"claude-sonnet-4.5","stop_reason":"","usage":{"input_tokens":12,"output_tokens":1}}}`,
++			``,
++			`event: content_block_start`,
++			`data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":"hello"}}`,
++			``,
++			`event: message_delta`,
++			`data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":120,"output_tokens_details":{"thinking_tokens":40}}}`,
++			``,
++		}, "\n"))),
++	}
++
++	result, err := (&GatewayService{}).handleResponsesBufferedStreamingResponse(resp, c, "claude-sonnet-4.5", "claude-sonnet-4.5", nil, time.Now(), apicompat.ResponsesClientToolMapping{})
++	require.NoError(t, err)
++	require.Equal(t, 120, result.Usage.OutputTokens)
++	require.Equal(t, int64(120), gjson.Get(rec.Body.String(), "usage.output_tokens").Int())
++	require.Equal(t, int64(40), gjson.Get(rec.Body.String(), "usage.output_tokens_details.reasoning_tokens").Int())
++}
+diff --git a/backend/internal/service/gateway_service.go b/backend/internal/service/gateway_service.go
+index 21988fcf0..4a677a23f 100644
+--- a/backend/internal/service/gateway_service.go
++++ b/backend/internal/service/gateway_service.go
+@@ -676,6 +676,11 @@ type ClaudeUsage struct {
+ 	CacheCreation1hTokens    int // 1小时缓存创建token（来自嵌套 cache_creation 对象）
+ 	ImageOutputTokens        int `json:"image_output_tokens,omitempty"`
+ 
++	// thinkingTokens 是 usage.output_tokens_details.thinking_tokens（output_tokens 的子集，不另计费），
++	// 只用于转 OpenAI 格式时输出 reasoning_tokens；上游给了才算数（0 也算）。
++	thinkingTokens        int
++	thinkingTokensPresent bool
++
+ 	cacheCreationInputTokensPresent     bool
+ 	cacheCreationInputTokensFromDetails bool
+ 	promptTotalTokens                   int

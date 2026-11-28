@@ -502,6 +502,32 @@ func TestCollectGeminiSSEObserved_SeesTerminalChunkEvenWhenAggregateDropsIt(t *t
 	require.NotContains(t, string(aggregated), "PROHIBITED_CONTENT")
 }
 
+func TestCollectGeminiSSERetainsLastObservedCounters(t *testing.T) {
+	const contentFrame = `data: {"candidates":[{"content":{"parts":[{"text":"answer"}]}}],"usageMetadata":{
+		"promptTokenCount":12,"cachedContentTokenCount":4,"candidatesTokenCount":5,"thoughtsTokenCount":2}}`
+	// SSE data lines cannot contain unframed newlines.
+	stream := strings.ReplaceAll(contentFrame, "\n", "") + "\n\n"
+	for _, tc := range []struct {
+		name, final           string
+		input, output, cached int
+	}{
+		{"empty frame", `{}`, 8, 7, 4},
+		{"empty metadata", `{"usageMetadata":{}}`, 8, 7, 4},
+		{"null metadata", `{"usageMetadata":null}`, 8, 7, 4},
+		{"non-object metadata", `{"usageMetadata":[]}`, 8, 7, 4},
+		{"explicit zero", `{"usageMetadata":{"promptTokenCount":0,"candidatesTokenCount":0}}`, 0, 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			merged, usage, err := collectGeminiSSE(strings.NewReader(stream+"data: "+tc.final+"\n\n"), false)
+			require.NoError(t, err)
+			require.Contains(t, merged, "candidates")
+			require.Equal(t, tc.input, usage.InputTokens)
+			require.Equal(t, tc.output, usage.OutputTokens)
+			require.Equal(t, tc.cached, usage.CacheReadInputTokens)
+		})
+	}
+}
+
 func geminiResponseSignalsForTest(c *gin.Context) []OpsStreamError {
 	if signal, ok := GetOpsStreamError(c); ok {
 		return []OpsStreamError{signal}
