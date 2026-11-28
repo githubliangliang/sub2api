@@ -60,6 +60,13 @@ type UsageService struct {
 	userRepo             UserRepository
 	entClient            *dbent.Client
 	authCacheInvalidator APIKeyAuthCacheInvalidator
+	modelPlazaSettings   *SettingService
+	billingService       *BillingService
+}
+
+func (s *UsageService) SetModelPlazaPricing(settings *SettingService, billing *BillingService) {
+	s.modelPlazaSettings = settings
+	s.billingService = billing
 }
 
 // NewUsageService 创建使用统计服务实例
@@ -441,6 +448,7 @@ func (s *UsageService) ListWithFilters(ctx context.Context, params pagination.Pa
 	if err != nil {
 		return nil, nil, fmt.Errorf("list usage logs with filters: %w", err)
 	}
+	s.addModelPlazaCostEstimates(ctx, logs)
 	return logs, result, nil
 }
 

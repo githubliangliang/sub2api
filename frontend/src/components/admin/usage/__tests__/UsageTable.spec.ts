@@ -36,6 +36,8 @@ const messages: Record<string, string> = {
   'usage.accountMultiplier': 'Account rate',
   'usage.original': 'Original',
   'usage.userBilled': 'User billed',
+  'usage.manualCostEstimate': 'Current price estimate',
+  'usage.manualCostEstimateHint': 'Estimate only; recorded charges and statistics are unchanged.',
   'usage.accountBilled': 'Account billed',
   'usage.imageUnit': ' images',
   'usage.imageCount': 'Image count',
@@ -184,6 +186,21 @@ describe('admin UsageTable tooltip', () => {
 
     expect(wrapper.findAll('[data-testid="long-context-billing-marker"]')).toHaveLength(1)
     expect(wrapper.get('[data-testid="long-context-billing-marker"]').text()).toBe('admin.usage.longContext')
+  })
+
+  it.each([true, false])('shows manual estimates separately from recorded charges (account billing: %s)', (showAccountBilling) => {
+    const wrapper = mount(UsageTable, {
+      props: {
+        data: [{ ...baseImageRow, image_count: 0, actual_cost: 0, total_cost: 0,
+          cost_estimate: { total_cost: 0.0038, cost_with_multiplier: 0.0057 } }],
+        columns: [], showAccountBilling,
+      },
+      global: { stubs: { DataTable: DataTableStub, EmptyState: true, Icon: true, Teleport: true } },
+    })
+    expect(wrapper.get('[data-testid="manual-cost-estimate"]').text()).toBe('Current price estimate $0.005700')
+    expect(wrapper.get('[data-testid="manual-cost-estimate"]').attributes('title')).toContain('recorded charges')
+    expect(wrapper.text()).toContain('$0.000000')
+    wrapper.unmount()
   })
 
   it('shows service tier and billing breakdown in cost tooltip', async () => {

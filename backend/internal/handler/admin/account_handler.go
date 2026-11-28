@@ -2874,7 +2874,7 @@ func (h *AccountHandler) ListAccountModelPlaza(c *gin.Context) {
 	})
 }
 
-// UpdateModelPlazaReferencePricing saves or clears a display-only manual price.
+// UpdateModelPlazaReferencePricing saves or clears a manual base price.
 // PUT /api/v1/admin/model-plaza/pricing
 func (h *AccountHandler) UpdateModelPlazaReferencePricing(c *gin.Context) {
 	var req struct {

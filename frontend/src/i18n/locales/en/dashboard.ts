@@ -311,6 +311,8 @@ export default {
     actualCost: 'Actual',
     accountCost: 'Cost',
     userBilled: 'User billed',
+    manualCostEstimate: 'Current price estimate',
+    manualCostEstimateHint: 'Estimated from current manual prices, recorded tokens and multiplier. Recorded charges are unchanged; estimates are excluded from statistics.',
     accountBilled: 'Account billed',
     resetNow: 'Now',
     resetPending: 'Pending refresh',

@@ -157,12 +157,15 @@ type UsageLog struct {
 	ImageOutputTokens int
 	ImageOutputCost   float64
 
-	InputCost                 float64
-	OutputCost                float64
-	CacheCreationCost         float64
-	CacheReadCost             float64
-	TotalCost                 float64
-	ActualCost                float64
+	InputCost         float64
+	OutputCost        float64
+	CacheCreationCost float64
+	CacheReadCost     float64
+	TotalCost         float64
+	ActualCost        float64
+	// CostEstimate is computed for zero-cost historical token rows at read time.
+	// It is never persisted, settled, or included in accounting statistics.
+	CostEstimate              *UsageCostEstimate
 	RateMultiplier            float64
 	LongContextBillingApplied bool
 	// AccountRateMultiplier 账号计费倍率快照（nil 表示历史数据，按 1.0 处理）
@@ -207,6 +210,11 @@ type UsageLog struct {
 	Account      *Account
 	Group        *Group
 	Subscription *UserSubscription
+}
+
+type UsageCostEstimate struct {
+	TotalCost          float64 `json:"total_cost"`
+	CostWithMultiplier float64 `json:"cost_with_multiplier"`
 }
 
 func (u *UsageLog) TotalTokens() int {

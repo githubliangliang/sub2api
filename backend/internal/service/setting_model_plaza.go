@@ -11,7 +11,7 @@ import (
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 )
 
-// ModelPlazaReferencePricing is a display-only price in USD per token.
+// ModelPlazaReferencePricing is a manual base price in USD per token.
 // Pointers distinguish an explicit zero from a missing price.
 type ModelPlazaReferencePricing struct {
 	InputPrice        *float64 `json:"input_price"`
@@ -45,21 +45,32 @@ func (s *SettingService) SetModelPlazaReferencePricing(ctx context.Context, plat
 		return infraerrors.BadRequest("INVALID_REFERENCE_PRICE", "Platform and client model ID are required")
 	}
 	key := modelPlazaReferencePricingKey(platform, model)
-	if price == nil {
-		return s.settingRepo.Delete(ctx, key)
+	if price != nil {
+		if err := price.validate(); err != nil {
+			return err
+		}
 	}
-	if err := price.validate(); err != nil {
-		return err
+	s.modelPlazaPricingMu.Lock()
+	defer s.modelPlazaPricingMu.Unlock()
+	if price == nil {
+		if err := s.settingRepo.Delete(ctx, key); err != nil {
+			return err
+		}
+		s.modelPlazaPricing = nil
+		return nil
 	}
 	data, err := json.Marshal(price)
 	if err != nil {
 		return err
 	}
-	return s.settingRepo.Set(ctx, key, string(data))
+	if err := s.settingRepo.Set(ctx, key, string(data)); err != nil {
+		return err
+	}
+	s.modelPlazaPricing = nil
+	return nil
 }
 
-// ApplyModelPlazaReferencePricing reads supplements only for the admin inventory.
-// It never modifies the shared pricing catalog or any billing configuration.
+// ApplyModelPlazaReferencePricing includes manual prices in the admin inventory.
 func (s *SettingService) ApplyModelPlazaReferencePricing(ctx context.Context, items []AccountModelPlazaItem) error {
 	if s == nil || len(items) == 0 {
 		return nil
@@ -95,4 +106,43 @@ func (s *SettingService) ApplyModelPlazaReferencePricing(ctx context.Context, it
 		}
 	}
 	return nil
+}
+
+// modelPlazaPricingSnapshot publishes immutable prices for this single-node
+// process. Saving or clearing a price invalidates the snapshot immediately.
+func (s *SettingService) modelPlazaPricingSnapshot(ctx context.Context) (map[string]*ModelPlazaReferencePricing, error) {
+	if s == nil || s.settingRepo == nil {
+		return nil, nil
+	}
+	s.modelPlazaPricingMu.RLock()
+	prices := s.modelPlazaPricing
+	s.modelPlazaPricingMu.RUnlock()
+	if prices != nil {
+		return prices, nil
+	}
+	s.modelPlazaPricingMu.Lock()
+	defer s.modelPlazaPricingMu.Unlock()
+	if s.modelPlazaPricing != nil {
+		return s.modelPlazaPricing, nil
+	}
+	values, err := s.settingRepo.GetAll(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("load manual model prices: %w", err)
+	}
+	prices = make(map[string]*ModelPlazaReferencePricing)
+	for key, value := range values {
+		if !strings.HasPrefix(key, "model_plaza_price_") {
+			continue
+		}
+		var price ModelPlazaReferencePricing
+		if err := json.Unmarshal([]byte(value), &price); err != nil {
+			return nil, fmt.Errorf("decode manual model price: %w", err)
+		}
+		if err := price.validate(); err != nil {
+			return nil, fmt.Errorf("invalid stored manual model price: %w", err)
+		}
+		prices[key] = &price
+	}
+	s.modelPlazaPricing = prices
+	return prices, nil
 }

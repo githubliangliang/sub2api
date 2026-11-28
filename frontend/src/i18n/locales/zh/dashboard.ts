@@ -316,6 +316,8 @@ export default {
     actualCost: '实际',
     accountCost: '成本',
     userBilled: '用户扣费',
+    manualCostEstimate: '当前价格估算',
+    manualCostEstimateHint: '按当前手动价格、已记录 Token 和倍率估算。实际扣费仍以原记录为准，估算不计入统计。',
     accountBilled: '账号计费',
     resetNow: '现在',
     resetPending: '待刷新',

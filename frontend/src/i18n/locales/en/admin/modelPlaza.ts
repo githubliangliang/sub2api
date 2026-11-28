@@ -14,7 +14,7 @@ export default {
     addPrice: 'Add reference price',
     editPrice: 'Edit reference price',
     manualPrice: 'Manual',
-    manualPriceHint: 'Input and output prices are required; zero is allowed. Cache prices are optional. For reference on this page only; actual billing is unchanged.',
+    manualPriceHint: 'Input and output prices are required; zero is allowed. Blank cache rates inherit existing prices or use the input rate. Applies to future requests after explicit group and channel prices; older logs receive estimates only.',
     clearPrice: 'Clear manual price',
     invalidPrice: 'Enter valid nonnegative prices. Input and output prices are required.',
     priceSaved: 'Reference price saved',

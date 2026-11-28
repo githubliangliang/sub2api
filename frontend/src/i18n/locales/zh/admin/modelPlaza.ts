@@ -14,7 +14,7 @@ export default {
     addPrice: '补充参考价',
     editPrice: '编辑参考价',
     manualPrice: '手动',
-    manualPriceHint: '输入和输出价格必填，允许填 0；缓存价格可留空。仅用于本页参考展示，不影响实际计费。',
+    manualPriceHint: '输入和输出价格必填，允许填 0。缓存留空时沿用已有价格，无已有价格则按输入价计费。用于后续请求计费，分组和渠道显式定价优先；旧日志仅补充估算。',
     clearPrice: '清除手动价格',
     invalidPrice: '请填写有效的非负价格，输入和输出价格不能为空',
     priceSaved: '参考价已保存',

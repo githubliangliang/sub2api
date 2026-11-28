@@ -170,6 +170,13 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 	// Restore the frozen instant after asynchronous recording detaches the request.
 	// Both user billing and independent account statistics read it from this context.
 	ctx = context.WithValue(ctx, gatewayTokenRequestPricingAtCtxKey{}, pricingAt)
+	if tokens.InputTokens > 0 || tokens.OutputTokens > 0 || tokens.CacheReadTokens > 0 || tokens.CacheCreationTokens > 0 {
+		pricingCtx, pricingErr := s.settingService.withModelPlazaPricing(ctx, account.Platform, firstNonEmpty(input.OriginalModel, result.Model))
+		if pricingErr != nil {
+			return pricingErr
+		}
+		ctx = pricingCtx
+	}
 	multiplier, imageMultiplier := computePeakAwareMultipliers(apiKey, baseMultiplier, pricingAt)
 	videoMultiplier := resolveVideoRateMultiplier(apiKey, baseMultiplier)
 

@@ -227,6 +227,14 @@
                 </div>
               </div>
             </div>
+            <div
+              v-if="row.cost_estimate"
+              data-testid="manual-cost-estimate"
+              class="mt-0.5 text-xs text-amber-600 dark:text-amber-400"
+              :title="t('usage.manualCostEstimateHint')"
+            >
+              {{ t('usage.manualCostEstimate') }} ${{ row.cost_estimate.cost_with_multiplier.toFixed(6) }}
+            </div>
             <div v-if="showAccountBilling && row.account_rate_multiplier != null" class="mt-0.5 text-[11px] text-orange-500 dark:text-orange-400">
               A ${{ accountBilled(row).toFixed(6) }}
             </div>
@@ -475,6 +483,13 @@
             </div>
           </div>
           <!-- Rate and Summary -->
+          <div v-if="tooltipData?.cost_estimate" class="space-y-1 border-t border-gray-700 pt-1.5 text-amber-300">
+            <div class="flex items-center justify-between gap-6">
+              <span>{{ t('usage.manualCostEstimate') }}</span>
+              <span>${{ tooltipData.cost_estimate.cost_with_multiplier.toFixed(8) }}</span>
+            </div>
+            <p class="max-w-64 text-xs">{{ t('usage.manualCostEstimateHint') }}</p>
+          </div>
           <div class="flex items-center justify-between gap-6">
             <span class="text-gray-400">{{ t('usage.serviceTier') }}</span>
             <span class="font-semibold text-cyan-300">{{ getUsageServiceTierLabel(tooltipData?.service_tier, t) }}</span>
