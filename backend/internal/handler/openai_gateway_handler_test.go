@@ -1693,6 +1693,7 @@ func TestOpenAIWSTurnBillingModelPreservesImagePricingModel(t *testing.T) {
 }
 
 func TestShouldReportOpenAIWSProxyAccountFailure(t *testing.T) {
+	require.False(t, shouldReportOpenAIWSProxyAccountFailure(service.NewResponsesWSBridgeHistoryCloseError()))
 	t.Run("unsupported client model switch does not penalize account", func(t *testing.T) {
 		err := fmt.Errorf("wrapped ingress turn: %w", newOpenAIWSUnsupportedModelSwitchError("gpt-unsupported"))
 		require.False(t, shouldReportOpenAIWSProxyAccountFailure(err))

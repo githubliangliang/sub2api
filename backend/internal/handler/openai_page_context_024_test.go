@@ -18,7 +18,7 @@ func TestCodex024StandaloneContexts(t *testing.T) {
 		{"untrusted_content", " ", true},
 		{"proposed_plan", " ", true},
 		{"proposed_plan", "", false},
-		{"unknown", "context", false},
+		{"unknown", "context", true},
 	} {
 		t.Run(tc.name+tc.output, func(t *testing.T) {
 			body := pageContextRequest(t, pageContextItem(tc.name, tc.output))

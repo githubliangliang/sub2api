@@ -48,7 +48,7 @@ func TestCodexPageContextRealHTTPFirstRequest(t *testing.T) {
 	router.POST("/v1/responses", h.Responses)
 	server := httptest.NewServer(router)
 	defer server.Close()
-	body := pageContextRequest(t, pageContextItem("codex_apps_open_page", `{"page_id":"page-fixture","text":"untrusted page content"}`), pageContextItem("codex_apps_selected_page_part_1_of_1", "Companion Page snapshot part 1 of 1:\n"+`{"page_id":null}`), pageContextItem("browser_info", "active browser"), pageContextItem("goal_objective", "current objective"), pageContextItem("untrusted_context", "external context"), pageContextItem("terminal_info", "  cwd=/project\n"), map[string]any{"role": "user", "content": "hello"})
+	body := pageContextRequest(t, pageContextItem("codex_apps_open_page", `{"page_id":"page-fixture","text":"untrusted page content"}`), pageContextItem("codex_apps_selected_page_part_1_of_1", "Companion Page snapshot part 1 of 1:\n"+`{"page_id":null}`), pageContextItem("browser_info", "active browser"), pageContextItem("goal_objective", "current objective"), pageContextItem("untrusted_context", "external context"), pageContextItem("terminal_info", "  cwd=/project\n"), pageContextItem("browser_tabs", "Tab 1"), pageContextItem("new_context", "new content"), map[string]any{"role": "user", "content": "hello"})
 	response, err := server.Client().Post(server.URL+"/v1/responses", "application/json", strings.NewReader(string(body)))
 	require.NoError(t, err)
 	raw, err := io.ReadAll(response.Body)
@@ -58,44 +58,46 @@ func TestCodexPageContextRealHTTPFirstRequest(t *testing.T) {
 	select {
 	case forwarded := <-captured:
 		items := gjson.GetBytes(forwarded, "input").Array()
-		require.Len(t, items, 7)
-		for _, item := range items[:6] {
+		require.Len(t, items, 9)
+		for _, item := range items[:8] {
 			require.Equal(t, "user", item.Get("role").String())
 			require.Equal(t, "message", item.Get("type").String())
 			require.Contains(t, item.Get("content.0.text").String(), "<external_")
 		}
 		require.Contains(t, items[0].Get("content.0.text").String(), "untrusted page content")
 		require.Equal(t, "<external_terminal_info>  cwd=/project\n</external_terminal_info>", items[5].Get("content.0.text").String())
-		require.Equal(t, "hello", items[6].Get("content").String())
+		require.Equal(t, "<external_browser_tabs>Tab 1</external_browser_tabs>", items[6].Get("content.0.text").String())
+		require.Equal(t, "<external_new_context>new content</external_new_context>", items[7].Get("content.0.text").String())
+		require.Equal(t, "hello", items[8].Get("content").String())
 	case <-time.After(time.Second):
 		t.Fatal("the first request never reached the HTTP upstream")
 	}
 }
 
-func TestCodexTerminalContextRealWebSocketTurns(t *testing.T) {
+func TestCodexAgentContextRealWebSocketTurns(t *testing.T) {
 	for _, mode := range []string{service.OpenAIWSIngressModePassthrough, service.OpenAIWSIngressModeCtxPool} {
 		t.Run(mode, func(t *testing.T) {
 			got := runOpenAIResponsesWebSocketUsageLogCase(t, openAIResponsesWSUsageLogCase{
 				ingressMode: mode,
 				firstPayload: `{"type":"response.create","model":"gpt-5.4","stream":false,"input":[
-					{"type":"function_call_output","namespace":"agent","name":"terminal_info","output":"  first\n"},
+					{"type":"function_call_output","namespace":"agent","name":"browser_tabs","output":"  first\n"},
 					{"type":"message","role":"user","content":"hello"}]}`,
 				secondPayload: `{"type":"response.create","model":"gpt-5.4","stream":false,"input":[
 					{"type":"function_call","call_id":"call_a","name":"read_file","arguments":"{}"},
 					{"type":"function_call_output","call_id":"call_a","output":"result"},
-					{"type":"function_call_output","namespace":"agent","name":"terminal_\u0069nfo","output":" second "}]}`,
+					{"type":"function_call_output","namespace":"agent","name":"new_\u0063ontext","output":" second "}]}`,
 			})
 			require.Len(t, got.upstreamPayloads, 2)
 			first := gjson.GetBytes(got.upstreamPayloads[0], "input").Array()
 			require.Len(t, first, 2)
 			require.Equal(t, "user", first[0].Get("role").String())
-			require.Equal(t, "<external_terminal_info>  first\n</external_terminal_info>", first[0].Get("content.0.text").String())
+			require.Equal(t, "<external_browser_tabs>  first\n</external_browser_tabs>", first[0].Get("content.0.text").String())
 			second := gjson.GetBytes(got.upstreamPayloads[1], "input").Array()
 			require.Len(t, second, 3)
 			require.Equal(t, "call_a", second[1].Get("call_id").String())
 			require.Equal(t, "result", second[1].Get("output").String())
 			require.Equal(t, "user", second[2].Get("role").String())
-			require.Equal(t, "<external_terminal_info> second </external_terminal_info>", second[2].Get("content.0.text").String())
+			require.Equal(t, "<external_new_context> second </external_new_context>", second[2].Get("content.0.text").String())
 		})
 	}
 }

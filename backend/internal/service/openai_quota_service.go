@@ -92,7 +92,6 @@ type OpenAIQuotaUsage struct {
 // OpenAIQuotaResetCredit captures the redeemed credit metadata returned by the
 // reset endpoint.
 type OpenAIQuotaResetCredit struct {
-	ID              string `json:"id,omitempty"`
 	ResetType       string `json:"reset_type,omitempty"`
 	Status          string `json:"status,omitempty"`
 	GrantedAt       string `json:"granted_at,omitempty"`
@@ -271,8 +270,8 @@ func (s *OpenAIQuotaService) queryResetCreditDetails(ctx context.Context, client
 }
 
 // ResetCredit consumes one rate_limit_reset_credit for the given OpenAI account.
-// The redeem_request_id is auto-generated (uuid-like) — upstream uses it for
-// idempotency. Returns the consumed credit metadata so the UI can refresh.
+// It targets the earliest-expiring available credit when the list identifies it.
+// The generated redeem_request_id makes upstream consumption idempotent.
 func (s *OpenAIQuotaService) ResetCredit(ctx context.Context, accountID int64) (*OpenAIQuotaResetResult, error) {
 	// Shadow guard: resetting credits via a shadow account would silently
 	// operate on the parent's quota; that is surprising and unwanted. Callers
@@ -307,9 +306,17 @@ func (s *OpenAIQuotaService) ResetCredit(ctx context.Context, accountID int64) (
 		return nil, infraerrors.Newf(http.StatusBadGateway, "OPENAI_QUOTA_CLIENT_ERROR", "failed to build upstream client: %v", err)
 	}
 
+	detailsCtx, cancelDetails := context.WithTimeout(ctx, openaiQuotaUpstreamTimeout)
+	details := s.queryResetCreditDetails(detailsCtx, client, accessToken, chatGPTAccountID, fedRAMP, accountID)
+	cancelDetails()
+
 	callCtx, cancel := context.WithTimeout(ctx, openaiQuotaUpstreamTimeout)
 	defer cancel()
 	agentIdentity := s.isAgentIdentityAccount(ctx, accountID)
+	body := map[string]string{"redeem_request_id": redeemRequestID}
+	if creditID := earliestOpenAIResetCreditID(details); creditID != "" {
+		body["credit_id"] = creditID
+	}
 
 	var payload OpenAIQuotaResetResult
 	for recovered := false; ; {
@@ -321,7 +328,7 @@ func (s *OpenAIQuotaService) ResetCredit(ctx context.Context, accountID int64) (
 		resp, err := client.R().
 			SetContext(callCtx).
 			SetHeaders(headers).
-			SetBody(map[string]string{"redeem_request_id": redeemRequestID}).
+			SetBody(body).
 			SetSuccessResult(&payload).
 			Post(chatGPTRateLimitResetURL)
 		if err != nil {
@@ -336,9 +343,9 @@ func (s *OpenAIQuotaService) ResetCredit(ctx context.Context, accountID int64) (
 				continue
 			}
 			status := resp.StatusCode
-			body := truncate(s.redactQuotaErrorBody(callCtx, accountID, resp.String()), 240)
-			slog.Warn("openai_quota_reset_failed", "account_id", accountID, "status", status, "body", body)
-			return nil, infraerrors.Newf(mapUpstreamStatus(status), "OPENAI_QUOTA_RESET_UPSTREAM_ERROR", "upstream returned %d: %s", status, body)
+			// The provider can echo credit IDs in either targeted or untargeted errors.
+			slog.Warn("openai_quota_reset_failed", "account_id", accountID, "status", status)
+			return nil, infraerrors.Newf(mapUpstreamStatus(status), "OPENAI_QUOTA_RESET_UPSTREAM_ERROR", "upstream returned %d", status)
 		}
 		break
 	}

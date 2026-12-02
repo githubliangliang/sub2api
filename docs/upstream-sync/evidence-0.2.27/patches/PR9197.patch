@@ -1,0 +1,924 @@
+diff --git a/backend/internal/config/config.go b/backend/internal/config/config.go
+index 6dad5c972..4ba5e58f0 100644
+--- a/backend/internal/config/config.go
++++ b/backend/internal/config/config.go
+@@ -1179,6 +1179,9 @@ type GatewayConfig struct {
+ 	LogUpstreamErrorBody bool `mapstructure:"log_upstream_error_body"`
+ 	// 上游错误响应体记录最大字节数（超过会截断）
+ 	LogUpstreamErrorBodyMaxBytes int `mapstructure:"log_upstream_error_body_max_bytes"`
++	// RetryAfterMaxSeconds 限制下发给客户端的 Retry-After 秒数（默认 300）：
++	// 上游或账号池给出的恢复时间可能长达数小时，客户端按原值冷却会长时间挂起。
++	RetryAfterMaxSeconds int `mapstructure:"retry_after_max_seconds"`
+ 
+ 	// API-key 账号在客户端未提供 anthropic-beta 时，是否按需自动补齐（默认关闭以保持兼容）
+ 	InjectBetaForAPIKey bool `mapstructure:"inject_beta_for_apikey"`
+@@ -2526,6 +2529,7 @@ func setDefaults() {
+ 	viper.SetDefault("gateway.openai_high_effort_first_output_timeout_seconds", 0)
+ 	viper.SetDefault("gateway.log_upstream_error_body", true)
+ 	viper.SetDefault("gateway.log_upstream_error_body_max_bytes", 2048)
++	viper.SetDefault("gateway.retry_after_max_seconds", 300)
+ 	viper.SetDefault("gateway.inject_beta_for_apikey", false)
+ 	viper.SetDefault("gateway.failover_on_400", false)
+ 	viper.SetDefault("gateway.max_account_switches", 10)
+diff --git a/backend/internal/handler/gateway_handler_chat_completions.go b/backend/internal/handler/gateway_handler_chat_completions.go
+index ef5422017..0f5ba738c 100644
+--- a/backend/internal/handler/gateway_handler_chat_completions.go
++++ b/backend/internal/handler/gateway_handler_chat_completions.go
+@@ -427,7 +427,7 @@ func (h *GatewayHandler) handleCCFailoverExhausted(c *gin.Context, lastErr *serv
+ 		return
+ 	}
+ 	if lastErr != nil {
+-		copyFailoverRetryAfter(c, lastErr.ResponseHeaders)
++		applyRateLimitRetryAfter(c, lastErr, h.cfg)
+ 	}
+ 	if lastErr != nil && lastErr.IsCredentialFailure() {
+ 		status, message := credentialFailoverClientResponse(lastErr)
+diff --git a/backend/internal/handler/gateway_handler_responses.go b/backend/internal/handler/gateway_handler_responses.go
+index 103a8fa2b..c1cf1170b 100644
+--- a/backend/internal/handler/gateway_handler_responses.go
++++ b/backend/internal/handler/gateway_handler_responses.go
+@@ -412,7 +412,7 @@ func (h *GatewayHandler) responsesErrorResponse(c *gin.Context, status int, code
+ // handleResponsesFailoverExhausted writes a failover-exhausted error in Responses format.
+ func (h *GatewayHandler) handleResponsesFailoverExhausted(c *gin.Context, lastErr *service.UpstreamFailoverError, streamStarted bool) {
+ 	if lastErr != nil {
+-		copyFailoverRetryAfter(c, lastErr.ResponseHeaders)
++		applyRateLimitRetryAfter(c, lastErr, h.cfg)
+ 	}
+ 	statusCode := http.StatusBadGateway
+ 	if lastErr != nil && lastErr.StatusCode > 0 {
+diff --git a/backend/internal/handler/no_account_error.go b/backend/internal/handler/no_account_error.go
+index 4614d13e5..c9f2e87f1 100644
+--- a/backend/internal/handler/no_account_error.go
++++ b/backend/internal/handler/no_account_error.go
+@@ -32,6 +32,10 @@ type noAccountErrorClassification struct {
+ 	ErrType       string
+ 	Message       string
+ 	ModelNotFound bool // true when this is a 404 model_not_found classification
++	// RetryAfterSeconds carries the earliest recovery time the gateway could
++	// determine for a temporary availability failure. Zero means unknown; no
++	// Retry-After header is emitted in that case.
++	RetryAfterSeconds int
+ }
+ 
+ var selectionModelRateLimitedPattern = regexp.MustCompile(`(?:model_rate_limited|rate_limited)=(\d+)`)
+@@ -68,9 +72,10 @@ func classifySelectionFailureError(err error, fallback noAccountErrorClassificat
+ 		return fallback
+ 	}
+ 	return noAccountErrorClassification{
+-		Status:  http.StatusTooManyRequests,
+-		ErrType: "rate_limit_error",
+-		Message: "All available accounts are currently rate-limited. Please retry later.",
++		Status:            http.StatusTooManyRequests,
++		ErrType:           "rate_limit_error",
++		Message:           "All available accounts are currently rate-limited. Please retry later.",
++		RetryAfterSeconds: fallback.RetryAfterSeconds,
+ 	}
+ }
+ 
+@@ -134,6 +139,7 @@ func classifyNoAccountError(
+ 			ModelNotFound: true,
+ 		}
+ 	}
++	fallback.RetryAfterSeconds = result.RetryAfterSeconds
+ 	return fallback
+ }
+ 
+@@ -153,12 +159,26 @@ func classifyNoAccountErrorFromGin(
+ 		ctx = c.Request.Context()
+ 	}
+ 	classification := classifyNoAccountError(ctx, diag, apiKey, routingModel, displayModel, platform)
++	classification.applyRetryAfter(c)
+ 	if classification.ModelNotFound {
+ 		service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalModelConfiguration)
+ 	}
+ 	return classification
+ }
+ 
++// applyRetryAfter publishes the scheduler-derived recovery hint for temporary
++// availability failures. It never adds the header to a 404 model_not_found or
++// when the recovery time is unknown.
++func (classification noAccountErrorClassification) applyRetryAfter(c *gin.Context) {
++	if c == nil || classification.RetryAfterSeconds <= 0 {
++		return
++	}
++	switch classification.Status {
++	case http.StatusTooManyRequests, http.StatusServiceUnavailable, 529:
++		c.Header("Retry-After", strconv.Itoa(classification.RetryAfterSeconds))
++	}
++}
++
+ func classifyOpenAICompatibleNoAccountErrorFromGin(
+ 	c *gin.Context,
+ 	diag service.ModelAvailabilityDiagnoser,
+diff --git a/backend/internal/handler/no_account_error_test.go b/backend/internal/handler/no_account_error_test.go
+index e46b98bb2..6fa32ebb9 100644
+--- a/backend/internal/handler/no_account_error_test.go
++++ b/backend/internal/handler/no_account_error_test.go
+@@ -322,3 +322,61 @@ func TestGPT55RetirementEmptyListingDoesNotUseDefaults(t *testing.T) {
+ 	require.Empty(t, modelListingSource(service.PlatformOpenAI, []string{}, []string{"gpt-5.5"}))
+ 	require.Equal(t, []string{"gpt-5.5"}, modelListingSource(service.PlatformOpenAI, nil, []string{"gpt-5.5"}))
+ }
++
++// The scheduler publishes the earliest cooldown among model-capable accounts;
++// the classifier must turn it into Retry-After on both the 503 fallback and the
++// 429 rate-limit verdict.
++func TestClassifyNoAccountError_RateLimitedPoolCarriesRetryAfter(t *testing.T) {
++	c := newTestGinContextWithRequest()
++	fd := &fakeDiagnoser{resp: service.ModelAvailabilityDiagnosis{
++		HasAccountsInPool: true,
++		HasModelSupport:   true,
++		RetryAfterSeconds: 59,
++	}}
++	apiKey := &service.APIKey{GroupID: ptrInt64(7)}
++
++	cls := classifyNoAccountErrorFromGin(c, fd, apiKey, "gpt-5.6-sol", "gpt-5.6-sol", service.PlatformOpenAI)
++	require.Equal(t, http.StatusServiceUnavailable, cls.Status)
++	require.Equal(t, 59, cls.RetryAfterSeconds)
++	require.Equal(t, "59", c.Writer.Header().Get("Retry-After"))
++
++	cls = classifySelectionFailureError(
++		fmt.Errorf("no available OpenAI accounts supporting model: gpt-5.6-sol (pool=3, filtered: model_rate_limited=3)"),
++		cls,
++	)
++	require.Equal(t, http.StatusTooManyRequests, cls.Status)
++	require.Equal(t, "rate_limit_error", cls.ErrType)
++	require.Equal(t, 59, cls.RetryAfterSeconds, "the 429 upgrade must keep the recovery hint")
++	require.Equal(t, "59", c.Writer.Header().Get("Retry-After"))
++}
++
++func TestClassifyNoAccountError_UnknownRecoveryOmitsRetryAfter(t *testing.T) {
++	c := newTestGinContextWithRequest()
++	fd := &fakeDiagnoser{resp: service.ModelAvailabilityDiagnosis{HasAccountsInPool: true, HasModelSupport: true}}
++	apiKey := &service.APIKey{GroupID: ptrInt64(7)}
++
++	cls := classifyNoAccountErrorFromGin(c, fd, apiKey, "gpt-5", "gpt-5", service.PlatformOpenAI)
++
++	require.Equal(t, http.StatusServiceUnavailable, cls.Status)
++	require.Zero(t, cls.RetryAfterSeconds)
++	require.Empty(t, c.Writer.Header().Get("Retry-After"),
++		"an unknown recovery time must not be invented")
++}
++
++func TestClassifyNoAccountError_ModelNotFoundOmitsRetryAfter(t *testing.T) {
++	c := newTestGinContextWithRequest()
++	fd := &fakeDiagnoser{resp: service.ModelAvailabilityDiagnosis{
++		HasAccountsInPool: true,
++		HasModelSupport:   false,
++		RetryAfterSeconds: 59,
++	}}
++	apiKey := &service.APIKey{GroupID: ptrInt64(7)}
++
++	cls := classifyNoAccountErrorFromGin(c, fd, apiKey, "gpt-5.9-unknown", "gpt-5.9-unknown", service.PlatformOpenAI)
++
++	require.Equal(t, http.StatusNotFound, cls.Status)
++	require.True(t, cls.ModelNotFound)
++	require.Zero(t, cls.RetryAfterSeconds)
++	require.Empty(t, c.Writer.Header().Get("Retry-After"),
++		"a permanent model configuration error has no recovery time")
++}
+diff --git a/backend/internal/handler/openai_gateway_credential_failover_test.go b/backend/internal/handler/openai_gateway_credential_failover_test.go
+index 4fd5df01d..a1c6bf539 100644
+--- a/backend/internal/handler/openai_gateway_credential_failover_test.go
++++ b/backend/internal/handler/openai_gateway_credential_failover_test.go
+@@ -277,7 +277,7 @@ func TestFailoverExhaustionRejectsSecretBearingRetryAfter(t *testing.T) {
+ 	require.NotContains(t, recorder.Body.String(), "must-not-leak")
+ }
+ 
+-func TestFailoverExhaustionRejectsFarFutureRetryAfterDate(t *testing.T) {
++func TestFailoverExhaustionCapsFarFutureRetryAfterDate(t *testing.T) {
+ 	gin.SetMode(gin.TestMode)
+ 	recorder := httptest.NewRecorder()
+ 	c, _ := gin.CreateTestContext(recorder)
+@@ -291,10 +291,11 @@ func TestFailoverExhaustionRejectsFarFutureRetryAfterDate(t *testing.T) {
+ 	}, false)
+ 
+ 	require.Equal(t, http.StatusTooManyRequests, recorder.Code)
+-	require.Empty(t, recorder.Header().Get("Retry-After"))
++	require.Equal(t, "300", recorder.Header().Get("Retry-After"),
++		"absurd upstream windows must be capped instead of forwarded verbatim")
+ }
+ 
+-func TestFailoverExhaustionAllowsBoundedRetryAfterDate(t *testing.T) {
++func TestFailoverExhaustionConvertsRetryAfterDateToSeconds(t *testing.T) {
+ 	gin.SetMode(gin.TestMode)
+ 	recorder := httptest.NewRecorder()
+ 	c, _ := gin.CreateTestContext(recorder)
+@@ -307,7 +308,8 @@ func TestFailoverExhaustionAllowsBoundedRetryAfterDate(t *testing.T) {
+ 	}, false)
+ 
+ 	require.Equal(t, http.StatusTooManyRequests, recorder.Code)
+-	require.Equal(t, retryAfter, recorder.Header().Get("Retry-After"))
++	require.Equal(t, "300", recorder.Header().Get("Retry-After"),
++		"dates are converted to integer seconds and capped")
+ }
+ 
+ func TestOpsClassificationTreatsCredentialFailureAsAuthNotInference(t *testing.T) {
+@@ -438,3 +440,38 @@ func TestOpsWebSocketCredentialFailoverExhaustedIsRecorded(t *testing.T) {
+ 	require.Equal(t, http.StatusServiceUnavailable, job.entry.StatusCode)
+ 	require.Equal(t, service.GrokCredentialUnavailableClientMessage, job.entry.ErrorMessage)
+ }
++
++func TestFailoverExhaustionUsesBodyRetryAfterMs(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++	recorder := httptest.NewRecorder()
++	c, _ := gin.CreateTestContext(recorder)
++	h := &OpenAIGatewayHandler{}
++
++	h.handleFailoverExhausted(c, &service.UpstreamFailoverError{
++		StatusCode:   http.StatusTooManyRequests,
++		ResponseBody: []byte(`{"error":{"headers":{"retry-after-ms":"1500"}}}`),
++	}, false)
++
++	require.Equal(t, http.StatusTooManyRequests, recorder.Code)
++	require.Equal(t, "2", recorder.Header().Get("Retry-After"),
++		"body-provided millisecond hints are converted to whole seconds")
++}
++
++func TestFailoverExhaustionCapacityShedOmitsRetryAfter(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++	recorder := httptest.NewRecorder()
++	c, _ := gin.CreateTestContext(recorder)
++	h := &OpenAIGatewayHandler{}
++
++	h.handleFailoverExhausted(c, &service.UpstreamFailoverError{
++		StatusCode:             http.StatusTooManyRequests,
++		RequestScopedTransient: true,
++		ResponseHeaders:        http.Header{"Retry-After": []string{"480"}},
++		ResponseBody: []byte(`{"error":{"type":"server_error","code":"server_is_overloaded",` +
++			`"message":"Our servers are currently overloaded. Please try again later."}}`),
++	}, false)
++
++	require.NotEmpty(t, recorder.Body.String())
++	require.Empty(t, recorder.Header().Get("Retry-After"),
++		"capacity-shed windows must not be forwarded; clients would sleep through a transient blip")
++}
+diff --git a/backend/internal/handler/openai_gateway_handler.go b/backend/internal/handler/openai_gateway_handler.go
+index 20132b0ea..78fc95c87 100644
+--- a/backend/internal/handler/openai_gateway_handler.go
++++ b/backend/internal/handler/openai_gateway_handler.go
+@@ -1656,7 +1656,7 @@ func (h *OpenAIGatewayHandler) anthropicStreamingAwareError(c *gin.Context, stat
+ // handleAnthropicFailoverExhausted maps upstream failover errors to Anthropic format.
+ func (h *OpenAIGatewayHandler) handleAnthropicFailoverExhausted(c *gin.Context, failoverErr *service.UpstreamFailoverError, streamStarted bool) {
+ 	if failoverErr != nil {
+-		copyFailoverRetryAfter(c, failoverErr.ResponseHeaders)
++		applyRateLimitRetryAfter(c, failoverErr, h.cfg)
+ 	}
+ 	if failoverErr != nil && failoverErr.IsCredentialFailure() {
+ 		status, message := credentialFailoverClientResponse(failoverErr)
+@@ -3650,7 +3650,7 @@ func (h *OpenAIGatewayHandler) handleFailoverExhausted(c *gin.Context, failoverE
+ 		h.handleStreamingAwareError(c, failoverErr.ClientStatusCode, "invalid_request_error", failoverErr.ClientMessage, streamStarted)
+ 		return
+ 	}
+-	copyFailoverRetryAfter(c, failoverErr.ResponseHeaders)
++	applyRateLimitRetryAfter(c, failoverErr, h.cfg)
+ 	if failoverErr.IsOpenAIRequestBodyTooLarge() {
+ 		// An operator-configured passthrough rule wins over the built-in body
+ 		// limit mapping below. Failover on 413 exists because different
+@@ -3788,34 +3788,15 @@ func credentialFailoverClientResponse(failoverErr *service.UpstreamFailoverError
+ 	return http.StatusServiceUnavailable, service.GrokCredentialUnavailableClientMessage
+ }
+ 
+-func copyFailoverRetryAfter(c *gin.Context, headers http.Header) {
+-	if c == nil || headers == nil {
++// applyRateLimitRetryAfter forwards an upstream rate-limit cooldown hint to the
++// downstream error response. Only explicit upstream 429s qualify: capacity-shed
++// and generic 5xx responses advertise long windows that clients would honor by
++// sleeping through a transient blip (#8560, #8938).
++func applyRateLimitRetryAfter(c *gin.Context, failoverErr *service.UpstreamFailoverError, cfg *config.Config) {
++	if c == nil || failoverErr == nil || failoverErr.IsOpenAICapacityShed() {
+ 		return
+ 	}
+-	retryAfter := strings.TrimSpace(headers.Get("Retry-After"))
+-	if retryAfter == "" || len(retryAfter) > 128 || strings.ContainsAny(retryAfter, "\r\n") || !isSafeRetryAfter(retryAfter) {
+-		return
+-	}
+-	c.Header("Retry-After", retryAfter)
+-}
+-
+-func isSafeRetryAfter(value string) bool {
+-	digitsOnly := true
+-	for _, char := range value {
+-		if char < '0' || char > '9' {
+-			digitsOnly = false
+-			break
+-		}
+-	}
+-	if digitsOnly {
+-		seconds, err := strconv.ParseUint(value, 10, 32)
+-		return err == nil && seconds <= uint64((7*24*time.Hour)/time.Second)
+-	}
+-	retryAt, err := http.ParseTime(value)
+-	if err != nil {
+-		return false
+-	}
+-	return !retryAt.After(time.Now().Add(7 * 24 * time.Hour))
++	service.SetUpstreamRateLimitRetryAfter(c, failoverErr.StatusCode, failoverErr.ResponseHeaders, failoverErr.ResponseBody, cfg)
+ }
+ 
+ // handleFailoverExhaustedSimple 简化版本，用于没有响应体的情况
+diff --git a/backend/internal/handler/openai_images_balance_test.go b/backend/internal/handler/openai_images_balance_test.go
+index dc6014f46..e085f68bc 100644
+--- a/backend/internal/handler/openai_images_balance_test.go
++++ b/backend/internal/handler/openai_images_balance_test.go
+@@ -26,7 +26,10 @@ func TestOpenAIImagesBalanceExhaustionPreservesMachineReadableCause(t *testing.T
+ 			ClientMessage:    service.OpenAIImagesInsufficientBalanceMessage,
+ 			ResponseHeaders:  http.Header{"Retry-After": []string{"23"}, "X-Request-Id": []string{"req-images-balance"}},
+ 		}, streamStarted)
+-		require.Equal(t, "23", recorder.Header().Get("Retry-After"))
++		// A Retry-After on a non-rate-limit upstream failure (502 mapped to 402
++		// here) is intentionally not forwarded: only explicit upstream 429 rate
++		// limits carry a usable cooldown (#8560, #8938).
++		require.Empty(t, recorder.Header().Get("Retry-After"))
+ 
+ 		if streamStarted {
+ 			require.Contains(t, recorder.Body.String(), `"code":"insufficient_balance"`)
+diff --git a/backend/internal/service/gateway_model_availability.go b/backend/internal/service/gateway_model_availability.go
+index 1edc1d809..71c36d6dc 100644
+--- a/backend/internal/service/gateway_model_availability.go
++++ b/backend/internal/service/gateway_model_availability.go
+@@ -3,6 +3,7 @@ package service
+ import (
+ 	"context"
+ 	"strings"
++	"time"
+ 
+ 	"github.com/Wei-Shaw/sub2api/internal/config"
+ )
+@@ -24,6 +25,11 @@ type ModelAvailabilityDiagnosis struct {
+ 	// HasRetiredSubscriptionModel records a ChatGPT upstream blocked by model
+ 	// retirement, so an unsupported request can include migration guidance.
+ 	HasRetiredSubscriptionModel bool
++	// RetryAfterSeconds is the shortest known cooldown among model-capable
++	// accounts, rounded up and capped by gateway.retry_after_max_seconds. Zero
++	// means no recovery time could be determined, in which case handlers must
++	// omit the Retry-After header rather than guess.
++	RetryAfterSeconds int
+ }
+ 
+ // ModelAvailabilityDiagnoser is implemented by gateway services that can
+@@ -43,7 +49,9 @@ type ModelAvailabilityDiagnoser interface {
+ // by persistent configuration and returns whether the requested model is
+ // configured to be served by any of them. The dedicated repository query
+ // bypasses scheduler snapshots and deliberately ignores transient rate-limit,
+-// overload, temporary-unschedulable, expiry, quota, and runtime-block state.
++// overload, temporary-unschedulable, expiry, quota, and runtime-block state when
++// deciding persistent eligibility; those transient cooldowns are instead
++// reported as the earliest recovery time callers can turn into Retry-After.
+ //
+ // Safe to call on the error path: returns {true,true} on any internal failure
+ // or when the inputs preclude meaningful diagnosis (empty model, etc.), so
+@@ -100,6 +108,11 @@ func (s *GatewayService) DiagnoseModelAvailabilityForPlatform(
+ 	}
+ 
+ 	diag := ModelAvailabilityDiagnosis{}
++	var earliestRecovery time.Duration
++	// A supporting account with no persisted cooldown is waiting on a runtime
++	// filter (quota, RPM, window cost, ...) whose recovery time is unknown, so
++	// the pool-level hint must be omitted rather than inflated by a cooling peer.
++	hasUncooledCandidate := false
+ 	for i := range accounts {
+ 		if useMixed && accounts[i].Platform == PlatformAntigravity && !accounts[i].IsMixedSchedulingEnabled() {
+ 			continue
+@@ -107,8 +120,44 @@ func (s *GatewayService) DiagnoseModelAvailabilityForPlatform(
+ 		diag.HasAccountsInPool = true
+ 		if s.isModelSupportedByAccountWithContext(ctx, &accounts[i], requestedModel) {
+ 			diag.HasModelSupport = true
+-			return diag
++			if remaining := accountCooldownRemaining(ctx, &accounts[i], requestedModel); remaining > 0 {
++				if earliestRecovery == 0 || remaining < earliestRecovery {
++					earliestRecovery = remaining
++				}
++			} else {
++				hasUncooledCandidate = true
++			}
+ 		}
+ 	}
++	if hasUncooledCandidate {
++		earliestRecovery = 0
++	}
++	diag.RetryAfterSeconds = ceilRetryAfterSeconds(earliestRecovery, DownstreamRetryAfterMaxSeconds(s.cfg))
+ 	return diag
+ }
++
++// accountCooldownRemaining reports how long an account stays unschedulable
++// because of persisted cooldown state: account-level rate limit, overload, or
++// temporary unschedulability windows plus per-model rate limits. Returns 0 when
++// the account is not cooling down. When several windows overlap, the latest
++// end wins because the account becomes schedulable only after all of them.
++func accountCooldownRemaining(ctx context.Context, account *Account, requestedModel string) time.Duration {
++	if account == nil {
++		return 0
++	}
++	remaining := account.GetModelRateLimitRemainingTimeWithContext(ctx, requestedModel)
++	now := time.Now()
++	for _, until := range []*time.Time{
++		account.RateLimitResetAt,
++		account.OverloadUntil,
++		account.TempUnschedulableUntil,
++	} {
++		if until == nil {
++			continue
++		}
++		if wait := until.Sub(now); wait > remaining {
++			remaining = wait
++		}
++	}
++	return remaining
++}
+diff --git a/backend/internal/service/gateway_model_availability_test.go b/backend/internal/service/gateway_model_availability_test.go
+index ed32f620e..bf5ba12fd 100644
+--- a/backend/internal/service/gateway_model_availability_test.go
++++ b/backend/internal/service/gateway_model_availability_test.go
+@@ -249,3 +249,68 @@ func TestDiagnoseModelAvailabilityForPlatform_WrongPlatformFiltersOut(t *testing
+ 	require.False(t, diag.HasAccountsInPool, "OpenAI route must not see Anthropic accounts in pool")
+ 	require.False(t, diag.HasModelSupport)
+ }
++
++func retryAfterTestAccount(id int64, platform string, groupID int64, cooldown time.Duration) Account {
++	acc := Account{
++		ID:            id,
++		Platform:      platform,
++		Status:        StatusActive,
++		Schedulable:   true,
++		AccountGroups: []AccountGroup{{GroupID: groupID}},
++		Credentials: map[string]any{
++			"model_mapping": map[string]any{"claude-opus-4-8": "claude-opus-4-8"},
++		},
++	}
++	if cooldown > 0 {
++		until := time.Now().Add(cooldown)
++		acc.RateLimitResetAt = &until
++	}
++	return acc
++}
++
++func TestDiagnoseModelAvailability_RetryAfterHint(t *testing.T) {
++	groupID := int64(44)
++	tests := []struct {
++		name      string
++		cooldowns []time.Duration
++		want      func(t *testing.T, seconds int)
++	}{
++		{
++			name:      "mixed pool with runtime-filtered account omits hint",
++			cooldowns: []time.Duration{0, 2 * time.Hour},
++			want:      func(t *testing.T, s int) { require.Equal(t, 0, s) },
++		},
++		{
++			name:      "all cooling picks earliest",
++			cooldowns: []time.Duration{90 * time.Second, 2 * time.Hour},
++			want:      func(t *testing.T, s int) { require.InDelta(t, 90, s, 2) },
++		},
++		{
++			name:      "all cooling is capped at the default maximum",
++			cooldowns: []time.Duration{2 * time.Hour, 3 * time.Hour},
++			want:      func(t *testing.T, s int) { require.Equal(t, DownstreamRetryAfterMaxSeconds(nil), s) },
++		},
++	}
++	for _, tt := range tests {
++		t.Run("anthropic/"+tt.name, func(t *testing.T) {
++			repo := &mockAccountRepoForPlatform{accountsByID: map[int64]*Account{}}
++			for i, c := range tt.cooldowns {
++				repo.accounts = append(repo.accounts, retryAfterTestAccount(int64(i+1), PlatformAnthropic, groupID, c))
++			}
++			svc := &GatewayService{accountRepo: repo, cfg: testConfig(), schedulerSnapshot: &SchedulerSnapshotService{}}
++			diag := svc.DiagnoseModelAvailabilityForPlatform(context.Background(), &groupID, "claude-opus-4-8", PlatformAnthropic)
++			require.True(t, diag.HasModelSupport)
++			tt.want(t, diag.RetryAfterSeconds)
++		})
++		t.Run("openai/"+tt.name, func(t *testing.T) {
++			repo := &mockAccountRepoForPlatform{accountsByID: map[int64]*Account{}}
++			for i, c := range tt.cooldowns {
++				repo.accounts = append(repo.accounts, retryAfterTestAccount(int64(i+1), PlatformOpenAI, groupID, c))
++			}
++			svc := &OpenAIGatewayService{accountRepo: repo, cfg: testConfig(), schedulerSnapshot: &SchedulerSnapshotService{}}
++			diag := svc.DiagnoseModelAvailabilityForPlatform(context.Background(), &groupID, "claude-opus-4-8", PlatformOpenAI)
++			require.True(t, diag.HasModelSupport)
++			tt.want(t, diag.RetryAfterSeconds)
++		})
++	}
++}
+diff --git a/backend/internal/service/openai_gateway_model_availability.go b/backend/internal/service/openai_gateway_model_availability.go
+index 21693a4d2..eec311d4a 100644
+--- a/backend/internal/service/openai_gateway_model_availability.go
++++ b/backend/internal/service/openai_gateway_model_availability.go
+@@ -3,6 +3,7 @@ package service
+ import (
+ 	"context"
+ 	"strings"
++	"time"
+ 
+ 	"github.com/Wei-Shaw/sub2api/internal/config"
+ )
+@@ -54,6 +55,11 @@ func (s *OpenAIGatewayService) DiagnoseModelAvailabilityForPlatform(
+ 	}
+ 
+ 	diag := ModelAvailabilityDiagnosis{}
++	var earliestRecovery time.Duration
++	// A supporting account with no persisted cooldown is waiting on a runtime
++	// filter (quota, RPM, window cost, ...) whose recovery time is unknown, so
++	// the pool-level hint must be omitted rather than inflated by a cooling peer.
++	hasUncooledCandidate := false
+ 	for i := range accounts {
+ 		diag.HasAccountsInPool = true
+ 		if isRetiredOpenAISubscriptionModel(&accounts[i], resolveOpenAIAccountUpstreamModelForRequest(&accounts[i], requestedModel, false)) {
+@@ -65,8 +71,18 @@ func (s *OpenAIGatewayService) DiagnoseModelAvailabilityForPlatform(
+ 		// mapping must match.
+ 		if accounts[i].IsModelSupported(requestedModel) {
+ 			diag.HasModelSupport = true
+-			return diag
++			if remaining := accountCooldownRemaining(ctx, &accounts[i], requestedModel); remaining > 0 {
++				if earliestRecovery == 0 || remaining < earliestRecovery {
++					earliestRecovery = remaining
++				}
++			} else {
++				hasUncooledCandidate = true
++			}
+ 		}
+ 	}
++	if hasUncooledCandidate {
++		earliestRecovery = 0
++	}
++	diag.RetryAfterSeconds = ceilRetryAfterSeconds(earliestRecovery, DownstreamRetryAfterMaxSeconds(s.cfg))
+ 	return diag
+ }
+diff --git a/backend/internal/service/openai_gateway_upstream_errors.go b/backend/internal/service/openai_gateway_upstream_errors.go
+index ae620ec28..503fabe72 100644
+--- a/backend/internal/service/openai_gateway_upstream_errors.go
++++ b/backend/internal/service/openai_gateway_upstream_errors.go
+@@ -757,6 +757,7 @@ func (s *OpenAIGatewayService) handleErrorResponse(
+ 		return nil, &UpstreamFailoverError{
+ 			StatusCode:             resp.StatusCode,
+ 			ResponseBody:           body,
++			ResponseHeaders:        resp.Header.Clone(),
+ 			RetryableOnSameAccount: false,
+ 		}
+ 	}
+@@ -811,6 +812,10 @@ func (s *OpenAIGatewayService) handleErrorResponse(
+ 		errMsg = upstreamMsg
+ 	}
+ 
++	// Explicit upstream rate limits are the only status where the provider's
++	// own cooldown hint is safe to forward (see UpstreamRateLimitRetryAfterSeconds).
++	SetUpstreamRateLimitRetryAfter(c, resp.StatusCode, resp.Header, body, s.cfg)
++
+ 	c.JSON(statusCode, gin.H{
+ 		"error": gin.H{
+ 			"type":    errType,
+@@ -956,6 +961,7 @@ func (s *OpenAIGatewayService) handleCompatErrorResponse(
+ 		return nil, &UpstreamFailoverError{
+ 			StatusCode:             resp.StatusCode,
+ 			ResponseBody:           body,
++			ResponseHeaders:        resp.Header.Clone(),
+ 			RetryableOnSameAccount: false,
+ 		}
+ 	}
+@@ -975,6 +981,7 @@ func (s *OpenAIGatewayService) handleCompatErrorResponse(
+ 		errType = "api_error"
+ 	}
+ 
++	SetUpstreamRateLimitRetryAfter(c, resp.StatusCode, resp.Header, body, s.cfg)
+ 	writeError(c, resp.StatusCode, errType, upstreamMsg)
+ 	return nil, fmt.Errorf("upstream error: %d %s", resp.StatusCode, upstreamMsg)
+ }
+diff --git a/backend/internal/service/retry_after.go b/backend/internal/service/retry_after.go
+new file mode 100644
+index 000000000..0f98280cb
+--- /dev/null
++++ b/backend/internal/service/retry_after.go
+@@ -0,0 +1,137 @@
++package service
++
++import (
++	"math"
++	"net/http"
++	"strconv"
++	"strings"
++	"time"
++
++	"github.com/Wei-Shaw/sub2api/internal/config"
++	"github.com/gin-gonic/gin"
++	"github.com/tidwall/gjson"
++)
++
++// defaultRetryAfterMaxSeconds is the safe default for the downstream
++// Retry-After header. Upstream cooldown windows can be hours long; a client
++// that sleeps that long after a transient failure is effectively down.
++const defaultRetryAfterMaxSeconds = 300
++
++// DownstreamRetryAfterMaxSeconds resolves the configured Retry-After cap,
++// falling back to the built-in default when the config is missing or invalid.
++func DownstreamRetryAfterMaxSeconds(cfg *config.Config) int {
++	if cfg != nil && cfg.Gateway.RetryAfterMaxSeconds > 0 {
++		return cfg.Gateway.RetryAfterMaxSeconds
++	}
++	return defaultRetryAfterMaxSeconds
++}
++
++// UpstreamRateLimitRetryAfterSeconds derives an integer Retry-After value from
++// an explicit upstream rate-limit response (HTTP 429). The value is rounded up
++// to whole seconds and capped at maxSeconds.
++//
++// The policy is deliberately narrow: only a 429 that is not capacity shedding
++// qualifies. Providers advertise multi-minute retry windows for
++// server_is_overloaded / capacity-shed responses, and clients that honor them
++// sleep through what is usually a short blip (#8560, #8938). Generic 5xx
++// responses are ignored for the same reason.
++func UpstreamRateLimitRetryAfterSeconds(statusCode int, headers http.Header, body []byte, maxSeconds int) (int, bool) {
++	if statusCode != http.StatusTooManyRequests {
++		return 0, false
++	}
++	if isOpenAIRequestScopedCapacityShed(ExtractUpstreamErrorMessage(body), body) {
++		return 0, false
++	}
++	delay, ok := parseUpstreamRetryAfterDelay(headers, body)
++	if !ok || delay <= 0 {
++		return 0, false
++	}
++	if maxSeconds <= 0 {
++		maxSeconds = defaultRetryAfterMaxSeconds
++	}
++	seconds := int(math.Ceil(delay.Seconds()))
++	if seconds < 1 {
++		seconds = 1
++	}
++	if seconds > maxSeconds {
++		seconds = maxSeconds
++	}
++	return seconds, true
++}
++
++// SetUpstreamRateLimitRetryAfter mirrors an upstream rate-limit hint onto the
++// downstream response headers. It is a no-op for non-rate-limit statuses and
++// for capacity-shed responses.
++func SetUpstreamRateLimitRetryAfter(c *gin.Context, statusCode int, headers http.Header, body []byte, cfg *config.Config) {
++	if c == nil {
++		return
++	}
++	if seconds, ok := UpstreamRateLimitRetryAfterSeconds(statusCode, headers, body, DownstreamRetryAfterMaxSeconds(cfg)); ok {
++		c.Header("Retry-After", strconv.Itoa(seconds))
++	}
++}
++
++// parseUpstreamRetryAfterDelay reads the first usable retry hint from the
++// response headers, then from the response body (some OpenAI-compatible
++// upstreams only expose it there). Both second and millisecond variants are
++// supported.
++func parseUpstreamRetryAfterDelay(headers http.Header, body []byte) (time.Duration, bool) {
++	type retryAfterValue struct {
++		raw          string
++		milliseconds bool
++	}
++	values := make([]retryAfterValue, 0, 6)
++	if headers != nil {
++		values = append(values,
++			retryAfterValue{raw: headers.Get("Retry-After")},
++			retryAfterValue{raw: headers.Get("Retry-After-Ms"), milliseconds: true},
++		)
++	}
++	values = append(values,
++		retryAfterValue{raw: gjson.GetBytes(body, "error.headers.retry-after").String()},
++		retryAfterValue{raw: gjson.GetBytes(body, "response.error.headers.retry-after").String()},
++		retryAfterValue{raw: gjson.GetBytes(body, "error.headers.retry-after-ms").String(), milliseconds: true},
++		retryAfterValue{raw: gjson.GetBytes(body, "response.error.headers.retry-after-ms").String(), milliseconds: true},
++	)
++	for _, value := range values {
++		raw := strings.TrimSpace(value.raw)
++		if raw == "" {
++			continue
++		}
++		if value.milliseconds {
++			if millis, err := strconv.ParseFloat(raw, 64); err == nil && millis > 0 {
++				return time.Duration(millis * float64(time.Millisecond)), true
++			}
++			continue
++		}
++		if seconds, err := strconv.ParseFloat(raw, 64); err == nil && seconds > 0 {
++			return time.Duration(seconds * float64(time.Second)), true
++		}
++		if resetAt, err := http.ParseTime(raw); err == nil {
++			if delay := time.Until(resetAt); delay > 0 {
++				return delay, true
++			}
++		}
++	}
++	return 0, false
++}
++
++// ceilRetryAfterSeconds converts a recovery duration into whole seconds,
++// applying the downstream cap. It returns 0 when the duration is unknown or
++// already elapsed, so callers can omit the header instead of guessing.
++func ceilRetryAfterSeconds(delay time.Duration, maxSeconds int) int {
++	if delay <= 0 {
++		return 0
++	}
++	if maxSeconds <= 0 {
++		maxSeconds = defaultRetryAfterMaxSeconds
++	}
++	seconds := int(math.Ceil(delay.Seconds()))
++	if seconds < 1 {
++		seconds = 1
++	}
++	if seconds > maxSeconds {
++		seconds = maxSeconds
++	}
++	return seconds
++}
+diff --git a/backend/internal/service/retry_after_test.go b/backend/internal/service/retry_after_test.go
+new file mode 100644
+index 000000000..685129688
+--- /dev/null
++++ b/backend/internal/service/retry_after_test.go
+@@ -0,0 +1,178 @@
++package service
++
++import (
++	"context"
++	"net/http"
++	"testing"
++	"time"
++
++	"github.com/Wei-Shaw/sub2api/internal/config"
++	"github.com/stretchr/testify/require"
++)
++
++func TestUpstreamRateLimitRetryAfterSeconds_Header(t *testing.T) {
++	seconds, ok := UpstreamRateLimitRetryAfterSeconds(
++		http.StatusTooManyRequests,
++		http.Header{"Retry-After": []string{"17"}},
++		nil,
++		300,
++	)
++	require.True(t, ok)
++	require.Equal(t, 17, seconds)
++}
++
++func TestUpstreamRateLimitRetryAfterSeconds_HeaderMillisecondsRoundsUp(t *testing.T) {
++	seconds, ok := UpstreamRateLimitRetryAfterSeconds(
++		http.StatusTooManyRequests,
++		http.Header{"Retry-After-Ms": []string{"1500"}},
++		nil,
++		300,
++	)
++	require.True(t, ok)
++	require.Equal(t, 2, seconds, "sub-second hints must round up, never to zero")
++}
++
++func TestUpstreamRateLimitRetryAfterSeconds_BodyMilliseconds(t *testing.T) {
++	body := []byte(`{"error":{"headers":{"retry-after-ms":"1500"}}}`)
++
++	seconds, ok := UpstreamRateLimitRetryAfterSeconds(http.StatusTooManyRequests, nil, body, 300)
++	require.True(t, ok)
++	require.Equal(t, 2, seconds)
++}
++
++func TestUpstreamRateLimitRetryAfterSeconds_BodySeconds(t *testing.T) {
++	body := []byte(`{"response":{"error":{"headers":{"retry-after":"12"}}}}`)
++
++	seconds, ok := UpstreamRateLimitRetryAfterSeconds(http.StatusTooManyRequests, nil, body, 300)
++	require.True(t, ok)
++	require.Equal(t, 12, seconds)
++}
++
++func TestUpstreamRateLimitRetryAfterSeconds_CapsAtConfiguredMaximum(t *testing.T) {
++	seconds, ok := UpstreamRateLimitRetryAfterSeconds(
++		http.StatusTooManyRequests,
++		http.Header{"Retry-After": []string{"600"}},
++		nil,
++		300,
++	)
++	require.True(t, ok)
++	require.Equal(t, 300, seconds)
++}
++
++func TestUpstreamRateLimitRetryAfterSeconds_DefaultCapWhenUnset(t *testing.T) {
++	seconds, ok := UpstreamRateLimitRetryAfterSeconds(
++		http.StatusTooManyRequests,
++		http.Header{"Retry-After": []string{"3600"}},
++		nil,
++		0,
++	)
++	require.True(t, ok)
++	require.Equal(t, defaultRetryAfterMaxSeconds, seconds)
++}
++
++func TestUpstreamRateLimitRetryAfterSeconds_RejectsCapacityShed(t *testing.T) {
++	body := []byte(`{"error":{"type":"server_error","code":"server_is_overloaded","message":"Our servers are currently overloaded. Please try again later.","headers":{"retry-after":"480"}}}`)
++
++	seconds, ok := UpstreamRateLimitRetryAfterSeconds(http.StatusTooManyRequests, nil, body, 300)
++	require.False(t, ok, "capacity-shed windows are intentionally not forwarded (#8560, #8938)")
++	require.Zero(t, seconds)
++}
++
++func TestUpstreamRateLimitRetryAfterSeconds_IgnoresNonRateLimitStatuses(t *testing.T) {
++	for _, status := range []int{
++		http.StatusOK,
++		http.StatusBadRequest,
++		http.StatusServiceUnavailable,
++		http.StatusBadGateway,
++		http.StatusGatewayTimeout,
++		529,
++	} {
++		seconds, ok := UpstreamRateLimitRetryAfterSeconds(
++			status,
++			http.Header{"Retry-After": []string{"30"}},
++			nil,
++			300,
++		)
++		require.False(t, ok, "status %d must not forward Retry-After", status)
++		require.Zero(t, seconds)
++	}
++}
++
++func TestUpstreamRateLimitRetryAfterSeconds_NoHint(t *testing.T) {
++	seconds, ok := UpstreamRateLimitRetryAfterSeconds(
++		http.StatusTooManyRequests,
++		http.Header{},
++		[]byte(`{"error":{"message":"rate limit exceeded"}}`),
++		300,
++	)
++	require.False(t, ok, "unknown recovery time must not be invented")
++	require.Zero(t, seconds)
++}
++
++func TestUpstreamRateLimitRetryAfterSeconds_HTTPDate(t *testing.T) {
++	header := http.Header{"Retry-After": []string{time.Now().Add(30 * time.Second).UTC().Format(http.TimeFormat)}}
++
++	seconds, ok := UpstreamRateLimitRetryAfterSeconds(http.StatusTooManyRequests, header, nil, 300)
++	require.True(t, ok)
++	require.GreaterOrEqual(t, seconds, 27)
++	require.LessOrEqual(t, seconds, 30)
++}
++
++func TestCeilRetryAfterSeconds(t *testing.T) {
++	require.Zero(t, ceilRetryAfterSeconds(0, 300))
++	require.Zero(t, ceilRetryAfterSeconds(-time.Second, 300))
++	require.Equal(t, 1, ceilRetryAfterSeconds(200*time.Millisecond, 300))
++	require.Equal(t, 2, ceilRetryAfterSeconds(1500*time.Millisecond, 300))
++	require.Equal(t, 300, ceilRetryAfterSeconds(10*time.Minute, 300))
++}
++
++func TestAccountCooldownRemaining_OverlappingWindowsUseLatestEnd(t *testing.T) {
++	now := time.Now()
++	rateLimitResetAt := now.Add(30 * time.Second)
++	tempUnschedulableUntil := now.Add(90 * time.Second)
++	account := &Account{
++		RateLimitResetAt:       &rateLimitResetAt,
++		TempUnschedulableUntil: &tempUnschedulableUntil,
++	}
++
++	remaining := accountCooldownRemaining(context.Background(), account, "gpt-5")
++	require.GreaterOrEqual(t, remaining, 89*time.Second)
++	require.LessOrEqual(t, remaining, 90*time.Second)
++}
++
++func TestAccountCooldownRemaining_ModelRateLimit(t *testing.T) {
++	resetAt := time.Now().Add(2 * time.Minute).UTC().Format(time.RFC3339)
++	account := &Account{
++		Extra: map[string]any{
++			modelRateLimitsKey: map[string]any{
++				"gpt-5": map[string]any{"rate_limit_reset_at": resetAt},
++			},
++		},
++	}
++
++	remaining := accountCooldownRemaining(context.Background(), account, "gpt-5")
++	require.GreaterOrEqual(t, remaining, 119*time.Second)
++	require.LessOrEqual(t, remaining, 120*time.Second)
++}
++
++func TestAccountCooldownRemaining_NoCooldown(t *testing.T) {
++	require.Zero(t, accountCooldownRemaining(context.Background(), nil, "gpt-5"))
++	require.Zero(t, accountCooldownRemaining(context.Background(), &Account{}, "gpt-5"))
++}
++
++func TestDownstreamRetryAfterMaxSeconds(t *testing.T) {
++	require.Equal(t, 300, DownstreamRetryAfterMaxSeconds(nil))
++	require.Equal(t, 300, DownstreamRetryAfterMaxSeconds(&config.Config{}))
++
++	cfg := &config.Config{Gateway: config.GatewayConfig{RetryAfterMaxSeconds: 60}}
++	require.Equal(t, 60, DownstreamRetryAfterMaxSeconds(cfg))
++
++	seconds, ok := UpstreamRateLimitRetryAfterSeconds(
++		http.StatusTooManyRequests,
++		http.Header{"Retry-After": []string{"600"}},
++		nil,
++		DownstreamRetryAfterMaxSeconds(cfg),
++	)
++	require.True(t, ok)
++	require.Equal(t, 60, seconds)
++}
+diff --git a/deploy/config.example.yaml b/deploy/config.example.yaml
+index 7eb78aa80..756710913 100644
+--- a/deploy/config.example.yaml
++++ b/deploy/config.example.yaml
+@@ -581,6 +581,9 @@ gateway:
+   # Max bytes to log from upstream error body
+   # 记录上游错误响应体的最大字节数
+   log_upstream_error_body_max_bytes: 2048
++  # Cap for the downstream Retry-After header in seconds (default: 300)
++  # 下发 Retry-After 的最大秒数，避免客户端按超长上游恢复时间长时间挂起（默认：300）
++  retry_after_max_seconds: 300
+   # Auto inject anthropic-beta header for API-key accounts when needed (default: off)
+   # 需要时自动为 API-key 账户注入 anthropic-beta 头（默认：关闭）
+   inject_beta_for_apikey: false

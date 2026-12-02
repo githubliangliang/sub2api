@@ -238,3 +238,52 @@ func TestClassifyNoAccountError_GPT55Retirement(t *testing.T) {
 	cls = classifyNoAccountError(context.Background(), fd, apiKey, "gpt-5.5", "legacy", service.PlatformOpenAI)
 	require.Equal(t, http.StatusServiceUnavailable, cls.Status, "a temporarily unavailable API pool is not a retirement error")
 }
+
+// The scheduler publishes the earliest cooldown among model-capable accounts;
+// the classifier publishes it on the temporary availability response.
+func TestClassifyNoAccountError_RateLimitedPoolCarriesRetryAfter(t *testing.T) {
+	c := newTestGinContextWithRequest()
+	fd := &fakeDiagnoser{resp: service.ModelAvailabilityDiagnosis{
+		HasAccountsInPool: true,
+		HasModelSupport:   true,
+		RetryAfterSeconds: 59,
+	}}
+	apiKey := &service.APIKey{GroupID: ptrInt64(7)}
+
+	cls := classifyNoAccountErrorFromGin(c, fd, apiKey, "gpt-5.6-sol", "gpt-5.6-sol", service.PlatformOpenAI)
+	require.Equal(t, http.StatusServiceUnavailable, cls.Status)
+	require.Equal(t, 59, cls.RetryAfterSeconds)
+	require.Equal(t, "59", c.Writer.Header().Get("Retry-After"))
+
+}
+
+func TestClassifyNoAccountError_UnknownRecoveryOmitsRetryAfter(t *testing.T) {
+	c := newTestGinContextWithRequest()
+	fd := &fakeDiagnoser{resp: service.ModelAvailabilityDiagnosis{HasAccountsInPool: true, HasModelSupport: true}}
+	apiKey := &service.APIKey{GroupID: ptrInt64(7)}
+
+	cls := classifyNoAccountErrorFromGin(c, fd, apiKey, "gpt-5", "gpt-5", service.PlatformOpenAI)
+
+	require.Equal(t, http.StatusServiceUnavailable, cls.Status)
+	require.Zero(t, cls.RetryAfterSeconds)
+	require.Empty(t, c.Writer.Header().Get("Retry-After"),
+		"an unknown recovery time must not be invented")
+}
+
+func TestClassifyNoAccountError_ModelNotFoundOmitsRetryAfter(t *testing.T) {
+	c := newTestGinContextWithRequest()
+	fd := &fakeDiagnoser{resp: service.ModelAvailabilityDiagnosis{
+		HasAccountsInPool: true,
+		HasModelSupport:   false,
+		RetryAfterSeconds: 59,
+	}}
+	apiKey := &service.APIKey{GroupID: ptrInt64(7)}
+
+	cls := classifyNoAccountErrorFromGin(c, fd, apiKey, "gpt-5.9-unknown", "gpt-5.9-unknown", service.PlatformOpenAI)
+
+	require.Equal(t, http.StatusNotFound, cls.Status)
+	require.True(t, cls.ModelNotFound)
+	require.Zero(t, cls.RetryAfterSeconds)
+	require.Empty(t, c.Writer.Header().Get("Retry-After"),
+		"a permanent model configuration error has no recovery time")
+}

@@ -46,6 +46,7 @@ func (h *OpenAIGatewayHandler) CodexModels(c *gin.Context) {
 		return
 	}
 	if configured {
+		h.gatewayService.RecordCodexModelsManifestETag(apiKey.Group.ID, configuredManifest)
 		writeCodexModelsManifestResponse(c, configuredManifest)
 		return
 	}
@@ -102,6 +103,7 @@ func (h *OpenAIGatewayHandler) CodexModels(c *gin.Context) {
 			return
 		}
 
+		h.gatewayService.RecordCodexModelsManifestETag(apiKey.Group.ID, manifest)
 		writeCodexModelsManifestResponse(c, manifest)
 		return
 	}

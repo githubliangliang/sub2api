@@ -551,6 +551,6 @@ func (h *ChannelHandler) SyncPricingModels(c *gin.Context) {
 		return
 	}
 
-	models := h.pricingService.ListModelNamesByProvider(provider)
+	models := h.pricingService.ListModelNamesForPlatform(platform, provider)
 	response.Success(c, gin.H{"models": models})
 }

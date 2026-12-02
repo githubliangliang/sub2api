@@ -8,11 +8,14 @@ import (
 )
 
 type openAIRateLimitResetCreditDetailPayload struct {
-	ExpiresAt      string `json:"expires_at,omitempty"`
-	ExpiresAtCamel string `json:"expiresAt,omitempty"`
-	ResetType      string `json:"reset_type,omitempty"`
-	ResetTypeCamel string `json:"resetType,omitempty"`
-	Status         string `json:"status,omitempty"`
+	ID             json.RawMessage `json:"id,omitempty"`
+	CreditID       json.RawMessage `json:"credit_id,omitempty"`
+	CreditIDCamel  json.RawMessage `json:"creditId,omitempty"`
+	ExpiresAt      string          `json:"expires_at,omitempty"`
+	ExpiresAtCamel string          `json:"expiresAt,omitempty"`
+	ResetType      string          `json:"reset_type,omitempty"`
+	ResetTypeCamel string          `json:"resetType,omitempty"`
+	Status         string          `json:"status,omitempty"`
 }
 
 type openAIRateLimitResetCreditDetailsPayload struct {
@@ -24,7 +27,13 @@ type openAIRateLimitResetCreditDetailsPayload struct {
 	Data                  json.RawMessage `json:"data,omitempty"`
 }
 
+type openAIResetCreditCandidate struct {
+	ID        string
+	ExpiresAt string
+}
+
 type openAIRateLimitResetCreditDetails struct {
+	AutoResetCandidates  []openAIResetCreditCandidate
 	AvailableCount       *int
 	AvailableCreditCount int
 	CreditListPresent    bool
@@ -65,6 +74,7 @@ func parseOpenAIRateLimitResetCreditDetails(body []byte) (openAIRateLimitResetCr
 
 	credits := make([]OpenAIRateLimitResetCreditDetail, 0, len(rawCredits))
 	availableCreditCount := 0
+	var candidates []openAIResetCreditCandidate
 	for _, raw := range rawCredits {
 		if raw == nil {
 			continue
@@ -88,12 +98,20 @@ func parseOpenAIRateLimitResetCreditDetails(body []byte) (openAIRateLimitResetCr
 			continue
 		}
 		credits = append(credits, OpenAIRateLimitResetCreditDetail{ExpiresAt: expiresAt})
+		for _, field := range []json.RawMessage{raw.ID, raw.CreditID, raw.CreditIDCamel} {
+			var id string
+			if json.Unmarshal(field, &id) == nil && strings.TrimSpace(id) != "" {
+				candidates = append(candidates, openAIResetCreditCandidate{ID: strings.TrimSpace(id), ExpiresAt: expiresAt})
+				break
+			}
+		}
 	}
 	return openAIRateLimitResetCreditDetails{
 		AvailableCount:       availableCount,
 		AvailableCreditCount: availableCreditCount,
 		CreditListPresent:    creditListPresent,
 		Credits:              credits,
+		AutoResetCandidates:  candidates,
 	}, nil
 }
 

@@ -231,7 +231,7 @@ func TestForwardAlphaSearchPATBackfillsMissingChatGPTAccountMetadata(t *testing.
 	require.Equal(t, OpenAIAuthModePersonalAccessToken, account.Credentials["auth_mode"])
 }
 
-func TestForwardAlphaSearchAPIKeyMapsModelAndPassesThroughError(t *testing.T) {
+func TestForwardAlphaSearchAPIKeyMapsModelAndFailsOverOnBadRequest(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	body := []byte(`{"id":"search-session","model":"gpt-5.6-sol","commands":{"search_query":[{"q":"news"}]}}`)
 	recorder := httptest.NewRecorder()
@@ -239,13 +239,18 @@ func TestForwardAlphaSearchAPIKeyMapsModelAndPassesThroughError(t *testing.T) {
 	c.Request = httptest.NewRequest(http.MethodPost, "/alpha/search", bytes.NewReader(body))
 	c.Request.Header.Set("Content-Type", "application/json")
 
-	upstreamBody := `{"error":{"type":"invalid_request_error","message":"bad search"}}`
+	upstreamBody := `{"error":{"type":"invalid_request_error","message":"search command is not supported by this relay"}}`
 	upstream := &httpUpstreamRecorder{resp: &http.Response{
 		StatusCode: http.StatusBadRequest,
 		Header:     http.Header{"Content-Type": []string{"application/json"}},
 		Body:       io.NopCloser(strings.NewReader(upstreamBody)),
 	}}
-	service := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream}
+	repo := &alphaSearchAccountStateRepo{}
+	cfg := &config.Config{}
+	service := &OpenAIGatewayService{
+		cfg: cfg, httpUpstream: upstream, accountRepo: repo,
+		rateLimitService: NewRateLimitService(repo, nil, cfg, nil, nil),
+	}
 	account := &Account{
 		ID:       7,
 		Platform: PlatformOpenAI,
@@ -261,11 +266,14 @@ func TestForwardAlphaSearchAPIKeyMapsModelAndPassesThroughError(t *testing.T) {
 
 	result, err := service.ForwardAlphaSearch(context.Background(), c, account, body)
 
-	require.NoError(t, err)
-	// 上游错误透传不是一次成功的搜索：不返回 result、不产生按次计费。
+	var failoverErr *UpstreamFailoverError
+	require.ErrorAs(t, err, &failoverErr)
 	require.Nil(t, result)
-	require.Equal(t, http.StatusBadRequest, recorder.Code)
-	require.JSONEq(t, upstreamBody, recorder.Body.String())
+	require.Equal(t, OpenAIAlphaSearchRejectedReason, failoverErr.Reason)
+	require.Equal(t, http.StatusBadRequest, failoverErr.StatusCode)
+	require.Equal(t, upstreamBody, string(failoverErr.ResponseBody))
+	require.False(t, c.Writer.Written())
+	require.Zero(t, repo.setErrorCalls)
 	require.Equal(t, "https://compat.example/v4/alpha/search", upstream.lastReq.URL.String())
 	require.Equal(t, "Bearer sk-test", upstream.lastReq.Header.Get("Authorization"))
 	require.Equal(t, "upstream-5.6", gjson.GetBytes(upstream.lastBody, "model").String())
@@ -491,4 +499,86 @@ func TestIsOpenAIAlphaSearchEndpointUnsupported(t *testing.T) {
 	require.False(t, isOpenAIAlphaSearchEndpointUnsupported(apiKey, http.StatusBadRequest))
 	require.False(t, isOpenAIAlphaSearchEndpointUnsupported(oauth, http.StatusNotFound))
 	require.False(t, isOpenAIAlphaSearchEndpointUnsupported(nil, http.StatusNotFound))
+}
+
+func newAlphaSearchAPIKeyBadRequestFixture(t *testing.T, upstreamBody string) (*OpenAIGatewayService, *alphaSearchAccountStateRepo, *Account, *gin.Context, *httptest.ResponseRecorder, []byte) {
+	t.Helper()
+	gin.SetMode(gin.TestMode)
+	body := []byte(`{"id":"search-session","model":"gpt-5.6-sol","commands":{"search_query":[{"q":"news"}]}}`)
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPost, "/alpha/search", bytes.NewReader(body))
+	c.Request.Header.Set("Content-Type", "application/json")
+	upstream := &httpUpstreamRecorder{resp: &http.Response{
+		StatusCode: http.StatusBadRequest,
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Body:       io.NopCloser(strings.NewReader(upstreamBody)),
+	}}
+	repo := &alphaSearchAccountStateRepo{}
+	cfg := &config.Config{}
+	svc := &OpenAIGatewayService{
+		cfg: cfg, httpUpstream: upstream, accountRepo: repo,
+		rateLimitService: NewRateLimitService(repo, nil, cfg, nil, nil),
+	}
+	account := &Account{
+		ID:       7,
+		Platform: PlatformOpenAI,
+		Type:     AccountTypeAPIKey,
+		Credentials: map[string]any{
+			"api_key":  "sk-test",
+			"base_url": "https://compat.example/v4",
+		},
+	}
+	return svc, repo, account, c, recorder, body
+}
+
+func TestForwardAlphaSearchAPIKeyBadRequestExistingFailoverTakesPrecedence(t *testing.T) {
+	upstreamBody := `{"error":{"code":"server_is_overloaded","message":"Server is overloaded"}}`
+	svc, _, account, c, _, body := newAlphaSearchAPIKeyBadRequestFixture(t, upstreamBody)
+
+	result, err := svc.ForwardAlphaSearch(context.Background(), c, account, body)
+
+	var failoverErr *UpstreamFailoverError
+	require.ErrorAs(t, err, &failoverErr)
+	require.Nil(t, result)
+	require.NotEqual(t, OpenAIAlphaSearchRejectedReason, failoverErr.Reason, "existing transient 400 failover classification must take precedence over alpha search rejection")
+	require.False(t, c.Writer.Written())
+}
+
+func TestForwardAlphaSearchAPIKeyBadRequestRequestScopedPassesThrough(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+	}{
+		{"cyber_policy", `{"error":{"code":"cyber_policy","message":"blocked by cyber policy"}}`},
+		{"context window exceeded", `{"error":{"code":"context_length_exceeded","message":"Your input exceeds the context window of this model"}}`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			svc, repo, account, c, recorder, body := newAlphaSearchAPIKeyBadRequestFixture(t, tt.body)
+
+			result, err := svc.ForwardAlphaSearch(context.Background(), c, account, body)
+
+			require.NoError(t, err, "request-scoped 400 must not rotate accounts")
+			require.Nil(t, result)
+			require.Equal(t, http.StatusBadRequest, recorder.Code)
+			require.JSONEq(t, tt.body, recorder.Body.String())
+			require.Zero(t, repo.setErrorCalls)
+		})
+	}
+}
+
+func TestForwardAlphaSearchAPIKeyBadRequestUnrecognizedFailsOverWithoutAccountState(t *testing.T) {
+	upstreamBody := `{"error":{"code":"unsupported_endpoint","message":"alpha search is not available"}}`
+	svc, repo, account, c, _, body := newAlphaSearchAPIKeyBadRequestFixture(t, upstreamBody)
+
+	result, err := svc.ForwardAlphaSearch(context.Background(), c, account, body)
+
+	var failoverErr *UpstreamFailoverError
+	require.ErrorAs(t, err, &failoverErr)
+	require.Nil(t, result)
+	require.Equal(t, OpenAIAlphaSearchRejectedReason, failoverErr.Reason)
+	require.Equal(t, upstreamBody, string(failoverErr.ResponseBody))
+	require.Zero(t, repo.setErrorCalls)
+	require.False(t, c.Writer.Written())
 }

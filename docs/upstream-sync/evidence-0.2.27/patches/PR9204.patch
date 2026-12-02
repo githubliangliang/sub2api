@@ -1,0 +1,99 @@
+diff --git a/deploy/.env.example b/deploy/.env.example
+index f16e3483d..8ca473fe6 100644
+--- a/deploy/.env.example
++++ b/deploy/.env.example
+@@ -279,6 +279,24 @@ TOTP_ENCRYPTION_KEY=
+ # Antigravity User-Agent 版本号（后台设置 antigravity_user_agent_version 优先；留空使用内置默认 1.23.2）
+ # ANTIGRAVITY_USER_AGENT_VERSION=
+ 
++# -----------------------------------------------------------------------------
++# Antigravity Upstream (Optional)
++# Antigravity 上游（可选，留空保持内置行为）
++# -----------------------------------------------------------------------------
++# Generation endpoint. Empty: accounts whose plan_type is a paid tier use the
++# daily endpoint (daily-cloudcode-pa.googleapis.com) and every other account uses
++# production (cloudcode-pa.googleapis.com). daily / sandbox: always daily.
++# Any other value (e.g. prod): always production.
++# 生成请求的上游域名。留空：plan_type 为付费档的账号走 daily，其余账号走生产域名；
++# daily / sandbox：一律走 daily；其他值（如 prod）：一律走生产域名。
++GATEWAY_ANTIGRAVITY_FORWARD_BASE_URL=
++# Cooldown in seconds after an Antigravity 429 that carries no reset time
++# (e.g. a bare RESOURCE_EXHAUSTED). Empty or non-positive falls back to
++# gateway.antigravity_fallback_cooldown_minutes (default 1 minute).
++# 上游 429 未带重置时间（如裸 RESOURCE_EXHAUSTED）时的冷却秒数；
++# 留空或非正数时使用 gateway.antigravity_fallback_cooldown_minutes（默认 1 分钟）。
++GATEWAY_ANTIGRAVITY_FALLBACK_COOLDOWN_SECONDS=
++
+ # -----------------------------------------------------------------------------
+ # Rate Limiting (Optional)
+ # 速率限制（可选）
+diff --git a/deploy/config.example.yaml b/deploy/config.example.yaml
+index 66cac1278..7eb78aa80 100644
+--- a/deploy/config.example.yaml
++++ b/deploy/config.example.yaml
+@@ -528,6 +528,10 @@ gateway:
+   # 让上游决定是否返回思考摘要。长时间没有数据的思考阶段可能触发流超时。
+   # Env: GATEWAY_ANTIGRAVITY_GEMINI_OMIT_INCLUDE_THOUGHTS
+   antigravity_gemini_omit_include_thoughts: false
++  # Antigravity cooldown (minutes) after a 429 that carries no reset time.
++  # GATEWAY_ANTIGRAVITY_FALLBACK_COOLDOWN_SECONDS, when set to a positive value, overrides it in seconds.
++  # Antigravity 上游 429 未带重置时间时的冷却分钟数；环境变量 GATEWAY_ANTIGRAVITY_FALLBACK_COOLDOWN_SECONDS 为正数时按秒覆盖。
++  antigravity_fallback_cooldown_minutes: 1
+   # Stream data interval timeout (seconds), 0=disable
+   # 流数据间隔超时（秒），0=禁用
+   stream_data_interval_timeout: 180
+diff --git a/deploy/docker-compose.dev.yml b/deploy/docker-compose.dev.yml
+index fd13301f6..29ce20e68 100644
+--- a/deploy/docker-compose.dev.yml
++++ b/deploy/docker-compose.dev.yml
+@@ -59,6 +59,8 @@ services:
+       # Gateway values come from Compose .env or the shell.
+       # Fallbacks mirror Sub2API backend defaults so omitted values preserve behavior.
+       - GATEWAY_FORCE_CODEX_CLI=${GATEWAY_FORCE_CODEX_CLI:-false}
++      - GATEWAY_ANTIGRAVITY_FORWARD_BASE_URL=${GATEWAY_ANTIGRAVITY_FORWARD_BASE_URL:-}
++      - GATEWAY_ANTIGRAVITY_FALLBACK_COOLDOWN_SECONDS=${GATEWAY_ANTIGRAVITY_FALLBACK_COOLDOWN_SECONDS:-}
+       - GATEWAY_OPENAI_COMPACT_MODEL=${GATEWAY_OPENAI_COMPACT_MODEL:-gpt-5.5}
+       - SUB2API_IMAGES_MAIN_MODEL=${SUB2API_IMAGES_MAIN_MODEL:-gpt-5.6-luna}
+       - GATEWAY_OPENAI_RESPONSE_HEADER_TIMEOUT=${GATEWAY_OPENAI_RESPONSE_HEADER_TIMEOUT:-0}
+diff --git a/deploy/docker-compose.local.yml b/deploy/docker-compose.local.yml
+index ea2827da5..41690717d 100644
+--- a/deploy/docker-compose.local.yml
++++ b/deploy/docker-compose.local.yml
+@@ -141,6 +141,9 @@ services:
+       - GEMINI_CLI_OAUTH_CLIENT_SECRET=${GEMINI_CLI_OAUTH_CLIENT_SECRET:-}
+       - ANTIGRAVITY_OAUTH_CLIENT_SECRET=${ANTIGRAVITY_OAUTH_CLIENT_SECRET:-}
+       - ANTIGRAVITY_USER_AGENT_VERSION=${ANTIGRAVITY_USER_AGENT_VERSION:-}
++      # Antigravity upstream overrides; empty keeps the built-in behavior.
++      - GATEWAY_ANTIGRAVITY_FORWARD_BASE_URL=${GATEWAY_ANTIGRAVITY_FORWARD_BASE_URL:-}
++      - GATEWAY_ANTIGRAVITY_FALLBACK_COOLDOWN_SECONDS=${GATEWAY_ANTIGRAVITY_FALLBACK_COOLDOWN_SECONDS:-}
+ 
+       # =======================================================================
+       # Security Configuration (URL Allowlist)
+diff --git a/deploy/docker-compose.standalone.yml b/deploy/docker-compose.standalone.yml
+index 0c544bd9c..cca65afa0 100644
+--- a/deploy/docker-compose.standalone.yml
++++ b/deploy/docker-compose.standalone.yml
+@@ -107,6 +107,9 @@ services:
+       - GEMINI_CLI_OAUTH_CLIENT_SECRET=${GEMINI_CLI_OAUTH_CLIENT_SECRET:-}
+       - ANTIGRAVITY_OAUTH_CLIENT_SECRET=${ANTIGRAVITY_OAUTH_CLIENT_SECRET:-}
+       - ANTIGRAVITY_USER_AGENT_VERSION=${ANTIGRAVITY_USER_AGENT_VERSION:-}
++      # Antigravity upstream overrides; empty keeps the built-in behavior.
++      - GATEWAY_ANTIGRAVITY_FORWARD_BASE_URL=${GATEWAY_ANTIGRAVITY_FORWARD_BASE_URL:-}
++      - GATEWAY_ANTIGRAVITY_FALLBACK_COOLDOWN_SECONDS=${GATEWAY_ANTIGRAVITY_FALLBACK_COOLDOWN_SECONDS:-}
+ 
+       # =======================================================================
+       # Gateway Upstream, Scheduling & Image Configuration
+diff --git a/deploy/docker-compose.yml b/deploy/docker-compose.yml
+index 4d94afb1a..16dca7475 100644
+--- a/deploy/docker-compose.yml
++++ b/deploy/docker-compose.yml
+@@ -138,6 +138,9 @@ services:
+       - GEMINI_CLI_OAUTH_CLIENT_SECRET=${GEMINI_CLI_OAUTH_CLIENT_SECRET:-}
+       - ANTIGRAVITY_OAUTH_CLIENT_SECRET=${ANTIGRAVITY_OAUTH_CLIENT_SECRET:-}
+       - ANTIGRAVITY_USER_AGENT_VERSION=${ANTIGRAVITY_USER_AGENT_VERSION:-}
++      # Antigravity upstream overrides; empty keeps the built-in behavior.
++      - GATEWAY_ANTIGRAVITY_FORWARD_BASE_URL=${GATEWAY_ANTIGRAVITY_FORWARD_BASE_URL:-}
++      - GATEWAY_ANTIGRAVITY_FALLBACK_COOLDOWN_SECONDS=${GATEWAY_ANTIGRAVITY_FALLBACK_COOLDOWN_SECONDS:-}
+ 
+       # =======================================================================
+       # Security Configuration (URL Allowlist)

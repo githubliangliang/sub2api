@@ -3,6 +3,7 @@ package handler
 import (
 	"encoding/json"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/Wei-Shaw/sub2api/internal/service"
@@ -21,6 +22,36 @@ func pageContextRequest(t *testing.T, items ...any) []byte {
 	body, err := json.Marshal(map[string]any{"model": "gpt-5", "input": items})
 	require.NoError(t, err)
 	return body
+}
+
+func TestNormalizeCodexAgentContextTagBoundaries(t *testing.T) {
+	for _, tc := range []struct{ name, tag string }{
+		{"some_new_context", "some_new_context"},
+		{"Browser_tabs", "Browser_tabs"},
+		{"bad>name</x", "agent_context"},
+		{"世界", "agent_context"},
+		{"", "agent_context"},
+		{strings.Repeat("A", 128), strings.Repeat("A", 128)},
+		{strings.Repeat("A", 129), "agent_context"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := pageContextRequest(t, pageContextItem(tc.name, " context\n"))
+			got, changed := normalizeCodexPageContext(body)
+			require.True(t, changed)
+			item := gjson.GetBytes(got, "input.0")
+			require.Equal(t, "user", item.Get("role").String())
+			require.Equal(t, "<external_"+tc.tag+"> context\n</external_"+tc.tag+">", item.Get("content.0.text").String())
+			require.False(t, item.Get("id").Exists())
+		})
+	}
+}
+
+func TestNormalizeCodexAgentContextWithEscapedKeys(t *testing.T) {
+	body := []byte("{\"i\\u006eput\":[{\"t\\u0079pe\":\"function_call_\\u006futput\",\"namespac\\u0065\":\"\\u0061gent\",\"name\":\"new_context\",\"output\":\"\"}],\"number\":9007199254740993}")
+	got, changed := normalizeCodexPageContext(body)
+	require.True(t, changed)
+	require.Equal(t, "<external_new_context></external_new_context>", gjson.GetBytes(got, "input.0.content.0.text").String())
+	require.Equal(t, "9007199254740993", gjson.GetBytes(got, "number").Raw)
 }
 
 func TestNormalizeCodexPageContextFirstMessage(t *testing.T) {
@@ -57,7 +88,7 @@ func TestNormalizeCodexPageContextFirstMessage(t *testing.T) {
 func TestNormalizeCodexAdditionalUntrustedContext(t *testing.T) {
 	// AdditionalContextToolOutput derives names from caller-provided context keys.
 	// Codex 0.169.0 enables this representation by default (openai/codex#60487).
-	for _, name := range []string{"browser_info", "terminal_info", "goal_objective", "untrusted_context"} {
+	for _, name := range []string{"browser_info", "browser_tabs", "terminal_info", "goal_objective", "untrusted_context", "ide_context"} {
 		t.Run(name, func(t *testing.T) {
 			output := "external context\nline two"
 			body := pageContextRequest(t, pageContextItem(name, output),
@@ -117,7 +148,7 @@ func TestNormalizeCodexAdditionalUntrustedContextPreservesRealAndMalformedOutput
 	}
 	// Recognized external context cannot make an unrelated tool result valid.
 	body := pageContextRequest(t, pageContextItem("browser_info", "tab"),
-		pageContextItem("read_file", "result"))
+		map[string]any{"type": "function_call_output", "name": "read_file", "output": "result"})
 	got, changed := normalizeCodexPageContext(body)
 	require.True(t, changed)
 	h := &OpenAIGatewayHandler{}
@@ -180,7 +211,7 @@ func TestNormalizeCodexPageContextPreservesHistoryAndToolValidation(t *testing.T
 		require.JSONEq(t, gjson.GetBytes(body, index).Raw, gjson.GetBytes(got, index).Raw)
 	}
 
-	badTool := pageContextItem("read_file", "result")
+	badTool := map[string]any{"type": "function_call_output", "name": "read_file", "output": "result"}
 	body = pageContextRequest(t, pageContextItem("codex_apps_open_page", `{"page_id":null}`), badTool)
 	got, changed = normalizeCodexPageContext(body)
 	require.True(t, changed)
@@ -222,7 +253,7 @@ func TestNormalizeCodexPageContextRejectsUnrelatedOrMalformedItems(t *testing.T)
 		{"null call id", "call_id", nil},
 		{"other namespace", "namespace", "codex_app"},
 		{"missing namespace", "namespace", ""},
-		{"other tool", "name", "read_file"},
+		{"other tool", "namespace", "tools"},
 		{"other type", "type", "custom_tool_call_output"},
 		{"not JSON", "output", "some text"},
 		{"not snapshot", "output", `{"other":null}`},

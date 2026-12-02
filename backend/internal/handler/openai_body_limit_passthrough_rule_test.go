@@ -166,11 +166,8 @@ func TestOpenAIBodyLimitFailoverExhausted_RetryAfterAndStreamMonitoring(t *testi
 			failure := bodyLimitFailoverTestError()
 			failure.ResponseHeaders = http.Header{"Retry-After": []string{retry}}
 			h.handleFailoverExhausted(c, failure, stream)
-			if retry == "17" {
-				require.Equal(t, "17", rec.Header().Get("Retry-After"))
-			} else {
-				require.Empty(t, rec.Header().Get("Retry-After"))
-			}
+			// Only explicit non-capacity-shed HTTP 429 forwards Retry-After (#9197); 413 body limit must omit it.
+			require.Empty(t, rec.Header().Get("Retry-After"))
 			require.Contains(t, rec.Body.String(), "configured message")
 			if stream {
 				require.Contains(t, rec.Body.String(), `"sequence_number":0`)

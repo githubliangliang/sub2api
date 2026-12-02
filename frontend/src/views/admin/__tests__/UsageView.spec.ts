@@ -20,8 +20,8 @@ const { list, exportList, getStats, getById, getModelStats, listErrorLogs, delet
     listErrorLogs: vi.fn(),
     deleteAllErrorLogs: vi.fn(),
     routeQuery: {} as Record<string, string>,
-    aoaToSheet: vi.fn(() => ({})),
-    sheetAddAoa: vi.fn(),
+    aoaToSheet: vi.fn((_data: string[][]) => ({})),
+    sheetAddAoa: vi.fn<(_sheet: unknown, data: unknown[][]) => void>(),
     saveAs: vi.fn(),
     xlsxWrite: vi.fn(() => new Uint8Array([1, 2, 3])),
   }
@@ -568,6 +568,32 @@ describe('admin UsageView model audit export', () => {
     const row = sheetAddAoa.mock.calls[0][1][0]
     expect(row.slice(4, 8)).toEqual(['gpt-5.6-sol', 'gpt-5.5', 'gpt-5.4', 'Yes'])
     expect(saveAs).toHaveBeenCalledTimes(1)
+  })
+
+  it('exports all six cost components as numeric cells for image and text requests', async () => {
+    exportList.mockResolvedValueOnce({
+      items: [
+        { input_cost: 0.001, image_input_cost: 0.02, image_output_cost: 0.12, total_cost: 0.141 },
+        { output_cost: 0.003, cache_read_cost: 0.002, cache_creation_cost: 0.004, total_cost: 0.009 },
+      ],
+      total: 2,
+      pages: 1,
+    })
+    const wrapper = mountRouteFilteredUsageView()
+    await (wrapper.vm as any).exportToExcel()
+
+    const headers = aoaToSheet.mock.calls[0][0][0]
+    const rows = sheetAddAoa.mock.calls[0][1]
+    const costColumns = [
+      'admin.usage.inputCost', 'admin.usage.outputCost', 'usage.imageInputCost',
+      'usage.imageOutputCost', 'admin.usage.cacheReadCost', 'admin.usage.cacheCreationCost',
+    ].map(header => headers.indexOf(header))
+    expect(rows.map(row => costColumns.map(column => row[column]))).toEqual([
+      [0.001, 0, 0.02, 0.12, 0, 0],
+      [0, 0.003, 0, 0, 0.002, 0.004],
+    ])
+    expect(saveAs).toHaveBeenCalledOnce()
+    wrapper.unmount()
   })
 })
 

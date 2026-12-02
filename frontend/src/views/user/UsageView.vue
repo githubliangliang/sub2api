@@ -1,7 +1,11 @@
 <template>
   <AppLayout>
     <div class="space-y-6">
-      <UsageStatsCards :stats="usageStats" :show-account-cost="false" :strike-standard-cost="true" />
+      <UsageStatsCards v-if="usageStats" :stats="usageStats" :show-account-cost="false" :strike-standard-cost="true" />
+
+      <p v-else class="card p-4 text-sm text-gray-500" role="status">
+        {{ endpointStatsLoading ? t('common.loading') : t('usage.statsUnavailable') }}
+      </p>
 
       <div class="space-y-4">
         <div class="card p-4">
@@ -165,7 +169,7 @@
       </div>
 
       <div v-if="errorViewEnabled" class="flex gap-2 border-b border-gray-200 dark:border-dark-700">
-        <button class="tab" :class="{ 'tab-active': activeTab === 'usage' }" @click="activeTab = 'usage'">
+        <button class="tab" :class="{ 'tab-active': activeTab === 'usage' }" @click="switchToUsage">
           {{ t('usage.tabs.usage') }}
         </button>
         <button class="tab" :class="{ 'tab-active': activeTab === 'errors' }" @click="switchToErrors">
@@ -326,6 +330,7 @@ const applyErrorFilters = () => {
 let abortController: AbortController | null = null
 let chartReqSeq = 0
 let statsReqSeq = 0
+let errorReqSeq = 0
 let modelStatsReqSeq = 0
 
 const formatLocalDate = (date: Date): string =>
@@ -457,6 +462,7 @@ const loadLogs = async () => {
 
 const loadStats = async () => {
   const seq = ++statsReqSeq
+  usageStats.value = null
   endpointStatsLoading.value = true
   try {
     const stats = await usageAPI.getStats(normalizedFilters.value)
@@ -862,12 +868,15 @@ const resetErrorRows = () => {
   if (activeTab.value === 'errors') {
     void loadErrors()
   } else {
+    ++errorReqSeq
+    errorLoading.value = false
     errorRows.value = []
     errorTotal.value = 0
   }
 }
 
 const loadErrors = async () => {
+  const seq = ++errorReqSeq
   errorLoading.value = true
   try {
     const resp = await usageAPI.listMyErrorRequests({
@@ -882,13 +891,17 @@ const loadErrors = async () => {
       sort_by: errorSortBy.value,
       sort_order: errorSortOrder.value,
     })
+    if (seq !== errorReqSeq) return
     errorRows.value = resp.items
     errorTotal.value = resp.total
   } catch (error) {
+    if (seq !== errorReqSeq) return
+    errorRows.value = []
+    errorTotal.value = 0
     console.error('[UsageView] loadErrors failed:', error)
     appStore.showError(t('usage.errors.failedToLoad'))
   } finally {
-    errorLoading.value = false
+    if (seq === errorReqSeq) errorLoading.value = false
   }
 }
 
@@ -910,6 +923,16 @@ const onErrorPageSize = (pageSize: number) => {
   void loadErrors()
 }
 
+const switchToUsage = () => {
+  activeTab.value = 'usage'
+  ++errorReqSeq
+  if (errorLoading.value) {
+    errorLoading.value = false
+    errorRows.value = []
+    errorTotal.value = 0
+  }
+}
+
 const switchToErrors = () => {
   activeTab.value = 'errors'
   if (errorRows.value.length === 0) void loadErrors()
@@ -924,6 +947,7 @@ onMounted(() => {
 })
 
 onUnmounted(() => {
+  ++errorReqSeq
   exportController?.abort()
   abortController?.abort()
   document.removeEventListener('click', handleColumnClickOutside)

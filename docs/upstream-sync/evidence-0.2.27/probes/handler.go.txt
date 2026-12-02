@@ -1,0 +1,68 @@
+//go:build unit
+
+package handler
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/require"
+)
+
+func extractIntake027FirstInputText(t *testing.T, body []byte) string {
+	t.Helper()
+	var parsed struct {
+		Input []struct {
+			Role    string `json:"role"`
+			Content []struct {
+				Text string `json:"text"`
+			} `json:"content"`
+		} `json:"input"`
+	}
+	require.NoError(t, json.Unmarshal(body, &parsed))
+	require.NotEmpty(t, parsed.Input)
+	require.NotEmpty(t, parsed.Input[0].Content)
+	return parsed.Input[0].Content[0].Text
+}
+
+func TestIntake027F01_CodexBrowserTabsContext(t *testing.T) {
+	body := []byte(`{"model":"gpt-5.6-sol","input":[{"type":"function_call_output","namespace":"agent","name":"browser_tabs","output":"tab1: docs"}]}`)
+	got, changed := normalizeCodexPageContext(body)
+	require.True(t, changed, "expected browser_tabs standalone agent context to normalize")
+	require.Equal(t, "<external_browser_tabs>tab1: docs</external_browser_tabs>", extractIntake027FirstInputText(t, got))
+}
+
+func TestIntake027F01_CodexUnknownAgentContext(t *testing.T) {
+	body := []byte(`{"model":"gpt-5.6-sol","input":[{"type":"function_call_output","namespace":"agent","name":"workspace_diagnostics","output":"0 errors"}]}`)
+	got, changed := normalizeCodexPageContext(body)
+	require.True(t, changed, "expected unknown agent namespace context without call_id to normalize")
+	require.Equal(t, "<external_workspace_diagnostics>0 errors</external_workspace_diagnostics>", extractIntake027FirstInputText(t, got))
+}
+
+func TestIntake027F01_ControlKnownAndRealCallID(t *testing.T) {
+	t.Run("known_terminal_info", func(t *testing.T) {
+		body := []byte(`{"model":"gpt-5.6-sol","input":[{"type":"function_call_output","namespace":"agent","name":"terminal_info","output":"pwd=/tmp"}]}`)
+		got, changed := normalizeCodexPageContext(body)
+		require.True(t, changed)
+		require.Equal(t, "<external_terminal_info>pwd=/tmp</external_terminal_info>", extractIntake027FirstInputText(t, got))
+	})
+	t.Run("real_call_id_preserved", func(t *testing.T) {
+		body := []byte(`{"model":"gpt-5.6-sol","input":[{"type":"function_call_output","namespace":"agent","name":"browser_tabs","call_id":"call_123","output":"tab1"}]}`)
+		_, changed := normalizeCodexPageContext(body)
+		require.False(t, changed)
+	})
+}
+
+func TestIntake027S04_CopyFailoverRetryAfterUncappedAndNon429(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	headers := http.Header{"Retry-After": []string{"86400"}}
+	copyFailoverRetryAfter(c, headers)
+	got := strings.TrimSpace(rec.Header().Get("Retry-After"))
+	require.NotEqual(t, "86400", got, "expected Retry-After to be capped (default 300s) rather than forwarding 86400s verbatim")
+}

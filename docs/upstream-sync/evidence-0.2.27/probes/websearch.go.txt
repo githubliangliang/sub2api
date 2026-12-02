@@ -1,0 +1,64 @@
+//go:build unit
+
+package websearch
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+)
+
+type intake027RoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f intake027RoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func TestIntake027F07_TavilyUsesBearerHeaderNotBodyAPIKey(t *testing.T) {
+	var authHeader string
+	var bodyMap map[string]any
+	client := &http.Client{Transport: intake027RoundTripFunc(func(r *http.Request) (*http.Response, error) {
+		authHeader = r.Header.Get("Authorization")
+		raw, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(raw, &bodyMap)
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(`{"results":[{"url":"https://example.com","title":"t","content":"c"}]}`)),
+		}, nil
+	})}
+
+	provider := NewTavilyProvider("tvly-secret-key", client)
+	_, err := provider.Search(context.Background(), SearchRequest{Query: "test"})
+	require.NoError(t, err)
+	require.Equal(t, "Bearer tvly-secret-key", authHeader, "Tavily should authenticate with Bearer header")
+	_, hasBodyKey := bodyMap["api_key"]
+	require.False(t, hasBodyKey, "Tavily request body should not contain api_key")
+}
+
+func TestIntake027F07_ManagerTestSearchSurfacesProviderError(t *testing.T) {
+	mgr := NewManager([]ProviderConfig{{Type: ProviderTypeTavily, APIKey: "bad-key"}}, nil)
+	mgr.clientCache[""] = &http.Client{Transport: intake027RoundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusUnauthorized,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(strings.NewReader(`{"detail":"invalid api key"}`)),
+		}, nil
+	})}
+
+	_, _, err := mgr.TestSearch(context.Background(), SearchRequest{Query: "hello"})
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "status 401", "TestSearch should surface provider failure reason")
+}
+
+func TestIntake027F07_ControlEmptyQueryRejected(t *testing.T) {
+	mgr := NewManager([]ProviderConfig{{Type: ProviderTypeTavily, APIKey: "key"}}, nil)
+	_, _, err := mgr.TestSearch(context.Background(), SearchRequest{Query: "   "})
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "empty search query")
+}

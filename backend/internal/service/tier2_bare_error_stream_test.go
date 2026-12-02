@@ -47,7 +47,7 @@ func TestTier2BareErrorWaitsForAuthoritativeTerminal(t *testing.T) {
 				case "ws-http":
 					payload := []byte(`{"type":"response.create","model":"gpt-5.5","input":"hi"}`)
 					var result *OpenAIForwardResult
-					result, err = svc.proxyOpenAIWSHTTPBridgeTurn(context.Background(), c, account, "fixture", payload, len(payload), "gpt-5.5", "", "", "", "", 2, func(data []byte) error { _, e := rec.Write(data); return e })
+					result, err = svc.proxyOpenAIWSHTTPBridgeTurn(context.Background(), c, account, "fixture", payload, len(payload), "gpt-5.5", "", "", "", "", 2, nil, func(data []byte) error { _, e := rec.Write(data); return e })
 					if result != nil {
 						tokens = result.Usage.InputTokens
 					}

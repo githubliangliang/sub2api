@@ -1,0 +1,225 @@
+diff --git a/backend/internal/service/billing_service.go b/backend/internal/service/billing_service.go
+index 579068371..bd50b1e31 100644
+--- a/backend/internal/service/billing_service.go
++++ b/backend/internal/service/billing_service.go
+@@ -529,39 +529,35 @@ func (s *BillingService) initFallbackPricing() {
+ 		SupportsCacheBreakdown: false,
+ 	}
+ 
+-	// Gemini 4 Argon (Google AI pricing: $2 input / $10 output / $0.10 cached
+-	// input per MTok, promotional through 2026-11-30; official rates double to
+-	// $4/$20/$0.20 from 2026-12-01). One rate covers every prompt length.
++	// Gemini 4 Argon (Google AI pricing: $4 input / $20 output / $0.20 cached
++	// input per MTok; Priority is 1.8x). One rate covers every prompt length.
+ 	// Antigravity's -high/-low/-medium aliases are matched below so unavailable
+ 	// remote pricing never records token-bearing requests at $0.
+-	s.fallbackPrices["gemini-4-argon"] = &ModelPricing{
+-		InputPricePerToken:     2e-6,
+-		OutputPricePerToken:    10e-6,
+-		CacheReadPricePerToken: 0.1e-6,
++	s.fallbackPrices["gemini-4-argon"] = pricingWithPriorityMultiplier(&ModelPricing{
++		InputPricePerToken:     4e-6,
++		OutputPricePerToken:    20e-6,
++		CacheReadPricePerToken: 0.2e-6,
+ 		SupportsCacheBreakdown: false,
+-	}
++	}, 1.8)
+ 
+-	// Gemini 4 Carbon: introductory Google AI rates through 2026-11-30.
+-	// From 2026-12-01 the published $2/$10/$0.10 per MTok rates double
+-	// to $4/$20/$0.20. Only implicit caching is supported (no storage fee).
+-	s.fallbackPrices["gemini-4-carbon"] = &ModelPricing{
+-		InputPricePerToken:             2e-6,
+-		OutputPricePerToken:            10e-6,
+-		CacheReadPricePerToken:         0.1e-6,
+-		InputPricePerTokenPriority:     3.6e-6,
+-		OutputPricePerTokenPriority:    18e-6,
+-		CacheReadPricePerTokenPriority: 0.18e-6,
+-		SupportsCacheBreakdown:         false,
+-	}
++	// Gemini 4 Carbon (Google AI pricing: $4 input / $20 output / $0.20 cached
++	// input per MTok; Priority is 1.8x). One rate covers every prompt length.
++	// Only implicit caching is supported (no storage fee).
++	s.fallbackPrices["gemini-4-carbon"] = pricingWithPriorityMultiplier(&ModelPricing{
++		InputPricePerToken:     4e-6,
++		OutputPricePerToken:    20e-6,
++		CacheReadPricePerToken: 0.2e-6,
++		SupportsCacheBreakdown: false,
++	}, 1.8)
+ 
+ 	// Gemini 4 Argon Cyber Permissive (Vertex AI pricing: $4 input / $20 output /
+-	// $0.20 cached input per MTok). The Gemini 4 Argon promotion does not apply.
+-	s.fallbackPrices["gemini-4-argon-cyber-permissive"] = &ModelPricing{
++	// $0.20 cached input per MTok; Priority is 1.8x).
++	s.fallbackPrices["gemini-4-argon-cyber-permissive"] = pricingWithPriorityMultiplier(&ModelPricing{
+ 		InputPricePerToken:     4e-6,
+ 		OutputPricePerToken:    20e-6,
+ 		CacheReadPricePerToken: 0.2e-6,
+ 		SupportsCacheBreakdown: false,
+-	}
++	}, 1.8)
+ 
+ 	// Gemini 4 Hydrogen (Google AI pricing: $1.50 input / $7.50 output /
+ 	// $0.075 cached input per MTok; Priority is 1.8x). One rate covers every
+@@ -1240,7 +1236,7 @@ func (s *BillingService) getFallbackPricing(model string) *ModelPricing {
+ 	if normalizeGeminiThinkingTierAlias(lastSegment(strings.TrimSpace(modelLower))) == "gemini-4-carbon" {
+ 		return s.fallbackPrices["gemini-4-carbon"]
+ 	}
+-	// Cyber 变体不享受 Gemini 4 Argon 的优惠价，必须先于 "gemini-4-argon" 判。
++	// Cyber 变体按独立条目匹配，须先于 "gemini-4-argon" 判断。
+ 	if strings.Contains(modelLower, "gemini-4-argon-cyber") {
+ 		return s.fallbackPrices["gemini-4-argon-cyber-permissive"]
+ 	}
+diff --git a/backend/internal/service/gemini_carbon_pricing_test.go b/backend/internal/service/gemini_carbon_pricing_test.go
+index 798cfca34..f525639c4 100644
+--- a/backend/internal/service/gemini_carbon_pricing_test.go
++++ b/backend/internal/service/gemini_carbon_pricing_test.go
+@@ -12,7 +12,7 @@ import (
+ )
+ 
+ func TestGeminiCarbonPricingAliases(t *testing.T) {
+-	base := &LiteLLMModelPricing{InputCostPerToken: 2e-6, OutputCostPerToken: 10e-6, CacheReadInputTokenCost: 0.1e-6}
++	base := &LiteLLMModelPricing{InputCostPerToken: 4e-6, OutputCostPerToken: 20e-6, CacheReadInputTokenCost: 0.2e-6}
+ 	svc := &PricingService{pricingData: map[string]*LiteLLMModelPricing{"gemini-4-carbon": base}}
+ 	for _, model := range []string{
+ 		"gemini-4-carbon", "gemini-4-carbon-high", "gemini-4-carbon-medium", "gemini-4-carbon-low", "gemini-4-carbon-tiered",
+@@ -36,13 +36,13 @@ func TestGeminiCarbonFallbackBilling(t *testing.T) {
+ 		t.Run(model, func(t *testing.T) {
+ 			cost, err := svc.CalculateCost(model, tokens, 1)
+ 			require.NoError(t, err)
+-			require.InDelta(t, 2, cost.InputCost, 1e-12)
+-			require.InDelta(t, 10, cost.OutputCost, 1e-12)
+-			require.InDelta(t, 0.1, cost.CacheReadCost, 1e-12)
+-			require.InDelta(t, 12.1, cost.TotalCost, 1e-12)
++			require.InDelta(t, 4, cost.InputCost, 1e-12)
++			require.InDelta(t, 20, cost.OutputCost, 1e-12)
++			require.InDelta(t, 0.2, cost.CacheReadCost, 1e-12)
++			require.InDelta(t, 24.2, cost.TotalCost, 1e-12)
+ 			priority, err := svc.CalculateCostWithServiceTier(model, tokens, 1, "priority")
+ 			require.NoError(t, err)
+-			require.InDelta(t, 12.1*1.8, priority.TotalCost, 1e-12)
++			require.InDelta(t, 24.2*1.8, priority.TotalCost, 1e-12)
+ 			require.Zero(t, svc.CacheStoragePricePerTokenHour(model))
+ 		})
+ 	}
+@@ -57,12 +57,12 @@ func TestDefaultPricingIncludesGeminiCarbon(t *testing.T) {
+ 	pricing := svc.GetIdentifiedModelPricing("gemini-4-carbon")
+ 	require.NotNil(t, pricing)
+ 	require.Equal(t, "gemini", pricing.LiteLLMProvider)
+-	require.InDelta(t, 2e-6, pricing.InputCostPerToken, 1e-15)
+-	require.InDelta(t, 10e-6, pricing.OutputCostPerToken, 1e-15)
+-	require.InDelta(t, 0.1e-6, pricing.CacheReadInputTokenCost, 1e-15)
+-	require.InDelta(t, 3.6e-6, pricing.InputCostPerTokenPriority, 1e-15)
+-	require.InDelta(t, 18e-6, pricing.OutputCostPerTokenPriority, 1e-15)
+-	require.InDelta(t, 0.18e-6, pricing.CacheReadInputTokenCostPriority, 1e-15)
++	require.InDelta(t, 4e-6, pricing.InputCostPerToken, 1e-15)
++	require.InDelta(t, 20e-6, pricing.OutputCostPerToken, 1e-15)
++	require.InDelta(t, 0.2e-6, pricing.CacheReadInputTokenCost, 1e-15)
++	require.InDelta(t, 7.2e-6, pricing.InputCostPerTokenPriority, 1e-15)
++	require.InDelta(t, 36e-6, pricing.OutputCostPerTokenPriority, 1e-15)
++	require.InDelta(t, 0.36e-6, pricing.CacheReadInputTokenCostPriority, 1e-15)
+ 	require.Zero(t, pricing.LongContextInputTokenThreshold)
+ 	require.Zero(t, pricing.CacheStorageCostPerTokenPerHour)
+ 	require.Contains(t, svc.ListModelNamesForPlatform(domain.PlatformSpec{LiteLLMProvider: "gemini"}), "gemini-4-carbon")
+diff --git a/backend/internal/service/pricing_service_test.go b/backend/internal/service/pricing_service_test.go
+index ea16becda..20063f12a 100644
+--- a/backend/internal/service/pricing_service_test.go
++++ b/backend/internal/service/pricing_service_test.go
+@@ -734,7 +734,7 @@ func TestDefaultPricingIncludesGemini36FlashRates(t *testing.T) {
+ }
+ 
+ func TestPricingService_Gemini4ArgonThinkingTiersUseBasePricing(t *testing.T) {
+-	basePricing := &LiteLLMModelPricing{InputCostPerToken: 2e-6, OutputCostPerToken: 10e-6, CacheReadInputTokenCost: 0.1e-6}
++	basePricing := &LiteLLMModelPricing{InputCostPerToken: 4e-6, OutputCostPerToken: 20e-6, CacheReadInputTokenCost: 0.2e-6}
+ 	cyberPricing := &LiteLLMModelPricing{InputCostPerToken: 4e-6, OutputCostPerToken: 20e-6, CacheReadInputTokenCost: 0.2e-6}
+ 	svc := &PricingService{pricingData: map[string]*LiteLLMModelPricing{
+ 		"gemini-4-argon":                  basePricing,
+@@ -764,11 +764,11 @@ func TestBillingService_Gemini4ArgonFallbacksAreBillable(t *testing.T) {
+ 		model               string
+ 		input, output, read float64
+ 	}{
+-		{"gemini-4-argon", 2, 10, 0.1},
+-		{"gemini-4-argon-high", 2, 10, 0.1},
+-		{"gemini-4-argon-low", 2, 10, 0.1},
+-		{"gemini-4-argon-medium", 2, 10, 0.1},
+-		{"models/gemini-4-argon", 2, 10, 0.1},
++		{"gemini-4-argon", 4, 20, 0.2},
++		{"gemini-4-argon-high", 4, 20, 0.2},
++		{"gemini-4-argon-low", 4, 20, 0.2},
++		{"gemini-4-argon-medium", 4, 20, 0.2},
++		{"models/gemini-4-argon", 4, 20, 0.2},
+ 		{"gemini-4-argon-cyber-permissive", 4, 20, 0.2},
+ 		{"gemini-4-argon-cyber", 4, 20, 0.2},
+ 		{"publishers/google/models/gemini-4-argon-cyber-permissive", 4, 20, 0.2},
+@@ -780,6 +780,9 @@ func TestBillingService_Gemini4ArgonFallbacksAreBillable(t *testing.T) {
+ 			require.InDelta(t, tc.output, cost.OutputCost, 1e-12)
+ 			require.InDelta(t, tc.read, cost.CacheReadCost, 1e-12)
+ 			require.InDelta(t, tc.input+tc.output+tc.read, cost.TotalCost, 1e-12)
++			priority, err := svc.CalculateCostWithServiceTier(tc.model, tokens, 1, "priority")
++			require.NoError(t, err)
++			require.InDelta(t, (tc.input+tc.output+tc.read)*1.8, priority.TotalCost, 1e-12)
+ 		})
+ 	}
+ }
+@@ -798,8 +801,8 @@ func TestDefaultPricingIncludesGemini4ArgonRates(t *testing.T) {
+ 		provider            string
+ 		input, output, read float64
+ 	}{
+-		{"gemini-4-argon", "gemini", 2e-6, 10e-6, 0.1e-6},
+-		{"gemini-4-argon-high", "gemini", 2e-6, 10e-6, 0.1e-6},
++		{"gemini-4-argon", "gemini", 4e-6, 20e-6, 0.2e-6},
++		{"gemini-4-argon-high", "gemini", 4e-6, 20e-6, 0.2e-6},
+ 		{"gemini-4-argon-cyber-permissive", "vertex_ai-language-models", 4e-6, 20e-6, 0.2e-6},
+ 	} {
+ 		t.Run(tc.model, func(t *testing.T) {
+diff --git a/backend/resources/model-pricing/model_prices_and_context_window.json b/backend/resources/model-pricing/model_prices_and_context_window.json
+index d648a98ee..afd6e3dcf 100644
+--- a/backend/resources/model-pricing/model_prices_and_context_window.json
++++ b/backend/resources/model-pricing/model_prices_and_context_window.json
+@@ -2870,34 +2870,34 @@
+     "supports_service_tier": true
+   },
+   "gemini-4-argon": {
+-    "cache_read_input_token_cost": 1e-07,
+-    "cache_read_input_token_cost_priority": 1.8e-07,
+-    "input_cost_per_token": 2e-06,
+-    "input_cost_per_token_priority": 3.6e-06,
++    "cache_read_input_token_cost": 2e-07,
++    "cache_read_input_token_cost_priority": 3.6e-07,
++    "input_cost_per_token": 4e-06,
++    "input_cost_per_token_priority": 7.2e-06,
+     "litellm_provider": "gemini",
+     "max_input_tokens": 1048576,
+     "max_output_tokens": 65536,
+     "max_tokens": 65536,
+     "mode": "chat",
+-    "output_cost_per_token": 1e-05,
+-    "output_cost_per_token_priority": 1.8e-05,
++    "output_cost_per_token": 2e-05,
++    "output_cost_per_token_priority": 3.6e-05,
+     "source": "https://ai.google.dev/gemini-api/docs/pricing",
+     "supports_prompt_caching": true,
+     "supports_reasoning": true,
+     "supports_service_tier": true
+   },
+   "gemini-4-carbon": {
+-    "cache_read_input_token_cost": 1e-07,
+-    "cache_read_input_token_cost_priority": 1.8e-07,
+-    "input_cost_per_token": 2e-06,
+-    "input_cost_per_token_priority": 3.6e-06,
++    "cache_read_input_token_cost": 2e-07,
++    "cache_read_input_token_cost_priority": 3.6e-07,
++    "input_cost_per_token": 4e-06,
++    "input_cost_per_token_priority": 7.2e-06,
+     "litellm_provider": "gemini",
+     "max_input_tokens": 1048576,
+     "max_output_tokens": 65536,
+     "max_tokens": 65536,
+     "mode": "chat",
+-    "output_cost_per_token": 1e-05,
+-    "output_cost_per_token_priority": 1.8e-05,
++    "output_cost_per_token": 2e-05,
++    "output_cost_per_token_priority": 3.6e-05,
+     "source": "https://aistudio.google.com/docs/pricing#gemini-4-carbon",
+     "supports_prompt_caching": true,
+     "supports_reasoning": true,

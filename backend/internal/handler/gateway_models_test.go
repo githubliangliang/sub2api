@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
@@ -363,7 +364,9 @@ func TestGatewayCodexModels_GeneratedManifestUsesFinalBodyETag(t *testing.T) {
 	second := httptest.NewRecorder()
 	secondContext, _ := gin.CreateTestContext(second)
 	secondContext.Request = httptest.NewRequest(http.MethodGet, "/models?client_version=0.147.0", nil)
-	secondContext.Request.Header.Set("If-None-Match", "W/"+etag)
+	// The generated ETag is weak; its strong form must still revalidate.
+	require.True(t, strings.HasPrefix(etag, "W/"))
+	secondContext.Request.Header.Set("If-None-Match", strings.TrimPrefix(etag, "W/"))
 	secondContext.Set(string(middleware2.ContextKeyAPIKey), &service.APIKey{Group: group})
 	h.CodexModels(secondContext)
 

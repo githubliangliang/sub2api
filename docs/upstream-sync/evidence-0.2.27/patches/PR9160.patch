@@ -1,0 +1,215 @@
+diff --git a/backend/internal/handler/admin/channel_handler.go b/backend/internal/handler/admin/channel_handler.go
+index c4e564a30..5bb89c0dc 100644
+--- a/backend/internal/handler/admin/channel_handler.go
++++ b/backend/internal/handler/admin/channel_handler.go
+@@ -646,16 +646,6 @@ func (h *ChannelHandler) GetModelDefaultPricing(c *gin.Context) {
+ 	})
+ }
+ 
+-// platformLiteLLMProvider maps a channel platform name to the corresponding
+-// LiteLLM provider string used as the key in the pricing catalog (platform list).
+-func platformLiteLLMProvider(platform string) (string, bool) {
+-	spec, ok := domain.LookupPlatform(platform)
+-	if !ok || spec.LiteLLMProvider == "" {
+-		return "", false
+-	}
+-	return spec.LiteLLMProvider, true
+-}
+-
+ // SyncPricingModels 返回 LiteLLM 定价目录中指定平台的最新模型列表
+ // GET /api/v1/admin/channels/pricing/sync-models?platform=anthropic
+ func (h *ChannelHandler) SyncPricingModels(c *gin.Context) {
+@@ -666,14 +656,14 @@ func (h *ChannelHandler) SyncPricingModels(c *gin.Context) {
+ 		return
+ 	}
+ 
+-	provider, ok := platformLiteLLMProvider(platform)
+-	if !ok {
++	spec, ok := domain.LookupPlatform(platform)
++	if !ok || spec.LiteLLMProvider == "" {
+ 		response.ErrorFrom(c, infraerrors.BadRequest("UNSUPPORTED_PLATFORM",
+ 			fmt.Sprintf("unsupported platform: %s", platform)).
+ 			WithMetadata(map[string]string{"param": "platform"}))
+ 		return
+ 	}
+ 
+-	models := h.pricingService.ListModelNamesByProvider(provider)
++	models := h.pricingService.ListModelNamesForPlatform(spec)
+ 	response.Success(c, gin.H{"models": models})
+ }
+diff --git a/backend/internal/service/gemini_carbon_pricing_test.go b/backend/internal/service/gemini_carbon_pricing_test.go
+index 00cba21f2..798cfca34 100644
+--- a/backend/internal/service/gemini_carbon_pricing_test.go
++++ b/backend/internal/service/gemini_carbon_pricing_test.go
+@@ -7,6 +7,7 @@ import (
+ 	"testing"
+ 
+ 	"github.com/Wei-Shaw/sub2api/internal/config"
++	"github.com/Wei-Shaw/sub2api/internal/domain"
+ 	"github.com/stretchr/testify/require"
+ )
+ 
+@@ -64,7 +65,7 @@ func TestDefaultPricingIncludesGeminiCarbon(t *testing.T) {
+ 	require.InDelta(t, 0.18e-6, pricing.CacheReadInputTokenCostPriority, 1e-15)
+ 	require.Zero(t, pricing.LongContextInputTokenThreshold)
+ 	require.Zero(t, pricing.CacheStorageCostPerTokenPerHour)
+-	require.Contains(t, svc.ListModelNamesByProvider("gemini"), "gemini-4-carbon")
++	require.Contains(t, svc.ListModelNamesForPlatform(domain.PlatformSpec{LiteLLMProvider: "gemini"}), "gemini-4-carbon")
+ 
+ 	var catalog map[string]map[string]any
+ 	require.NoError(t, json.Unmarshal(data, &catalog))
+diff --git a/backend/internal/service/pricing_service.go b/backend/internal/service/pricing_service.go
+index 84e99978d..c08db8ace 100644
+--- a/backend/internal/service/pricing_service.go
++++ b/backend/internal/service/pricing_service.go
+@@ -19,6 +19,7 @@ import (
+ 	"time"
+ 
+ 	"github.com/Wei-Shaw/sub2api/internal/config"
++	"github.com/Wei-Shaw/sub2api/internal/domain"
+ 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
+ 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
+ 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
+@@ -1861,18 +1862,24 @@ func (s *PricingService) getHashFilePath() string {
+ 	return filepath.Join(s.cfg.Pricing.DataDir, "model_pricing.sha256")
+ }
+ 
+-// ListModelNamesByProvider returns all model names in the catalog whose
+-// LiteLLMProvider matches the given provider string (case-insensitive).
+-// The returned slice is sorted alphabetically.
+-func (s *PricingService) ListModelNamesByProvider(provider string) []string {
++// ListModelNamesForPlatform returns sorted catalog names for channel pricing sync.
++func (s *PricingService) ListModelNamesForPlatform(platform domain.PlatformSpec) []string {
+ 	s.mu.RLock()
+ 	defer s.mu.RUnlock()
+ 
+-	provider = strings.ToLower(strings.TrimSpace(provider))
++	provider := strings.TrimSpace(platform.LiteLLMProvider)
+ 	names := make([]string, 0)
+ 	for name, p := range s.pricingData {
+-		if strings.ToLower(p.LiteLLMProvider) == provider {
++		if strings.EqualFold(p.LiteLLMProvider, provider) {
+ 			names = append(names, name)
++			continue
++		}
++		// Antigravity also routes Gemini models. Their catalog entries can
++		// carry different provider labels (e.g. Gemini or Vertex AI).
++		if platform.ID == domain.PlatformAntigravity && strings.HasPrefix(name, "gemini-") {
++			if _, supported := domain.DefaultAntigravityModelMapping[name]; supported {
++				names = append(names, name)
++			}
+ 		}
+ 	}
+ 	sort.Strings(names)
+diff --git a/backend/internal/service/pricing_service_test.go b/backend/internal/service/pricing_service_test.go
+index 8ce82fb5c..ea16becda 100644
+--- a/backend/internal/service/pricing_service_test.go
++++ b/backend/internal/service/pricing_service_test.go
+@@ -8,6 +8,7 @@ import (
+ 	"time"
+ 
+ 	"github.com/Wei-Shaw/sub2api/internal/config"
++	"github.com/Wei-Shaw/sub2api/internal/domain"
+ 	"github.com/stretchr/testify/require"
+ )
+ 
+@@ -816,7 +817,7 @@ func TestDefaultPricingIncludesGemini4ArgonRates(t *testing.T) {
+ 			require.Zero(t, pricing.CacheStorageCostPerTokenPerHour)
+ 		})
+ 	}
+-	require.Contains(t, pricingSvc.ListModelNamesByProvider("gemini"), "gemini-4-argon")
++	require.Contains(t, pricingSvc.ListModelNamesForPlatform(domain.PlatformSpec{LiteLLMProvider: "gemini"}), "gemini-4-argon")
+ }
+ 
+ func TestBillingService_Gemini4HydrogenFallbackIsBillable(t *testing.T) {
+@@ -865,7 +866,7 @@ func TestDefaultPricingIncludesGemini4HydrogenRates(t *testing.T) {
+ 	require.InDelta(t, 0.135e-6, pricing.CacheReadInputTokenCostPriority, 1e-15)
+ 	require.Zero(t, pricing.LongContextInputTokenThreshold)
+ 	require.Zero(t, pricing.CacheStorageCostPerTokenPerHour)
+-	require.Contains(t, pricingSvc.ListModelNamesByProvider("gemini"), "gemini-4-hydrogen")
++	require.Contains(t, pricingSvc.ListModelNamesForPlatform(domain.PlatformSpec{LiteLLMProvider: "gemini"}), "gemini-4-hydrogen")
+ }
+ 
+ func TestDefaultPricingIncludesGrok47FastRates(t *testing.T) {
+@@ -1038,10 +1039,10 @@ func TestParsePricingData_PreservesServiceTierPriorityFields(t *testing.T) {
+ }
+ 
+ // ---------------------------------------------------------------------------
+-// ListModelNamesByProvider
++// ListModelNamesForPlatform
+ // ---------------------------------------------------------------------------
+ 
+-func TestListModelNamesByProvider_ReturnsMatchingModels(t *testing.T) {
++func TestListModelNamesForPlatform_ReturnsMatchingModels(t *testing.T) {
+ 	svc := &PricingService{
+ 		pricingData: map[string]*LiteLLMModelPricing{
+ 			"claude-opus-4-5-20251101": {LiteLLMProvider: "anthropic", InputCostPerToken: 1.5e-5},
+@@ -1051,45 +1052,60 @@ func TestListModelNamesByProvider_ReturnsMatchingModels(t *testing.T) {
+ 		},
+ 	}
+ 
+-	got := svc.ListModelNamesByProvider("anthropic")
++	got := svc.ListModelNamesForPlatform(domain.PlatformSpec{LiteLLMProvider: "anthropic"})
+ 	require.ElementsMatch(t, []string{"claude-opus-4-5-20251101", "claude-sonnet-4-5"}, got)
+ 	// Must be sorted
+ 	require.Equal(t, "claude-opus-4-5-20251101", got[0])
+ 	require.Equal(t, "claude-sonnet-4-5", got[1])
+ }
+ 
+-func TestListModelNamesByProvider_CaseInsensitive(t *testing.T) {
++func TestListModelNamesForPlatform_AntigravityIncludesCatalogedGeminiMappings(t *testing.T) {
++	svc := &PricingService{pricingData: map[string]*LiteLLMModelPricing{
++		"claude-sonnet-4-6":    {LiteLLMProvider: "anthropic"},
++		"gemini-2.5-pro":       {LiteLLMProvider: "vertex_ai-language-models"},
++		"gemini-4-carbon":      {LiteLLMProvider: "gemini"},
++		"gemini-embedding-001": {LiteLLMProvider: "vertex_ai-embedding-models"},
++	}}
++	platform, ok := domain.LookupPlatform(domain.PlatformAntigravity)
++	require.True(t, ok)
++	require.Equal(t, []string{"claude-sonnet-4-6", "gemini-2.5-pro", "gemini-4-carbon"}, svc.ListModelNamesForPlatform(platform))
++	platform, ok = domain.LookupPlatform(domain.PlatformAnthropic)
++	require.True(t, ok)
++	require.Equal(t, []string{"claude-sonnet-4-6"}, svc.ListModelNamesForPlatform(platform))
++}
++
++func TestListModelNamesForPlatform_CaseInsensitive(t *testing.T) {
+ 	svc := &PricingService{
+ 		pricingData: map[string]*LiteLLMModelPricing{
+ 			"gpt-4o": {LiteLLMProvider: "OpenAI", InputCostPerToken: 5e-6},
+ 		},
+ 	}
+ 
+-	got := svc.ListModelNamesByProvider("openai")
++	got := svc.ListModelNamesForPlatform(domain.PlatformSpec{LiteLLMProvider: "openai"})
+ 	require.Equal(t, []string{"gpt-4o"}, got)
+ 
+-	got2 := svc.ListModelNamesByProvider("OPENAI")
++	got2 := svc.ListModelNamesForPlatform(domain.PlatformSpec{LiteLLMProvider: "OPENAI"})
+ 	require.Equal(t, []string{"gpt-4o"}, got2)
+ }
+ 
+-func TestListModelNamesByProvider_NoMatch(t *testing.T) {
++func TestListModelNamesForPlatform_NoMatch(t *testing.T) {
+ 	svc := &PricingService{
+ 		pricingData: map[string]*LiteLLMModelPricing{
+ 			"gpt-4o": {LiteLLMProvider: "openai", InputCostPerToken: 5e-6},
+ 		},
+ 	}
+ 
+-	got := svc.ListModelNamesByProvider("anthropic")
++	got := svc.ListModelNamesForPlatform(domain.PlatformSpec{LiteLLMProvider: "anthropic"})
+ 	require.NotNil(t, got)
+ 	require.Empty(t, got)
+ }
+ 
+-func TestListModelNamesByProvider_EmptyCatalog(t *testing.T) {
++func TestListModelNamesForPlatform_EmptyCatalog(t *testing.T) {
+ 	svc := &PricingService{
+ 		pricingData: map[string]*LiteLLMModelPricing{},
+ 	}
+ 
+-	got := svc.ListModelNamesByProvider("openai")
++	got := svc.ListModelNamesForPlatform(domain.PlatformSpec{LiteLLMProvider: "openai"})
+ 	require.NotNil(t, got)
+ 	require.Empty(t, got)
+ }

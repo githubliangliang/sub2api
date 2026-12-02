@@ -1,5 +1,17 @@
 # 上游合并指南
 
+**v0.2.27 第一、第二档已实施并验收（2026-12-02）：** [第一档 F01–F12，41/41](../../openspec/changes/port-upstream-0.2.27-tier1/verification.md) 与[第二档 S01–S09，32/32](../../openspec/changes/port-upstream-0.2.27-tier2/verification.md) 共 21 簇 / 23 PR 全部通过独立验收（两批由隔离 worktree 中的两个 Codex agent 并行实施、零冲突 3-way 合并后由主会话修补并全量验收）。后端全量 55 包 10,982 顶层/22,989 含子例通过（16 既有跳过）、8 包定向 `-race` 1,323 顶层/2,411 含子例通过、`golangci-lint` 0 issues、`embed` 单二进制构建通过（1.1.29）、S03 按 1C1G 适配为 32MiB/128MiB 上限、S09 MVS 仅升级 `golang.org/x/image v0.41.0→v0.45.0`。前端全量 302 文件 2,360 通过/2 既有跳过、critical 179/2、`typecheck`/`lint:check`/`build` 与桌面（1440×900）/移动（390×700）真实 Chrome 验证实际 `dist` 产物全部通过。[实施记录](./implementation-0.2.27/README.md) 保留合并过程与真实缺陷修复、100 份文件哈希与边界说明；经用户授权随本次本地提交保存，未推送/发布/归档或操作业务实例。下方 Release 评估保留评估当时的状态。
+
+**最新 Release 评估（2026-12-02）：** [PORTING-0.2.27.md](./PORTING-0.2.27.md) / [证据](./evidence-0.2.27/MANIFEST.md) / [34 候选完整决策](./evidence-0.2.27/decisions.md)。v0.2.27 于 12 月 2 日 16:35:24 上海时间发布；当前干净 HEAD `2957b1d67` / VERSION 1.1.29，已包含 v0.2.26 两档（109/109 实现文件哈希匹配）与模型广场人工参考价计费。完整窗口 46 非 merge、31 整 PR + 3 直接提交，204 条文件态 A1/C111/X67/N25（全部先反后正；唯一 A1 为删除本地不存在文件的假阳性）。建议[第一档 F01–F12，41 项未勾任务](../../openspec/changes/port-upstream-0.2.27-tier1/README.md)和[第二档 S01–S09，32 项未勾任务](../../openspec/changes/port-upstream-0.2.27-tier2/README.md)，**均未实施，实施验收槽为空**。
+
+- [x] 官方 latest/列表/main 与 Git（HTTPS 临时覆盖，SSH 22 超时另记）交叉冻结；31 整 PR + 3 直接提交严格覆盖 46 非 merge，tag 后 PR #9162（Simple 模式按组隔离）单列观察。
+- [x] 优先已有 Claude Code / Codex / Grok 及共享安全/稳定性：agent 上下文泛化、WS 字符串 input、Responses→Anthropic thinking `max_tokens`、安全审查 `misalignment` 剥离、Grok 调度 tier 投影、alpha/search 400 换号、Tavily Bearer/测试诊断、Vertex 工具 Schema、Antigravity 定价同步与前缀缓存、出字前连接重置重试、Codex ETag 对齐、WS 桥接历史上限、有上限 `Retry-After`、最早到期重置卡、审核 `Stop()`、用户页竞态与 `x/image v0.45.0` CVE。
+- [x] 当前 7 包后端基线 3,418 顶层 / 6,831 含子例、前端 5 文件 97 测试全部通过；隔离 Go 探针 14 项预期顶层失败 / 9 项负对照通过（首轮 3 处夹具调整另存），前端 4 项预期失败；临时 `-modfile` 实测 `golang.org/x/image v0.41.0→v0.45.0` 单模块 MVS 可行且测试通过。
+- [x] 两份新提案通过 `openspec validate --strict`；旧 21 变更 / 579 完成任务、v0.2.26 全部 109 哈希与版本/依赖/schema/生成代码/资源默认均保持不变。
+- [ ] 后续按用户选定范围实施与验收（注意 S03 的 1C1G 进程历史上限核算与 S01/S05/F03 可见变更）；#9191/#9190/#9200/#9135/#9195/#9204 仍按需，#9181/#9211 及版本/赞助商排除，支付始终排除。评估不提交/推送/发布/归档/操作实例。
+
+本轮教训：reverse 检查对删除缺失文件会给出 A 态假阳性；行为探针须逐条核对失败原因（如 `claude-opus-5-5` 走 adaptive 而非 enabled）；“破坏性变更”未必命中本地消费者而依赖 CVE 可能直接命中；最小前置须实测行数（#9205 仅 24 行）；上游 512MiB 内存上限须按 1C1G 复核。详见[报告 §9](./PORTING-0.2.27.md#9-本轮通用教训)。下方各轮状态保留原时点，不用历史“未实施”覆盖后续完成。
+
 **v0.2.26 第一、第二档已实施（2026-11-28）：** [第一档 41/41](../../openspec/changes/port-upstream-0.2.26-tier1/verification.md) 与[第二档 44/44](../../openspec/changes/port-upstream-0.2.26-tier2/verification.md) 均通过验收。两批共 25 簇。[实施记录](./implementation-0.2.26/README.md) 收录验证结果、最终文件哈希和独立提交复验。下方 Release 评估保留评估当时的状态。
 
 **最新Release评估（2026-11-28）：** [PORTING-0.2.26.md](./PORTING-0.2.26.md) / [证据](./evidence-0.2.26/MANIFEST.md) / [59候选完整决策](./evidence-0.2.26/decisions.md)。v0.2.26于11月28日16:23:08上海时间发布；当前HEAD `04aa2cb7c` / VERSION1.1.28，包含历史两轮完成项、模型广场已提交人工价，以及启动时20份已有tracked修改/3份新源码和原Fast诊断。78非merge、57整PR+VERSION+最终直接revert，257条文件态A2/C158/X85/N12，全部先反后正。建议[第一档F01–F12，41项未勾任务](../../openspec/changes/port-upstream-0.2.26-tier1/README.md)和[第二档S01–S13，44项未勾任务](../../openspec/changes/port-upstream-0.2.26-tier2/README.md)，**均未实施，实施验收槽为空**。

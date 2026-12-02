@@ -816,3 +816,20 @@ func TestListModelNamesByProvider_EmptyCatalog(t *testing.T) {
 	require.NotNil(t, got)
 	require.Empty(t, got)
 }
+
+func TestListModelNamesForPlatformAntigravity(t *testing.T) {
+	svc := &PricingService{pricingData: map[string]*LiteLLMModelPricing{
+		"claude-sonnet-4-6":  {LiteLLMProvider: "Anthropic"},
+		"gemini-2.5-flash":   {LiteLLMProvider: "google"},
+		"gemini-2.5-pro":     {LiteLLMProvider: "vertex_ai"},
+		"gemini-3-flash":     {LiteLLMProvider: "anthropic"},
+		"gemini-unsupported": {LiteLLMProvider: "google"},
+		"gpt-5.5":            {LiteLLMProvider: "openai"},
+		"grok-4.5":           {LiteLLMProvider: "xai"},
+	}}
+	require.Equal(t, []string{"claude-sonnet-4-6", "gemini-2.5-flash", "gemini-2.5-pro", "gemini-3-flash"}, svc.ListModelNamesForPlatform(PlatformAntigravity, "anthropic"))
+	require.Equal(t, []string{"claude-sonnet-4-6", "gemini-3-flash"}, svc.ListModelNamesForPlatform(PlatformAnthropic, "anthropic"))
+	require.Equal(t, []string{"gemini-2.5-flash", "gemini-unsupported"}, svc.ListModelNamesForPlatform(PlatformGemini, "google"))
+	require.Equal(t, []string{"gpt-5.5"}, svc.ListModelNamesForPlatform(PlatformOpenAI, "openai"))
+	require.Equal(t, []string{"grok-4.5"}, svc.ListModelNamesForPlatform(PlatformGrok, "xai"))
+}

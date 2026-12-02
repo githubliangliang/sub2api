@@ -1,0 +1,55 @@
+//go:build unit
+
+package websearch
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+)
+
+func TestIntake027F07_TavilyUsesBearerHeaderNotBodyAPIKey(t *testing.T) {
+	var authHeader string
+	var bodyMap map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		authHeader = r.Header.Get("Authorization")
+		raw, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(raw, &bodyMap)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"results":[{"url":"https://example.com","title":"t","content":"c"}]}`))
+	}))
+	defer srv.Close()
+
+	orig := tavilySearchEndpoint
+	tavilySearchEndpoint = srv.URL
+	defer func() { tavilySearchEndpoint = orig }()
+
+	provider := NewTavilyProvider("tvly-secret-key", srv.Client())
+	_, err := provider.Search(context.Background(), SearchRequest{Query: "test"})
+	require.NoError(t, err)
+	require.Equal(t, "Bearer tvly-secret-key", authHeader, "Tavily should authenticate with Bearer header")
+	_, hasBodyKey := bodyMap["api_key"]
+	require.False(t, hasBodyKey, "Tavily request body should not contain api_key")
+}
+
+func TestIntake027F07_ManagerTestSearchSurfacesProviderError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"detail":"invalid api key"}`))
+	}))
+	defer srv.Close()
+
+	orig := tavilySearchEndpoint
+	tavilySearchEndpoint = srv.URL
+	defer func() { tavilySearchEndpoint = orig }()
+
+	mgr := NewManager([]ProviderConfig{{Type: ProviderTypeTavily, APIKey: "bad-key"}}, nil)
+	_, _, err := mgr.TestSearch(context.Background(), SearchRequest{Query: "hello"})
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "status 401", "TestSearch should surface provider failure reason")
+}

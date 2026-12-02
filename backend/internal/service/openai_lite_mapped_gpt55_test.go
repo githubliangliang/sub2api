@@ -22,7 +22,7 @@ func TestMappedGPT55LiteHTTPBridgePreservesRequest(t *testing.T) {
 	svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream}
 	account := &Account{ID: 12, Platform: PlatformOpenAI, Type: AccountTypeOAuth}
 	payload := []byte(`{"type":"response.create","model":"gpt-5.5","input":[{"type":"additional_tools","role":"developer","tools":[{"type":"namespace","name":"tools","tools":[]}]},{"role":"user","content":"hello"}],"client_metadata":{"ws_request_header_x_openai_internal_codex_responses_lite":"true"}}`)
-	_, err := svc.proxyOpenAIWSHTTPBridgeTurn(context.Background(), c, account, "fixture", payload, len(payload), "gpt-5.6-sol", "", "", "", "", 1, func([]byte) error { return nil })
+	_, err := svc.proxyOpenAIWSHTTPBridgeTurn(context.Background(), c, account, "fixture", payload, len(payload), "gpt-5.6-sol", "", "", "", "", 1, nil, func([]byte) error { return nil })
 	require.NoError(t, err)
 	require.Empty(t, upstream.lastReq.Header.Get(responsesLiteHeader))
 	require.False(t, isOpenAIResponsesLiteWebSocketPayload(upstream.lastBody))

@@ -1,0 +1,99 @@
+diff --git a/backend/internal/pkg/websearch/tavily.go b/backend/internal/pkg/websearch/tavily.go
+index ac4928a6f..1adf96abb 100644
+--- a/backend/internal/pkg/websearch/tavily.go
++++ b/backend/internal/pkg/websearch/tavily.go
+@@ -39,7 +39,6 @@ func (t *TavilyProvider) Search(ctx context.Context, req SearchRequest) (*Search
+ 	}
+ 
+ 	payload := tavilyRequest{
+-		APIKey:      t.apiKey,
+ 		Query:       req.Query,
+ 		MaxResults:  maxResults,
+ 		SearchDepth: tavilySearchDepthBasic,
+@@ -55,6 +54,8 @@ func (t *TavilyProvider) Search(ctx context.Context, req SearchRequest) (*Search
+ 		return nil, fmt.Errorf("tavily: build request: %w", err)
+ 	}
+ 	httpReq.Header.Set("Content-Type", "application/json")
++	// Tavily authenticates with a Bearer token; the documented request body has no api_key field.
++	httpReq.Header.Set("Authorization", "Bearer "+t.apiKey)
+ 
+ 	resp, err := t.httpClient.Do(httpReq)
+ 	if err != nil {
+@@ -89,7 +90,6 @@ func (t *TavilyProvider) Search(ctx context.Context, req SearchRequest) (*Search
+ }
+ 
+ type tavilyRequest struct {
+-	APIKey      string `json:"api_key"`
+ 	Query       string `json:"query"`
+ 	MaxResults  int    `json:"max_results"`
+ 	SearchDepth string `json:"search_depth"`
+diff --git a/backend/internal/pkg/websearch/tavily_test.go b/backend/internal/pkg/websearch/tavily_test.go
+index e1b6819a6..99406d166 100644
+--- a/backend/internal/pkg/websearch/tavily_test.go
++++ b/backend/internal/pkg/websearch/tavily_test.go
+@@ -1,7 +1,9 @@
+ package websearch
+ 
+ import (
++	"context"
+ 	"encoding/json"
++	"net/http"
+ 	"testing"
+ 
+ 	"github.com/stretchr/testify/require"
+@@ -12,23 +14,40 @@ func TestTavilyProvider_Name(t *testing.T) {
+ 	require.Equal(t, "tavily", p.Name())
+ }
+ 
+-func TestTavilyProvider_Search_RequestConstruction(t *testing.T) {
+-	// Verify tavilyRequest struct fields map correctly
+-	req := tavilyRequest{
+-		APIKey:      "test-key",
+-		Query:       "golang",
+-		MaxResults:  3,
+-		SearchDepth: tavilySearchDepthBasic,
+-	}
+-	data, err := json.Marshal(req)
++func TestTavilyProvider_Search_SendsBearerAuth(t *testing.T) {
++	var seen http.Request
++	var seenBody []byte
++	resp := `{"results":[{"url":"https://go.dev","title":"Go","content":"Go programming language","score":0.95}]}`
++	p := NewTavilyProvider("tvly-test-key", exaTestClient(http.StatusOK, resp, &seen, &seenBody))
++
++	out, err := p.Search(context.Background(), SearchRequest{Query: "golang", MaxResults: 3})
++
+ 	require.NoError(t, err)
++	require.Equal(t, http.MethodPost, seen.Method)
++	require.Equal(t, tavilySearchEndpoint, seen.URL.String())
++	require.Equal(t, "Bearer tvly-test-key", seen.Header.Get("Authorization"))
++	require.Equal(t, "application/json", seen.Header.Get("Content-Type"))
++	var body map[string]any
++	require.NoError(t, json.Unmarshal(seenBody, &body))
++	require.Equal(t, map[string]any{
++		"query":        "golang",
++		"max_results":  float64(3),
++		"search_depth": "basic",
++	}, body, "the API key must travel in the Authorization header, not the request body")
++
++	require.Equal(t, []SearchResult{
++		{URL: "https://go.dev", Title: "Go", Snippet: "Go programming language"},
++	}, out.Results)
++}
++
++func TestTavilyProvider_Search_ReportsUpstreamStatus(t *testing.T) {
++	var seen http.Request
++	var seenBody []byte
++	p := NewTavilyProvider("bad-key", exaTestClient(http.StatusUnauthorized, `{"detail":{"error":"Unauthorized"}}`, &seen, &seenBody))
++
++	_, err := p.Search(context.Background(), SearchRequest{Query: "golang"})
+ 
+-	var parsed map[string]any
+-	require.NoError(t, json.Unmarshal(data, &parsed))
+-	require.Equal(t, "test-key", parsed["api_key"])
+-	require.Equal(t, "golang", parsed["query"])
+-	require.Equal(t, float64(3), parsed["max_results"])
+-	require.Equal(t, "basic", parsed["search_depth"])
++	require.ErrorContains(t, err, "tavily: status 401")
+ }
+ 
+ func TestTavilyProvider_Search_ResponseParsing(t *testing.T) {

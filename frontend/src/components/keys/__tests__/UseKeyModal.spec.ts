@@ -21,6 +21,30 @@ vi.mock('@/composables/useClipboard', () => ({
 import UseKeyModal from '../UseKeyModal.vue'
 
 describe('UseKeyModal', () => {
+  it.each([
+    ['openai', 'codexCli'],
+    ['openai', 'codexCliWs'],
+    ['grok', 'codexCli'],
+    ['deepseek', 'codexCli'],
+  ] as const)('generates current Codex settings for %s / %s', async (platform, client) => {
+    const wrapper = mount(UseKeyModal, {
+      props: { show: true, apiKey: 'sk-test', baseUrl: 'https://example.com/v1', platform },
+      global: { stubs: { BaseDialog: { template: '<div><slot /><slot name="footer" /></div>' }, Icon: true } }
+    })
+    const tab = wrapper.findAll('button').find(button => button.text().trim() === `keys.useKeyModal.cliTabs.${client}`)
+    expect(tab).toBeDefined()
+    await tab!.trigger('click')
+
+    const toml = wrapper.findAll('pre code').map(code => code.text()).find(code => code.includes('[model_providers.'))
+    expect(toml).toBeDefined()
+    expect(toml).toContain('https://example.com')
+    expect(toml).not.toMatch(/disable_response_storage|windows_wsl_setup_acknowledged|network_access = "enabled"/)
+    if (platform === 'openai') {
+      expect(toml).toContain('[sandbox_workspace_write]\nnetwork_access = true\n')
+    }
+    wrapper.unmount()
+  })
+
   it.each([['openai', 'codexCli'], ['openai', 'codexCliWs'], ['grok', 'codexCli']] as const)('uses a Codex-expandable catalog path on Windows for %s / %s', async (platform, client) => {
     const wrapper = mount(UseKeyModal, {
       props: { show: true, apiKey: 'sk-test', baseUrl: 'https://example.com/x/', platform },

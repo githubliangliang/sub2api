@@ -1,0 +1,174 @@
+diff --git a/backend/internal/handler/admin/setting_handler_runtime.go b/backend/internal/handler/admin/setting_handler_runtime.go
+index 3cc4ef4b6..cfcbea316 100644
+--- a/backend/internal/handler/admin/setting_handler_runtime.go
++++ b/backend/internal/handler/admin/setting_handler_runtime.go
+@@ -547,7 +547,8 @@ func (h *SettingHandler) TestWebSearchEmulation(c *gin.Context) {
+ 
+ 	result, err := service.TestWebSearch(c.Request.Context(), req.Query)
+ 	if err != nil {
+-		response.ErrorFrom(c, err)
++		// Like the SMTP test, return the cause so the admin can fix the provider config.
++		response.BadRequest(c, "Web search test failed: "+err.Error())
+ 		return
+ 	}
+ 	response.Success(c, result)
+diff --git a/backend/internal/handler/admin/setting_handler_websearch_emulation_test.go b/backend/internal/handler/admin/setting_handler_websearch_emulation_test.go
+new file mode 100644
+index 000000000..0bc1ca739
+--- /dev/null
++++ b/backend/internal/handler/admin/setting_handler_websearch_emulation_test.go
+@@ -0,0 +1,37 @@
++//go:build unit
++
++package admin
++
++import (
++	"bytes"
++	"encoding/json"
++	"net/http"
++	"net/http/httptest"
++	"testing"
++
++	"github.com/Wei-Shaw/sub2api/internal/service"
++
++	"github.com/gin-gonic/gin"
++	"github.com/stretchr/testify/require"
++)
++
++func TestTestWebSearchEmulationReturnsFailureCause(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++	service.SetWebSearchManager(nil)
++	t.Cleanup(func() { service.SetWebSearchManager(nil) })
++
++	rec := httptest.NewRecorder()
++	c, _ := gin.CreateTestContext(rec)
++	c.Request = httptest.NewRequest(http.MethodPost, "/api/v1/admin/settings/web-search-emulation/test", bytes.NewBufferString(`{"query":"golang"}`))
++	c.Request.Header.Set("Content-Type", "application/json")
++
++	(&SettingHandler{}).TestWebSearchEmulation(c)
++
++	require.Equal(t, http.StatusBadRequest, rec.Code)
++	var body struct {
++		Message string `json:"message"`
++	}
++	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
++	require.Contains(t, body.Message, "Web search test failed")
++	require.Contains(t, body.Message, "save config first", "the admin must see why the test failed, not a generic internal error")
++}
+diff --git a/backend/internal/pkg/websearch/manager.go b/backend/internal/pkg/websearch/manager.go
+index 938d14282..b8a85e348 100644
+--- a/backend/internal/pkg/websearch/manager.go
++++ b/backend/internal/pkg/websearch/manager.go
+@@ -350,21 +350,27 @@ func (m *Manager) rollbackQuota(ctx context.Context, cfg ProviderConfig) {
+ // --- Search execution ---
+ 
+ // TestSearch executes a search using the first available provider without reserving quota.
+-// Intended for admin test functionality only.
++// Intended for admin test functionality only, so a failure keeps each provider's error:
++// the admin needs to see why the test failed (bad key, quota, network), not a generic message.
+ func (m *Manager) TestSearch(ctx context.Context, req SearchRequest) (*SearchResponse, string, error) {
+ 	if strings.TrimSpace(req.Query) == "" {
+ 		return nil, "", fmt.Errorf("websearch: empty search query")
+ 	}
++	var failures []error
+ 	for _, cfg := range m.configs {
+ 		if !m.isProviderAvailable(cfg) {
+ 			continue
+ 		}
+ 		resp, err := m.executeSearch(ctx, cfg, req)
+ 		if err != nil {
++			failures = append(failures, err)
+ 			continue
+ 		}
+ 		return resp, cfg.Type, nil
+ 	}
++	if len(failures) > 0 {
++		return nil, "", fmt.Errorf("websearch: all providers failed: %w", errors.Join(failures...))
++	}
+ 	return nil, "", fmt.Errorf("websearch: no available provider")
+ }
+ 
+diff --git a/backend/internal/pkg/websearch/manager_testsearch_test.go b/backend/internal/pkg/websearch/manager_testsearch_test.go
+new file mode 100644
+index 000000000..ee858694f
+--- /dev/null
++++ b/backend/internal/pkg/websearch/manager_testsearch_test.go
+@@ -0,0 +1,78 @@
++package websearch
++
++import (
++	"context"
++	"io"
++	"net/http"
++	"strings"
++	"testing"
++
++	"github.com/stretchr/testify/require"
++)
++
++// hostStatusClient answers every request with the status and body configured for its host.
++func hostStatusClient(byHost map[string]struct {
++	status int
++	body   string
++}) *http.Client {
++	return &http.Client{Transport: exaRoundTripFunc(func(r *http.Request) (*http.Response, error) {
++		reply := byHost[r.URL.Host]
++		return &http.Response{
++			StatusCode: reply.status,
++			Body:       io.NopCloser(strings.NewReader(reply.body)),
++			Header:     make(http.Header),
++		}, nil
++	})}
++}
++
++func TestManager_TestSearch_ReportsEveryProviderFailure(t *testing.T) {
++	m := NewManager([]ProviderConfig{
++		{Type: ProviderTypeTavily, APIKey: "tvly-bad"},
++		{Type: ProviderTypeExa, APIKey: "exa-bad"},
++	}, nil)
++	m.clientCache[""] = hostStatusClient(map[string]struct {
++		status int
++		body   string
++	}{
++		"api.tavily.com": {http.StatusUnauthorized, `{"detail":{"error":"Unauthorized: missing or invalid API key."}}`},
++		"api.exa.ai":     {http.StatusPaymentRequired, `{"error":"credits exhausted"}`},
++	})
++
++	_, _, err := m.TestSearch(context.Background(), SearchRequest{Query: "golang"})
++
++	require.Error(t, err)
++	msg := err.Error()
++	require.Contains(t, msg, "all providers failed")
++	require.Contains(t, msg, "tavily: status 401")
++	require.Contains(t, msg, "invalid API key")
++	require.Contains(t, msg, "exa: status 402")
++	require.Contains(t, msg, "credits exhausted")
++}
++
++func TestManager_TestSearch_FallsThroughToWorkingProvider(t *testing.T) {
++	m := NewManager([]ProviderConfig{
++		{Type: ProviderTypeTavily, APIKey: "tvly-bad"},
++		{Type: ProviderTypeExa, APIKey: "exa-good"},
++	}, nil)
++	m.clientCache[""] = hostStatusClient(map[string]struct {
++		status int
++		body   string
++	}{
++		"api.tavily.com": {http.StatusUnauthorized, `{"detail":{"error":"Unauthorized"}}`},
++		"api.exa.ai":     {http.StatusOK, `{"results":[{"url":"https://go.dev","title":"Go","highlights":["Go"]}]}`},
++	})
++
++	resp, provider, err := m.TestSearch(context.Background(), SearchRequest{Query: "golang"})
++
++	require.NoError(t, err)
++	require.Equal(t, ProviderTypeExa, provider)
++	require.Len(t, resp.Results, 1)
++}
++
++func TestManager_TestSearch_NoUsableProviderKeepsMessage(t *testing.T) {
++	m := NewManager([]ProviderConfig{{Type: ProviderTypeTavily, APIKey: ""}}, nil)
++
++	_, _, err := m.TestSearch(context.Background(), SearchRequest{Query: "golang"})
++
++	require.EqualError(t, err, "websearch: no available provider")
++}

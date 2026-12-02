@@ -9,6 +9,7 @@ const {
   createOpenAICodexPATMock,
   syncUpstreamModelsMock,
   webSearchConfigMock,
+  refreshAntigravityTokenMock,
 } = vi.hoisted(() => ({
   createAccountMock: vi.fn(),
   webSearchConfigMock: vi.fn(),
@@ -16,6 +17,7 @@ const {
   importCodexSessionMock: vi.fn(),
   createOpenAICodexPATMock: vi.fn(),
   syncUpstreamModelsMock: vi.fn(),
+  refreshAntigravityTokenMock: vi.fn(),
 }))
 
 vi.mock('@/stores/app', () => ({
@@ -39,6 +41,9 @@ vi.mock('@/api/admin', () => ({
       importCodexSession: importCodexSessionMock,
       createOpenAICodexPAT: createOpenAICodexPATMock,
       syncUpstreamModels: syncUpstreamModelsMock,
+    },
+    antigravity: {
+      refreshAntigravityToken: refreshAntigravityTokenMock,
     },
     settings: {
       getWebSearchEmulationConfig: webSearchConfigMock,
@@ -80,7 +85,7 @@ const OAuthAuthorizationFlowStub = defineComponent({
     initialInputMethod: String,
   },
   data: () => ({ inputMethod: 'manual' }),
-  emits: ['import-codex-session', 'import-codex-pat'],
+  emits: ['import-codex-session', 'import-codex-pat', 'validate-refresh-token'],
   template: `
     <div>
       <button data-testid="import-codex-session" @click="$emit('import-codex-session', 'session-json')">session</button>
@@ -165,6 +170,40 @@ describe('CreateAccountModal OpenAI long-context billing', () => {
     })
     createOpenAICodexPATMock.mockReset().mockResolvedValue({})
     syncUpstreamModelsMock.mockReset().mockResolvedValue({ models: [], warnings: [] })
+    refreshAntigravityTokenMock.mockReset().mockResolvedValue({ access_token: 'test-access-token' })
+  })
+
+  it.each([false, true])('preserves Antigravity refresh-token import options (batch=%s)', async (batch) => {
+    const wrapper = mountModal()
+    await selectButtonByText(wrapper, 'Antigravity')
+    await wrapper.get('form#create-account-form input[type="text"]').setValue('Antigravity import')
+    if (batch) {
+      for (const option of ['mixedScheduling', 'allowOverages']) {
+        const label = wrapper.findAll('label').find(label => label.text() === `admin.accounts.${option}`)
+        expect(label).toBeDefined()
+        await label!.get('input').setValue(true)
+      }
+      refreshAntigravityTokenMock
+        .mockResolvedValueOnce({ access_token: 'first-access-token' })
+        .mockRejectedValueOnce({ response: { data: { detail: 'Token expired' } } })
+    }
+    await wrapper.get('#create-account-form').trigger('submit.prevent')
+    await flushPromises()
+    wrapper.getComponent(OAuthAuthorizationFlowStub).vm.$emit(
+      'validate-refresh-token', batch ? 'test-one\nexpired\ntest-two' : 'test-one'
+    )
+    await flushPromises()
+
+    expect(createAccountMock.mock.calls.map(([payload]) => [
+      payload.name, payload.credentials.refresh_token, payload.extra,
+    ])).toEqual(batch ? [
+      ['Antigravity import #1', 'test-one', { mixed_scheduling: true, allow_overages: true }],
+      ['Antigravity import #3', 'test-two', { mixed_scheduling: true, allow_overages: true }],
+    ] : [
+      ['Antigravity import', 'test-one', undefined],
+    ])
+    expect(refreshAntigravityTokenMock).toHaveBeenCalledTimes(batch ? 3 : 1)
+    wrapper.unmount()
   })
 
   it('can create a passthrough account with model filtering enabled', async () => {
