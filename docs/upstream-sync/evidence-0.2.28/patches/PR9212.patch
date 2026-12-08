@@ -1,0 +1,655 @@
+diff --git a/backend/internal/service/account.go b/backend/internal/service/account.go
+index fcee9e4b0..9c4181323 100644
+--- a/backend/internal/service/account.go
++++ b/backend/internal/service/account.go
+@@ -2594,6 +2594,18 @@ func (a *Account) IsCodexCLIOnlyEnabled() bool {
+ 	return ok && enabled
+ }
+ 
++// IsCodexRequestCompressionEnabled reports whether HTTP requests sent from this
++// account to the ChatGPT Codex Responses endpoint are compressed with zstd.
++// Field: accounts.extra.codex_request_compression. Missing or non-boolean
++// values are treated as false.
++func (a *Account) IsCodexRequestCompressionEnabled() bool {
++	if !a.IsOpenAIOAuthLike() || a.Extra == nil {
++		return false
++	}
++	enabled, ok := a.Extra["codex_request_compression"].(bool)
++	return ok && enabled
++}
++
+ // IsCodexCLIOnlyAppServerAllowed 返回 codex_cli_only 账号是否额外放行 Codex app-server
+ // 第三方客户端（运行时与全局 app_server 开关 OR）。字段：accounts.extra.codex_cli_only_allow_app_server。
+ // 仅在 codex_cli_only 已启用时有意义；字段缺失或类型不符按 false（不放行）处理。
+diff --git a/backend/internal/service/openai_codex_request_compression.go b/backend/internal/service/openai_codex_request_compression.go
+new file mode 100644
+index 000000000..40be40bb0
+--- /dev/null
++++ b/backend/internal/service/openai_codex_request_compression.go
+@@ -0,0 +1,91 @@
++package service
++
++import (
++	"bytes"
++	"fmt"
++	"io"
++	"net/http"
++	"net/url"
++	"strings"
++	"sync"
++
++	"github.com/klauspost/compress/zstd"
++)
++
++// codexRequestContentEncoding is the encoding the official Codex client uses
++// for Responses request bodies sent to the ChatGPT Codex backend.
++const codexRequestContentEncoding = "zstd"
++
++// codexRequestZstdEncoder is shared by all requests. EncodeAll is safe for
++// concurrent use; SpeedDefault corresponds to zstd level 3, the level used by
++// the official Codex client.
++var codexRequestZstdEncoder = sync.OnceValues(func() (*zstd.Encoder, error) {
++	return zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedDefault))
++})
++
++// codexResponsesEndpoint is the parsed form of chatgptCodexURL.
++var codexResponsesEndpoint = sync.OnceValue(func() *url.URL {
++	parsed, err := url.Parse(chatgptCodexURL)
++	if err != nil {
++		panic(fmt.Sprintf("invalid chatgptCodexURL %q: %v", chatgptCodexURL, err))
++	}
++	return parsed
++})
++
++// isCodexResponsesUpstreamRequest reports whether req targets the ChatGPT Codex
++// Responses endpoint itself. Sub-paths such as /compact are left unchanged.
++func isCodexResponsesUpstreamRequest(req *http.Request) bool {
++	if req == nil || req.URL == nil || req.Method != http.MethodPost {
++		return false
++	}
++	endpoint := codexResponsesEndpoint()
++	return strings.EqualFold(req.URL.Scheme, endpoint.Scheme) &&
++		strings.EqualFold(req.URL.Host, endpoint.Host) &&
++		strings.TrimSuffix(req.URL.Path, "/") == endpoint.Path
++}
++
++// applyCodexRequestCompression compresses the final body of an upstream request
++// to the ChatGPT Codex Responses endpoint with zstd when the account enables it,
++// as the official Codex client does when signed in with ChatGPT. It must run
++// after every step that reads or rewrites the request body. Requests that
++// already carry a Content-Encoding, have no body, or target other endpoints are
++// left unchanged.
++func applyCodexRequestCompression(req *http.Request, account *Account) error {
++	if !account.IsCodexRequestCompressionEnabled() || !isCodexResponsesUpstreamRequest(req) {
++		return nil
++	}
++	if req.GetBody == nil || strings.TrimSpace(req.Header.Get("Content-Encoding")) != "" {
++		return nil
++	}
++
++	bodyReader, err := req.GetBody()
++	if err != nil {
++		return fmt.Errorf("read codex request body for compression: %w", err)
++	}
++	body, err := io.ReadAll(bodyReader)
++	_ = bodyReader.Close()
++	if err != nil {
++		return fmt.Errorf("read codex request body for compression: %w", err)
++	}
++	if len(body) == 0 {
++		return nil
++	}
++
++	encoder, err := codexRequestZstdEncoder()
++	if err != nil {
++		return fmt.Errorf("create zstd encoder: %w", err)
++	}
++	compressed := encoder.EncodeAll(body, make([]byte, 0, len(body)/4))
++
++	if req.Body != nil {
++		_ = req.Body.Close()
++	}
++	req.Body = io.NopCloser(bytes.NewReader(compressed))
++	req.GetBody = func() (io.ReadCloser, error) {
++		return io.NopCloser(bytes.NewReader(compressed)), nil
++	}
++	req.ContentLength = int64(len(compressed))
++	req.Header.Del("Content-Length")
++	req.Header.Set("Content-Encoding", codexRequestContentEncoding)
++	return nil
++}
+diff --git a/backend/internal/service/openai_codex_request_compression_test.go b/backend/internal/service/openai_codex_request_compression_test.go
+new file mode 100644
+index 000000000..d21f9bcb1
+--- /dev/null
++++ b/backend/internal/service/openai_codex_request_compression_test.go
+@@ -0,0 +1,206 @@
++//go:build unit
++
++package service
++
++import (
++	"bytes"
++	"context"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"testing"
++
++	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
++	"github.com/gin-gonic/gin"
++	"github.com/klauspost/compress/zstd"
++	"github.com/stretchr/testify/require"
++)
++
++func newCodexCompressionAccount(accountType string, extra map[string]any) *Account {
++	return &Account{ID: 41, Platform: PlatformOpenAI, Type: accountType, Extra: extra}
++}
++
++func codexCompressionEnabledAccount() *Account {
++	return newCodexCompressionAccount(AccountTypeOAuth, map[string]any{"codex_request_compression": true})
++}
++
++func newCodexUpstreamTestRequest(t *testing.T, target string, body []byte) *http.Request {
++	t.Helper()
++	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, target, bytes.NewReader(body))
++	require.NoError(t, err)
++	req.Header.Set("content-type", "application/json")
++	return req
++}
++
++func decodeZstd(t *testing.T, compressed []byte) []byte {
++	t.Helper()
++	decoder, err := zstd.NewReader(nil)
++	require.NoError(t, err)
++	defer decoder.Close()
++	decoded, err := decoder.DecodeAll(compressed, nil)
++	require.NoError(t, err)
++	return decoded
++}
++
++func readRequestBody(t *testing.T, body io.Reader) []byte {
++	t.Helper()
++	data, err := io.ReadAll(body)
++	require.NoError(t, err)
++	return data
++}
++
++func codexCompressionTestBody() []byte {
++	return []byte(`{"model":"gpt-5.4","input":[` +
++		strings.Repeat(`{"type":"message","role":"user","content":[{"type":"input_text","text":"hello world"}]},`, 200) +
++		`{"type":"message","role":"user","content":[{"type":"input_text","text":"done"}]}],"stream":true}`)
++}
++
++func TestApplyCodexRequestCompressionCompressesCodexResponses(t *testing.T) {
++	body := codexCompressionTestBody()
++	req := newCodexUpstreamTestRequest(t, chatgptCodexURL, body)
++
++	require.NoError(t, applyCodexRequestCompression(req, codexCompressionEnabledAccount()))
++
++	require.Equal(t, "zstd", req.Header.Get("Content-Encoding"))
++	require.Equal(t, "application/json", req.Header.Get("content-type"))
++	wire := readRequestBody(t, req.Body)
++	require.Less(t, len(wire), len(body)/4)
++	require.Equal(t, int64(len(wire)), req.ContentLength)
++	require.Equal(t, body, decodeZstd(t, wire))
++
++	// Retries replay the compressed body, consistent with the header.
++	replay, err := req.GetBody()
++	require.NoError(t, err)
++	require.Equal(t, wire, readRequestBody(t, replay))
++}
++
++func TestApplyCodexRequestCompressionSkipsWhenNotApplicable(t *testing.T) {
++	body := codexCompressionTestBody()
++	tests := []struct {
++		name    string
++		account *Account
++		target  string
++		prepare func(req *http.Request)
++	}{
++		{name: "nil account", account: nil, target: chatgptCodexURL},
++		{name: "switch missing", account: newCodexCompressionAccount(AccountTypeOAuth, nil), target: chatgptCodexURL},
++		{
++			name:    "switch off",
++			account: newCodexCompressionAccount(AccountTypeOAuth, map[string]any{"codex_request_compression": false}),
++			target:  chatgptCodexURL,
++		},
++		{
++			name:    "non-boolean switch",
++			account: newCodexCompressionAccount(AccountTypeOAuth, map[string]any{"codex_request_compression": "true"}),
++			target:  chatgptCodexURL,
++		},
++		{
++			name:    "API key account",
++			account: newCodexCompressionAccount(AccountTypeAPIKey, map[string]any{"codex_request_compression": true}),
++			target:  chatgptCodexURL,
++		},
++		{name: "compact sub-path", account: codexCompressionEnabledAccount(), target: chatgptCodexURL + "/compact"},
++		{name: "platform API", account: codexCompressionEnabledAccount(), target: openaiPlatformAPIURL},
++		{name: "custom base URL", account: codexCompressionEnabledAccount(), target: "https://relay.example.com/backend-api/codex/responses"},
++		{
++			name:    "already encoded",
++			account: codexCompressionEnabledAccount(),
++			target:  chatgptCodexURL,
++			prepare: func(req *http.Request) { req.Header.Set("Content-Encoding", "gzip") },
++		},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			req := newCodexUpstreamTestRequest(t, tt.target, body)
++			wantEncoding := ""
++			if tt.prepare != nil {
++				tt.prepare(req)
++				wantEncoding = req.Header.Get("Content-Encoding")
++			}
++
++			require.NoError(t, applyCodexRequestCompression(req, tt.account))
++
++			require.Equal(t, wantEncoding, req.Header.Get("Content-Encoding"))
++			require.Equal(t, int64(len(body)), req.ContentLength)
++			require.Equal(t, body, readRequestBody(t, req.Body))
++		})
++	}
++}
++
++func TestApplyCodexRequestCompressionSkipsEmptyBody(t *testing.T) {
++	req := newCodexUpstreamTestRequest(t, chatgptCodexURL, nil)
++	require.NoError(t, applyCodexRequestCompression(req, codexCompressionEnabledAccount()))
++	require.Empty(t, req.Header.Get("Content-Encoding"))
++}
++
++func TestApplyCodexRequestCompressionSupportsSetupTokenAccounts(t *testing.T) {
++	account := newCodexCompressionAccount(AccountTypeSetupToken, map[string]any{"codex_request_compression": true})
++	require.True(t, account.IsCodexRequestCompressionEnabled())
++
++	req := newCodexUpstreamTestRequest(t, chatgptCodexURL, codexCompressionTestBody())
++	require.NoError(t, applyCodexRequestCompression(req, account))
++	require.Equal(t, "zstd", req.Header.Get("Content-Encoding"))
++}
++
++// codexCompressionCaptureUpstream records the last request it receives.
++type codexCompressionCaptureUpstream struct {
++	header http.Header
++	body   []byte
++	length int64
++}
++
++func (u *codexCompressionCaptureUpstream) Do(req *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
++	u.header = req.Header.Clone()
++	u.length = req.ContentLength
++	body, err := io.ReadAll(req.Body)
++	if err != nil {
++		return nil, err
++	}
++	u.body = body
++	return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(""))}, nil
++}
++
++func (u *codexCompressionCaptureUpstream) DoWithTLS(req *http.Request, proxyURL string, accountID int64, accountConcurrency int, _ *tlsfingerprint.Profile) (*http.Response, error) {
++	return u.Do(req, proxyURL, accountID, accountConcurrency)
++}
++
++func TestDoOpenAIUpstreamSendsCompressedCodexPassthroughBody(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++	account := codexCompressionEnabledAccount()
++	account.Credentials = map[string]any{"chatgpt_account_id": "account-compression"}
++	body := codexCompressionTestBody()
++	rec := httptest.NewRecorder()
++	c, _ := gin.CreateTestContext(rec)
++	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(body))
++
++	upstream := &codexCompressionCaptureUpstream{}
++	svc := &OpenAIGatewayService{httpUpstream: upstream}
++
++	req, err := svc.buildUpstreamRequestOpenAIPassthrough(context.Background(), c, account, body, "oauth-token")
++	require.NoError(t, err)
++	// The builder leaves the body untouched; compression happens on send.
++	require.Empty(t, req.Header.Get("Content-Encoding"))
++
++	resp, err := svc.doOpenAIUpstream(req, "", account)
++	require.NoError(t, err)
++	_ = resp.Body.Close()
++
++	require.Equal(t, "zstd", upstream.header.Get("Content-Encoding"))
++	require.Equal(t, int64(len(upstream.body)), upstream.length)
++	require.Equal(t, body, decodeZstd(t, upstream.body))
++}
++
++func TestDoOpenAIUpstreamKeepsCodexBodyWhenAccountSwitchOff(t *testing.T) {
++	account := newCodexCompressionAccount(AccountTypeOAuth, nil)
++	body := codexCompressionTestBody()
++	upstream := &codexCompressionCaptureUpstream{}
++	svc := &OpenAIGatewayService{httpUpstream: upstream}
++
++	resp, err := svc.doOpenAIUpstream(newCodexUpstreamTestRequest(t, chatgptCodexURL, body), "", account)
++	require.NoError(t, err)
++	_ = resp.Body.Close()
++
++	require.Empty(t, upstream.header.Get("Content-Encoding"))
++	require.Equal(t, body, upstream.body)
++}
+diff --git a/backend/internal/service/openai_plugin_transport.go b/backend/internal/service/openai_plugin_transport.go
+index 82b8d359e..550dd6a45 100644
+--- a/backend/internal/service/openai_plugin_transport.go
++++ b/backend/internal/service/openai_plugin_transport.go
+@@ -15,6 +15,11 @@ func (s *OpenAIGatewayService) doOpenAIUpstream(request *http.Request, proxyURL
+ 			return response, err
+ 		}
+ 	}
++	// Compress only what goes over the wire, after every step that reads or
++	// rewrites the body (including plugins) has run.
++	if err := applyCodexRequestCompression(request, account); err != nil {
++		return nil, err
++	}
+ 	return s.httpUpstream.Do(request, proxyURL, account.ID, account.Concurrency)
+ }
+ 
+diff --git a/frontend/src/components/account/CreateAccountModal.vue b/frontend/src/components/account/CreateAccountModal.vue
+index 40997346f..1972d74ba 100644
+--- a/frontend/src/components/account/CreateAccountModal.vue
++++ b/frontend/src/components/account/CreateAccountModal.vue
+@@ -3689,6 +3689,38 @@
+         </div>
+       </div>
+ 
++      <div
++        v-if="form.platform === 'openai' && accountCategory === 'oauth-based'"
++        class="border-t border-gray-200 pt-4 dark:border-dark-600"
++      >
++        <div class="flex items-center justify-between">
++          <div>
++            <label class="input-label mb-0">{{ t('admin.accounts.openai.codexRequestCompression') }}</label>
++            <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
++              {{ t('admin.accounts.openai.codexRequestCompressionDesc') }}
++            </p>
++          </div>
++          <button
++            type="button"
++            role="switch"
++            data-testid="create-codex-request-compression-toggle"
++            :aria-checked="codexRequestCompressionEnabled"
++            @click="codexRequestCompressionEnabled = !codexRequestCompressionEnabled"
++            :class="[
++              'relative inline-flex h-6 w-11 flex-shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none focus:ring-2 focus:ring-primary-500 focus:ring-offset-2',
++              codexRequestCompressionEnabled ? 'bg-primary-600' : 'bg-gray-200 dark:bg-dark-600'
++            ]"
++          >
++            <span
++              :class="[
++                'pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out',
++                codexRequestCompressionEnabled ? 'translate-x-5' : 'translate-x-0'
++              ]"
++            />
++          </button>
++        </div>
++      </div>
++
+       <!-- Codex 指纹收敛模式（仅 OpenAI OAuth） -->
+       <div
+         v-if="form.platform === 'openai' && accountCategory === 'oauth-based'"
+@@ -4956,6 +4988,7 @@ const openaiOAuthResponsesWebSocketV2Mode = ref<OpenAIWSMode>(OPENAI_WS_MODE_OFF
+ const openaiAPIKeyResponsesWebSocketV2Mode = ref<OpenAIWSMode>(OPENAI_WS_MODE_OFF)
+ const codexCLIOnlyEnabled = ref(false)
+ const codexCLIOnlyAppServerEnabled = ref(false)
++const codexRequestCompressionEnabled = ref(false)
+ type CodexFingerprintMode = 'off' | 'device' | 'session' | 'full'
+ const codexFingerprintMode = ref<CodexFingerprintMode>('off')
+ const codexFingerprintModeOptions = computed(() => [
+@@ -5464,6 +5497,7 @@ watch(
+       openaiAPIKeyResponsesWebSocketV2Mode.value = OPENAI_WS_MODE_OFF
+       codexCLIOnlyEnabled.value = false
+       codexCLIOnlyAppServerEnabled.value = false
++      codexRequestCompressionEnabled.value = false
+     }
+     if (newPlatform !== 'anthropic') {
+       anthropicPassthroughEnabled.value = false
+@@ -5495,6 +5529,7 @@ watch(
+     if (platform === 'openai' && category !== 'oauth-based') {
+       codexCLIOnlyEnabled.value = false
+       codexCLIOnlyAppServerEnabled.value = false
++      codexRequestCompressionEnabled.value = false
+     }
+     if (platform !== 'anthropic' || category !== 'apikey') {
+       anthropicPassthroughEnabled.value = false
+@@ -5934,6 +5969,7 @@ const resetForm = () => {
+   openaiAPIKeyResponsesWebSocketV2Mode.value = OPENAI_WS_MODE_OFF
+   codexCLIOnlyEnabled.value = false
+   codexCLIOnlyAppServerEnabled.value = false
++  codexRequestCompressionEnabled.value = false
+   codexFingerprintMode.value = 'off'
+   anthropicPassthroughEnabled.value = false
+   anthropicAPIKeyAuthScheme.value = 'x_api_key'
+@@ -6041,6 +6077,11 @@ const buildOpenAIExtra = (base?: Record<string, unknown>): Record<string, unknow
+   } else {
+     delete extra.codex_cli_only_allow_app_server
+   }
++  if (accountCategory.value === 'oauth-based' && codexRequestCompressionEnabled.value) {
++    extra.codex_request_compression = true
++  } else {
++    delete extra.codex_request_compression
++  }
+   // 收敛是显式 opt-in：off 即默认值，不落键；device/session/full 必须显式写入，
+   // 否则管理员的选择会被当成默认而丢失（#5610）。
+   if (codexFingerprintMode.value !== 'off') {
+diff --git a/frontend/src/components/account/EditAccountModal.vue b/frontend/src/components/account/EditAccountModal.vue
+index 860d3c658..513bc27f2 100644
+--- a/frontend/src/components/account/EditAccountModal.vue
++++ b/frontend/src/components/account/EditAccountModal.vue
+@@ -2662,6 +2662,38 @@
+         </div>
+       </div>
+ 
++      <div
++        v-if="account?.platform === 'openai' && (account?.type === 'oauth' || account?.type === 'setup-token')"
++        class="border-t border-gray-200 pt-4 dark:border-dark-600"
++      >
++        <div class="flex items-center justify-between">
++          <div>
++            <label class="input-label mb-0">{{ t('admin.accounts.openai.codexRequestCompression') }}</label>
++            <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
++              {{ t('admin.accounts.openai.codexRequestCompressionDesc') }}
++            </p>
++          </div>
++          <button
++            type="button"
++            role="switch"
++            data-testid="edit-codex-request-compression-toggle"
++            :aria-checked="codexRequestCompressionEnabled"
++            @click="codexRequestCompressionEnabled = !codexRequestCompressionEnabled"
++            :class="[
++              'relative inline-flex h-6 w-11 flex-shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none focus:ring-2 focus:ring-primary-500 focus:ring-offset-2',
++              codexRequestCompressionEnabled ? 'bg-primary-600' : 'bg-gray-200 dark:bg-dark-600'
++            ]"
++          >
++            <span
++              :class="[
++                'pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out',
++                codexRequestCompressionEnabled ? 'translate-x-5' : 'translate-x-0'
++              ]"
++            />
++          </button>
++        </div>
++      </div>
++
+       <!-- Codex 指纹收敛模式（仅 OpenAI OAuth） -->
+       <div
+         v-if="account?.platform === 'openai' && account?.type === 'oauth'"
+@@ -4230,6 +4262,7 @@ const openaiOAuthResponsesWebSocketV2Mode = ref<OpenAIWSMode>(OPENAI_WS_MODE_OFF
+ const openaiAPIKeyResponsesWebSocketV2Mode = ref<OpenAIWSMode>(OPENAI_WS_MODE_OFF)
+ const codexCLIOnlyEnabled = ref(false)
+ const codexCLIOnlyAppServerEnabled = ref(false)
++const codexRequestCompressionEnabled = ref(false)
+ type CodexFingerprintMode = 'off' | 'device' | 'session' | 'full'
+ const codexFingerprintMode = ref<CodexFingerprintMode>('off')
+ type CodexImageToolMode = 'inherit' | 'enabled' | 'disabled' | 'block'
+@@ -4751,6 +4784,7 @@ const syncFormFromAccount = (newAccount: Account | null) => {
+   openaiAPIKeyResponsesWebSocketV2Mode.value = OPENAI_WS_MODE_OFF
+   codexCLIOnlyEnabled.value = false
+   codexCLIOnlyAppServerEnabled.value = false
++  codexRequestCompressionEnabled.value = false
+   codexFingerprintMode.value = 'off'
+   codexImageToolMode.value = 'inherit'
+   anthropicPassthroughEnabled.value = false
+@@ -4803,6 +4837,7 @@ const syncFormFromAccount = (newAccount: Account | null) => {
+       codexCLIOnlyEnabled.value = extra?.codex_cli_only === true
+       codexCLIOnlyAppServerEnabled.value =
+         extra?.codex_cli_only_allow_app_server === true
++      codexRequestCompressionEnabled.value = extra?.codex_request_compression === true
+     }
+     if (newAccount.type === 'oauth') {
+       const fpMode = extra?.codex_fingerprint_mode as string | undefined
+@@ -6339,6 +6374,7 @@ const handleSubmit = async () => {
+       const currentExtra = (props.account.extra as Record<string, unknown>) || {}
+       const newExtra: Record<string, unknown> = { ...currentExtra }
+       const hadCodexCLIOnlyEnabled = currentExtra.codex_cli_only === true
++      const hadCodexRequestCompression = currentExtra.codex_request_compression === true
+       if (props.account.type === 'oauth' || props.account.type === 'setup-token') {
+         newExtra.openai_oauth_responses_websockets_v2_mode = openaiOAuthResponsesWebSocketV2Mode.value
+         newExtra.openai_oauth_responses_websockets_v2_enabled = isOpenAIWSModeEnabled(openaiOAuthResponsesWebSocketV2Mode.value)
+@@ -6453,6 +6489,14 @@ const handleSubmit = async () => {
+         } else {
+           delete newExtra.codex_cli_only_allow_app_server
+         }
++        if (codexRequestCompressionEnabled.value) {
++          newExtra.codex_request_compression = true
++        } else if (hadCodexRequestCompression) {
++          // Write false explicitly so the stored value is cleared.
++          newExtra.codex_request_compression = false
++        } else {
++          delete newExtra.codex_request_compression
++        }
+       }
+ 
+       // 指纹收敛模式：默认 off（不写入）；device/session/full 是显式 opt-in，
+diff --git a/frontend/src/components/account/__tests__/CreateAccountModal.spec.ts b/frontend/src/components/account/__tests__/CreateAccountModal.spec.ts
+index 7f858cb2a..264891b47 100644
+--- a/frontend/src/components/account/__tests__/CreateAccountModal.spec.ts
++++ b/frontend/src/components/account/__tests__/CreateAccountModal.spec.ts
+@@ -501,6 +501,40 @@ describe('CreateAccountModal OpenAI long-context billing', () => {
+     )
+   })
+ 
++  it('shows the Codex request compression toggle only for OpenAI OAuth accounts', async () => {
++    const wrapper = mountModal()
++    await selectButtonByText(wrapper, 'OpenAI')
++
++    expect(wrapper.find('[data-testid="create-codex-request-compression-toggle"]').exists()).toBe(
++      true
++    )
++
++    await selectButtonByText(wrapper, 'API Key')
++    expect(wrapper.find('[data-testid="create-codex-request-compression-toggle"]').exists()).toBe(
++      false
++    )
++  })
++
++  it('sends Codex request compression only after the toggle is enabled', async () => {
++    const untouched = await openCodexImportStep()
++    await untouched.get('[data-testid="import-codex-session"]').trigger('click')
++    await flushPromises()
++    expect(importCodexSessionMock.mock.calls[0]?.[0]?.extra).not.toHaveProperty(
++      'codex_request_compression'
++    )
++
++    importCodexSessionMock.mockClear()
++    const wrapper = mountModal()
++    await selectButtonByText(wrapper, 'OpenAI')
++    await wrapper.get('[data-testid="create-codex-request-compression-toggle"]').trigger('click')
++    await wrapper.get('form#create-account-form input[type="text"]').setValue('Codex import')
++    await wrapper.get('form#create-account-form').trigger('submit.prevent')
++    await wrapper.get('[data-testid="import-codex-session"]').trigger('click')
++    await flushPromises()
++
++    expect(importCodexSessionMock.mock.calls[0]?.[0]?.extra?.codex_request_compression).toBe(true)
++  })
++
+   it('enables upstream billing probes by default for new OpenAI API key accounts', async () => {
+     await submitApiKeyAccount('openai')
+ 
+diff --git a/frontend/src/components/account/__tests__/EditAccountModal.spec.ts b/frontend/src/components/account/__tests__/EditAccountModal.spec.ts
+index eb8fe2f72..25b5a6dcd 100644
+--- a/frontend/src/components/account/__tests__/EditAccountModal.spec.ts
++++ b/frontend/src/components/account/__tests__/EditAccountModal.spec.ts
+@@ -1072,6 +1072,53 @@ describe('EditAccountModal', () => {
+     )
+   })
+ 
++  it('loads the Codex request compression toggle and writes false when it is cleared', async () => {
++    const account = buildAccount()
++    account.type = 'oauth'
++    account.extra = { codex_request_compression: true }
++    updateAccountMock.mockReset()
++    checkMixedChannelRiskMock.mockReset()
++    checkMixedChannelRiskMock.mockResolvedValue({ has_risk: false })
++    updateAccountMock.mockResolvedValue(account)
++
++    const wrapper = mountModal(account)
++    const toggle = wrapper.get('[data-testid="edit-codex-request-compression-toggle"]')
++    expect(toggle.attributes('aria-checked')).toBe('true')
++
++    await toggle.trigger('click')
++    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
++
++    expect(updateAccountMock).toHaveBeenCalledTimes(1)
++    expect(updateAccountMock.mock.calls[0]?.[1]?.extra?.codex_request_compression).toBe(false)
++  })
++
++  it('submits the Codex request compression toggle when switched on', async () => {
++    const account = buildAccount()
++    account.type = 'oauth'
++    updateAccountMock.mockReset()
++    checkMixedChannelRiskMock.mockReset()
++    checkMixedChannelRiskMock.mockResolvedValue({ has_risk: false })
++    updateAccountMock.mockResolvedValue(account)
++
++    const wrapper = mountModal(account)
++    const toggle = wrapper.get('[data-testid="edit-codex-request-compression-toggle"]')
++    expect(toggle.attributes('aria-checked')).toBe('false')
++
++    await toggle.trigger('click')
++    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
++
++    expect(updateAccountMock).toHaveBeenCalledTimes(1)
++    expect(updateAccountMock.mock.calls[0]?.[1]?.extra?.codex_request_compression).toBe(true)
++  })
++
++  it('omits the Codex request compression toggle for OpenAI API key accounts', async () => {
++    const account = buildAccount()
++    account.type = 'apikey'
++    const wrapper = mountModal(account)
++
++    expect(wrapper.find('[data-testid="edit-codex-request-compression-toggle"]').exists()).toBe(false)
++  })
++
+   it('writes the upstream request id header into extra only when it changes', async () => {
+     const account = buildAccount()
+     account.extra = { openai_compact_mode: 'force_on' }
+diff --git a/frontend/src/i18n/locales/en/admin/accounts.ts b/frontend/src/i18n/locales/en/admin/accounts.ts
+index 2b9d97ad2..f0c6c8260 100644
+--- a/frontend/src/i18n/locales/en/admin/accounts.ts
++++ b/frontend/src/i18n/locales/en/admin/accounts.ts
+@@ -746,6 +746,9 @@ export default {
+         codexCLIOnlyAppServer: 'Allow Codex app-server clients',
+         codexCLIOnlyAppServerDesc:
+           "Effective only when the switch above is on. When enabled, this account also allows third-party clients that embed the Codex engine over the app-server protocol (e.g. Claude Code's codex plugin); they still pass the global engine-fingerprint gate. OR-combined with the global app-server toggle.",
++        codexRequestCompression: 'Compress Codex requests (zstd)',
++        codexRequestCompressionDesc:
++          'Compresses HTTP request bodies sent to the ChatGPT Codex Responses endpoint with zstd, as the official Codex client does when signed in with ChatGPT. Greatly reduces upload traffic for long conversations. WebSocket traffic and /compact are not affected.',
+         codexFingerprintMode: 'Codex fingerprint convergence',
+         codexFingerprintModeDesc: 'When multiple users share the same OAuth account, converge device/session identifiers to account-level stable values to reduce upstream-visible device and session count. Off by default (client identifiers pass through as-is); opt in explicitly when needed. Some accounts reported quota shrinkage after enabling convergence, so choose based on your own measurements.',
+         codexFingerprintOff: 'Off (passthrough, default)',
+diff --git a/frontend/src/i18n/locales/zh/admin/accounts.ts b/frontend/src/i18n/locales/zh/admin/accounts.ts
+index b67d5086e..9616c8bb4 100644
+--- a/frontend/src/i18n/locales/zh/admin/accounts.ts
++++ b/frontend/src/i18n/locales/zh/admin/accounts.ts
+@@ -867,6 +867,8 @@ export default {
+         codexCLIOnlyDesc: '仅对 OpenAI OAuth 生效。开启后仅允许 Codex 官方客户端家族访问；关闭后完全绕过并保持原逻辑。',
+         codexCLIOnlyAppServer: '允许 Codex app-server 客户端',
+         codexCLIOnlyAppServerDesc: '仅在上方开关开启时生效。开启后本账号额外放行内嵌 Codex 引擎、经 app-server 协议接入的第三方客户端（如 Claude Code 的 codex 插件），仍需通过全局引擎指纹门；与全局 app-server 开关取 OR（任一开即放行）。',
++        codexRequestCompression: '压缩 Codex 请求（zstd）',
++        codexRequestCompressionDesc: '对发往 ChatGPT Codex Responses 端点的 HTTP 请求体做 zstd 压缩，与官方 Codex 客户端使用 ChatGPT 登录时的行为一致，可大幅减少长对话的上行流量。WebSocket 流量与 /compact 不受影响。',
+         codexFingerprintMode: 'Codex 指纹收敛',
+         codexFingerprintModeDesc: '多人共享同一 OAuth 账号时，将各用户的设备/会话标识收敛为账号级恒定值，减少上游可见的设备数和会话数。默认关闭（原样透传客户端标识），需要时再显式开启；部分账号开启收敛后出现过额度缩水，请按自己的实测结果选择。',
+         codexFingerprintOff: '关闭（透传，默认）',

@@ -1,0 +1,106 @@
+diff --git a/backend/internal/service/openai_gateway_response_handling.go b/backend/internal/service/openai_gateway_response_handling.go
+index fd7f7be13..c4afab6a5 100644
+--- a/backend/internal/service/openai_gateway_response_handling.go
++++ b/backend/internal/service/openai_gateway_response_handling.go
+@@ -8,6 +8,7 @@ import (
+ 	"errors"
+ 	"fmt"
+ 	"net/http"
++	"runtime/debug"
+ 	"sort"
+ 	"strconv"
+ 	"strings"
+@@ -25,6 +26,11 @@ import (
+ 	"go.uber.org/zap"
+ )
+ 
++// errOpenAISSEPanic is delivered through the existing scan-error path when the
++// async SSE reader goroutine panics. It is a plain error: it must not book an
++// upstream account failure or fail over to another account.
++var errOpenAISSEPanic = errors.New("openai SSE reader panicked")
++
+ // openaiStreamingResult streaming response result
+ type openaiStreamingResult struct {
+ 	usage            *OpenAIUsage
+@@ -464,6 +470,9 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
+ 			result, err := finalizeStream()
+ 			return result, err, true
+ 		}
++		if errors.Is(scanErr, errOpenAISSEPanic) {
++			return resultWithUsage(), errOpenAISSEPanic, true
++		}
+ 		// 客户端断开/取消请求时，上游读取往往会返回 context canceled。
+ 		// /v1/responses 的 SSE 事件必须符合 OpenAI 协议；这里不注入自定义 error event，避免下游 SDK 解析失败。
+ 		if errors.Is(scanErr, context.Canceled) || errors.Is(scanErr, context.DeadlineExceeded) {
+@@ -945,6 +954,15 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
+ 	go func(scanBuf *sseScannerBuf64K) {
+ 		defer putSSEScannerBuf64K(scanBuf)
+ 		defer close(events)
++		// Must run before close(events): LIFO; a send on a closed channel would panic.
++		defer func() {
++			recovered := recover()
++			if recovered == nil {
++				return
++			}
++			logger.LegacyPrintf("service.openai_gateway", "OpenAI SSE reader panic: account=%d model=%s error=%v\n%s", account.ID, originalModel, recovered, debug.Stack())
++			_ = sendEvent(scanEvent{err: errOpenAISSEPanic})
++		}()
+ 		for documentScanner.Scan() {
+ 			atomic.StoreInt64(&lastReadAt, time.Now().UnixNano())
+ 			if !sendEvent(scanEvent{line: documentScanner.Text()}) {
+diff --git a/backend/internal/service/openai_stream_reader_panic_test.go b/backend/internal/service/openai_stream_reader_panic_test.go
+new file mode 100644
+index 000000000..d0fd83ca0
+--- /dev/null
++++ b/backend/internal/service/openai_stream_reader_panic_test.go
+@@ -0,0 +1,50 @@
++package service
++
++import (
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"testing"
++	"time"
++
++	"github.com/Wei-Shaw/sub2api/internal/config"
++	"github.com/gin-gonic/gin"
++	"github.com/stretchr/testify/require"
++)
++
++type panickingReader struct{}
++
++func (panickingReader) Read([]byte) (int, error) {
++	panic("test SSE reader panic")
++}
++
++func TestOpenAIStreamReaderRecoversPanic(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++	for _, tc := range []struct {
++		name        string
++		firstOutput int
++	}{
++		{name: "default async path"},
++		{name: "guarded first-output path", firstOutput: 1},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			svc := &OpenAIGatewayService{cfg: &config.Config{Gateway: config.GatewayConfig{
++				MaxLineSize:                     defaultMaxLineSize,
++				StreamDataIntervalTimeout:       1,
++				OpenAIFirstOutputTimeoutSeconds: tc.firstOutput,
++			}}}
++			rec := httptest.NewRecorder()
++			c, _ := gin.CreateTestContext(rec)
++			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
++			resp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(panickingReader{})}
++			account := &Account{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeOAuth}
++			start := time.Now()
++			_, err := svc.handleStreamingResponse(c.Request.Context(), resp, c, account, start, "model", "model")
++			require.Error(t, err)
++			require.ErrorIs(t, err, errOpenAISSEPanic)
++			var failover *UpstreamFailoverError
++			require.NotErrorAs(t, err, &failover, "a reader panic is not an upstream account failure")
++			require.Empty(t, rec.Body.String())
++		})
++	}
++}

@@ -48,7 +48,7 @@ describe('Codex remote catalogs', () => {
     expect(configs(wrapper)).toContain('model_catalog_json')
     expect(wrapper.text()).toContain('keys.useKeyModal.codexModelCatalog.oversized')
     expect(wrapper.get('option[value="remote"]').attributes('disabled')).toBeDefined()
-    expect(fetchMock.mock.calls[0][0]).toBe('https://example.com/prefix/v1/models?client_version=0.158.0')
+    expect(fetchMock.mock.calls[0][0]).toBe('https://example.com/prefix/v1/models?format=codex')
     expect(fetchMock.mock.calls[0][1].headers.Authorization).toBe('Bearer sk-test')
     await wrapper.setProps({ baseUrl: 'https://second.example/v1' })
     await wrapper.get('[data-testid="codex-model-catalog-mode"]').setValue('remote')

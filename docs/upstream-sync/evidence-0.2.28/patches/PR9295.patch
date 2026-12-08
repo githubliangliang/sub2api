@@ -1,0 +1,118 @@
+diff --git a/backend/internal/service/billing_service.go b/backend/internal/service/billing_service.go
+index 621046bf7..37ffe0171 100644
+--- a/backend/internal/service/billing_service.go
++++ b/backend/internal/service/billing_service.go
+@@ -945,6 +945,12 @@ func (s *BillingService) initFallbackPricing() {
+ 
+ 	// ---- MiniMax M 系列 ----
+ 	// Source: https://platform.minimax.io/docs/guides/pricing-paygo
++	s.fallbackPrices["minimax-m4"] = &ModelPricing{
++		InputPricePerToken:     0.80e-6,
++		OutputPricePerToken:    3.10e-6,
++		CacheReadPricePerToken: 0.05e-6,
++	}
++
+ 	// 注意：MiniMax M3 在 >512K context 时价格翻倍，本兜底采用 ≤512K 标准 tier（保守口径，对用户有利）。
+ 	// 如需支持长上下文 multiplier，可后续参考 GPT-5.4 模式扩展 LongContextXxx 字段。
+ 	s.fallbackPrices["minimax-m3"] = &ModelPricing{
+@@ -1411,7 +1417,10 @@ func (s *BillingService) getFallbackPricing(model string) *ModelPricing {
+ 		return s.fallbackPrices["kimi-k2"]
+ 	}
+ 
+-	// MiniMax M 系列（M3 / M2.7 / M2.5 / M2.1 / M2；含 highspeed 变体）
++	// MiniMax M 系列（M4 / M3 / M2.7 / M2.5 / M2.1 / M2；含 highspeed 变体）
++	if lastOpenAIModelSegment(modelLower) == "minimax-m4" {
++		return s.fallbackPrices["minimax-m4"]
++	}
+ 	if strings.Contains(modelLower, "minimax-m3") {
+ 		return s.fallbackPrices["minimax-m3"]
+ 	}
+diff --git a/backend/internal/service/openai_gateway_minimax_m4_test.go b/backend/internal/service/openai_gateway_minimax_m4_test.go
+new file mode 100644
+index 000000000..f48f80290
+--- /dev/null
++++ b/backend/internal/service/openai_gateway_minimax_m4_test.go
+@@ -0,0 +1,70 @@
++package service
++
++import (
++	"context"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"testing"
++
++	"github.com/gin-gonic/gin"
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++	"github.com/tidwall/gjson"
++)
++
++func TestMiniMaxM4ResponsesStreamRecordsMaxAndBillsTokens(t *testing.T) {
++	const body = `{"model":"MiniMax-M4","input":"hello","stream":true,"reasoning":{"effort":"max"}}`
++	const completed = `{"type":"response.completed","response":{"id":"resp_m4","model":"MiniMax-M4","status":"completed","output":[],"usage":{"input_tokens":1200,"input_tokens_details":{"cached_tokens":800},"output_tokens":300}}}`
++	upstream := &httpUpstreamRecorder{resp: &http.Response{
++		StatusCode: http.StatusOK,
++		Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
++		Body:       io.NopCloser(strings.NewReader("data: " + completed + "\n\n")),
++	}}
++	usageRepo := &openAIRecordUsageLogRepoStub{inserted: true}
++	billingRepo := &openAIRecordUsageBillingRepoStub{result: &UsageBillingApplyResult{Applied: true}}
++	svc := newOpenAIRecordUsageServiceWithBillingRepoForTest(usageRepo, billingRepo, &openAIRecordUsageUserRepoStub{}, &openAIRecordUsageSubRepoStub{}, nil)
++	svc.cfg.Default.RateMultiplier = 1
++	svc.httpUpstream = upstream
++	account := &Account{
++		ID:       1,
++		Platform: PlatformMiniMax,
++		Type:     AccountTypeAPIKey,
++		Credentials: map[string]any{
++			"account_mode": AccountModePayG,
++			"api_protocol": APIProtocolResponses,
++			"api_key":      "test-key",
++		},
++	}
++
++	ctx := context.Background()
++	c, _ := gin.CreateTestContext(httptest.NewRecorder())
++	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(body))
++	SetOpenAIClientTransport(c, OpenAIClientTransportHTTP)
++	result, err := svc.Forward(ctx, c, account, []byte(body))
++	require.NoError(t, err)
++	require.Equal(t, "/v1/responses", upstream.lastReq.URL.Path)
++	require.Equal(t, "max", gjson.GetBytes(upstream.lastBody, "reasoning.effort").String())
++
++	err = svc.RecordUsage(ctx, &OpenAIRecordUsageInput{
++		Result:  result,
++		Account: account,
++		User:    &User{ID: 21},
++		APIKey:  &APIKey{ID: 22, Group: &Group{Platform: PlatformMiniMax, RateMultiplier: 1}},
++	})
++	require.NoError(t, err)
++	log := usageRepo.lastLog
++	require.NotNil(t, log)
++	require.NotNil(t, billingRepo.lastCmd)
++	require.NotNil(t, log.ReasoningEffort)
++	assert.Equal(t, "max", *log.ReasoningEffort)
++	assert.Equal(t, 400, log.InputTokens)
++	assert.Equal(t, 300, log.OutputTokens)
++	assert.Equal(t, 800, log.CacheReadTokens)
++	assert.InDelta(t, 0.00032, log.InputCost, 1e-12)
++	assert.InDelta(t, 0.00093, log.OutputCost, 1e-12)
++	assert.InDelta(t, 0.00004, log.CacheReadCost, 1e-12)
++	assert.InDelta(t, 0.00129, log.ActualCost, 1e-12)
++	assert.InDelta(t, 0.00129, billingRepo.lastCmd.BalanceCost, 1e-12)
++}
+diff --git a/backend/internal/service/openai_gateway_request_body.go b/backend/internal/service/openai_gateway_request_body.go
+index 272b2dbf2..27c108df4 100644
+--- a/backend/internal/service/openai_gateway_request_body.go
++++ b/backend/internal/service/openai_gateway_request_body.go
+@@ -3321,6 +3321,8 @@ func supportsOpenAIReasoningEffortMax(model string) bool {
+ 	normalized := strings.ToLower(lastOpenAIModelSegment(model))
+ 	normalized = strings.ReplaceAll(normalized, "_", "-")
+ 	switch {
++	case normalized == "minimax-m4":
++		return true
+ 	case strings.HasPrefix(normalized, "deepseek-v4"), strings.HasPrefix(normalized, "deepseek-flash"):
+ 		// deepseek-flash（= DeepSeek-V4.1-Flash）与 v4 系同为 low/high/max 档位。
+ 		return true

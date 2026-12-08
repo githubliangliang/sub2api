@@ -294,8 +294,9 @@ type OpenAIForwardResult struct {
 	// AudioUsage carries Voice billing units when present.
 	AudioUsage *AudioUsage
 
-	wsReplayInput       []json.RawMessage
-	wsReplayInputExists bool
+	wsReplayInput           []json.RawMessage
+	wsReplayInputExists     bool
+	wsReplayOutputsComplete bool
 	// wsAccountFailoverReplayInput carries every output item of the turn, not
 	// just the tool-call subset wsReplayInput keeps. Switching accounts mid
 	// conversation means the replacement upstream has none of the session
@@ -483,6 +484,7 @@ type OpenAIGatewayService struct {
 	openaiWSRetryMetrics                openAIWSRetryMetrics
 	responseHeaderFilter                *responseheaders.CompiledHeaderFilter
 	codexSnapshotThrottle               *accountWriteThrottle
+	modelAvailabilityDiagCache          modelAvailabilityDiagnosisCache
 	codexModelsManifestCache            codexModelsManifestCache
 	openaiCompatSessionResponses        sessionMemoryCache
 	openaiCompatAnthropicDigestSessions sessionMemoryCache

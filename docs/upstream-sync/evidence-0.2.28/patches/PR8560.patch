@@ -1,0 +1,304 @@
+diff --git a/backend/internal/handler/failover_loop.go b/backend/internal/handler/failover_loop.go
+index cd227e1e6..37a2b7c10 100644
+--- a/backend/internal/handler/failover_loop.go
++++ b/backend/internal/handler/failover_loop.go
+@@ -83,6 +83,19 @@ func sameAccountRetryDelayFor(failoverErr *service.UpstreamFailoverError, retryC
+ 	return delay
+ }
+ 
++// wsSameAccountRetryAllowed preserves the WebSocket retry contract: an OAuth
++// 429 deadline or a request-scoped transient failure may use the existing
++// retry budget. The caller checks that the current turn can be replayed.
++func wsSameAccountRetryAllowed(account *service.Account, failoverErr *service.UpstreamFailoverError, retryCount int) bool {
++	if account == nil || failoverErr == nil {
++		return false
++	}
++	if (failoverErr.StatusCode != http.StatusTooManyRequests || failoverErr.SameAccountRetryDeadline.IsZero()) && !failoverErr.RequestScopedTransient {
++		return false
++	}
++	return sameAccountRetryAllowed(failoverErr, retryCount, effectiveSameAccountRetryLimit(failoverErr, account))
++}
++
+ func sameAccountRetryAllowed(failoverErr *service.UpstreamFailoverError, retryCount, retryLimit int) bool {
+ 	if failoverErr == nil || !failoverErr.RetryableOnSameAccount {
+ 		return false
+diff --git a/backend/internal/handler/failover_loop_test.go b/backend/internal/handler/failover_loop_test.go
+index d362682cd..139f14dca 100644
+--- a/backend/internal/handler/failover_loop_test.go
++++ b/backend/internal/handler/failover_loop_test.go
+@@ -1040,3 +1040,31 @@ func TestFailoverClientGone(t *testing.T) {
+ 		require.False(t, failoverClientGone(nil))
+ 	})
+ }
++
++func TestWSSameAccountRetryRetainsBoundedRequestScopedCapacityRetry(t *testing.T) {
++	account := &service.Account{Type: service.AccountTypeAPIKey, Credentials: map[string]any{"pool_mode": true, "pool_mode_retry_count": float64(1)}}
++	failure := &service.UpstreamFailoverError{
++		StatusCode: http.StatusServiceUnavailable, RetryableOnSameAccount: true, RequestScopedTransient: true,
++	}
++	t.Run("first attempt may retry", func(t *testing.T) {
++		require.True(t, wsSameAccountRetryAllowed(account, failure, 0))
++	})
++	t.Run("configured limit still applies", func(t *testing.T) {
++		require.False(t, wsSameAccountRetryAllowed(account, failure, 1))
++	})
++	t.Run("non-transient 503 cannot retry", func(t *testing.T) {
++		other := *failure
++		other.RequestScopedTransient = false
++		require.False(t, wsSameAccountRetryAllowed(account, &other, 0))
++	})
++	t.Run("explicit zero disables capacity retry", func(t *testing.T) {
++		disabled := &service.Account{Type: service.AccountTypeAPIKey, Credentials: map[string]any{"pool_mode": true, "pool_mode_retry_count": float64(0)}}
++		require.False(t, wsSameAccountRetryAllowed(disabled, failure, 0))
++	})
++	t.Run("OAuth 429 with deadline still retries", func(t *testing.T) {
++		rateLimit := &service.UpstreamFailoverError{
++			StatusCode: http.StatusTooManyRequests, RetryableOnSameAccount: true, SameAccountRetryDeadline: time.Now().Add(time.Minute),
++		}
++		require.True(t, wsSameAccountRetryAllowed(account, rateLimit, 0))
++	})
++}
+diff --git a/backend/internal/handler/openai_gateway_handler.go b/backend/internal/handler/openai_gateway_handler.go
+index 5dbd31554..10fa1828f 100644
+--- a/backend/internal/handler/openai_gateway_handler.go
++++ b/backend/internal/handler/openai_gateway_handler.go
+@@ -3032,11 +3032,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
+ 	var oauth429FailoverState service.OpenAIOAuth429FailoverState
+ 	wsAttemptMessage := append([]byte(nil), firstMessage...)
+ 	waitForWSSameAccountRetry := func(account *service.Account, failoverErr *service.UpstreamFailoverError) bool {
+-		if account == nil || failoverErr == nil || failoverErr.StatusCode != http.StatusTooManyRequests || failoverErr.SameAccountRetryDeadline.IsZero() {
+-			return false
+-		}
+-		retryLimit := effectiveSameAccountRetryLimit(failoverErr, account)
+-		if !sameAccountRetryAllowed(failoverErr, sameAccountRetryCount[account.ID], retryLimit) {
++		if account == nil || !wsSameAccountRetryAllowed(account, failoverErr, sameAccountRetryCount[account.ID]) {
+ 			return false
+ 		}
+ 		sameAccountRetryCount[account.ID]++
+diff --git a/backend/internal/service/openai_capacity_shed_test.go b/backend/internal/service/openai_capacity_shed_test.go
+index 358673ffe..9b3db1b05 100644
+--- a/backend/internal/service/openai_capacity_shed_test.go
++++ b/backend/internal/service/openai_capacity_shed_test.go
+@@ -732,10 +732,11 @@ func TestOpenAIStreamBareErrorAfterOutputIsRecorded(t *testing.T) {
+ // 依赖其原码解析重试延时）必须原样保留。
+ func TestSanitizeOpenAICapacityShedErrorCodeForClient(t *testing.T) {
+ 	cases := []struct {
+-		name        string
+-		payload     string
+-		wantChanged bool
+-		wantContain string
++		name           string
++		payload        string
++		wantChanged    bool
++		wantContain    string
++		wantNotContain []string
+ 	}{
+ 		{
+ 			name:        "failed事件嵌套code改写",
+@@ -762,10 +763,25 @@ func TestSanitizeOpenAICapacityShedErrorCodeForClient(t *testing.T) {
+ 			wantContain: `"code":"server_error"`,
+ 		},
+ 		{
+-			name:        "rate_limit不改写",
+-			payload:     `{"type":"response.failed","response":{"error":{"code":"rate_limit_exceeded","message":"try again in 3s"}}}`,
+-			wantChanged: false,
+-			wantContain: `"code":"rate_limit_exceeded"`,
++			name:           "剥离error帧headers中的retry-after并清理空headers",
++			payload:        `{"type":"error","error":{"code":"server_is_overloaded","headers":{"retry-after":"326","retry-after-ms":"326000"},"message":"Our servers are currently overloaded. Please try again later.","type":"service_unavailable_error"},"sequence_number":3}`,
++			wantChanged:    true,
++			wantContain:    `"code":"server_error"`,
++			wantNotContain: []string{`"retry-after"`, `"retry-after-ms"`, `"headers"`},
++		},
++		{
++			name:           "上游中转已改写为server_error时仍剥离retry-after与直接重试延时字段",
++			payload:        `{"type":"error","error":{"code":"server_error","headers":{"retry-after":"326","retry-after-ms":"326000","x-request-id":"req_123"},"retry_after":326,"resets_in_seconds":326,"message":"Our servers are currently overloaded. Please try again later.","type":"service_unavailable_error"},"sequence_number":3}`,
++			wantChanged:    true,
++			wantContain:    `"x-request-id":"req_123"`,
++			wantNotContain: []string{`"retry-after"`, `"retry-after-ms"`, `"retry_after"`, `"resets_in_seconds"`},
++		},
++		{
++			name:           "rate_limit保留原码与retry-after",
++			payload:        `{"type":"response.failed","response":{"error":{"code":"rate_limit_exceeded","headers":{"retry-after":"30"},"resets_in_seconds":30,"message":"try again in 30s"}}}`,
++			wantChanged:    false,
++			wantContain:    `"retry-after":"30"`,
++			wantNotContain: nil,
+ 		},
+ 		{
+ 			name:        "普通server_error不改写",
+@@ -789,6 +805,9 @@ func TestSanitizeOpenAICapacityShedErrorCodeForClient(t *testing.T) {
+ 				require.NotContains(t, string(out), "server_is_overloaded")
+ 				require.NotContains(t, string(out), "slow_down")
+ 			}
++			for _, forbidden := range tc.wantNotContain {
++				require.NotContains(t, string(out), forbidden)
++			}
+ 		})
+ 	}
+ }
+diff --git a/backend/internal/service/openai_gateway_passthrough.go b/backend/internal/service/openai_gateway_passthrough.go
+index ca29a68c6..2fb932169 100644
+--- a/backend/internal/service/openai_gateway_passthrough.go
++++ b/backend/internal/service/openai_gateway_passthrough.go
+@@ -1545,14 +1545,37 @@ func logOpenAICapacityFailoverSuppressed(
+ // 客户端内置的退避重试。
+ const openAICapacityShedRetryableClientCode = "server_error"
+ 
++// openAICapacityShedRetryDelayFieldNames 是容量降载事件转发给客户端前需要剥离的
++// 重试延时字段。OpenAI 上游在容量降载事件中常附带 error.headers.retry-after /
++// retry-after-ms（例如 326s），客户端（如 Codex CLI）一旦解析到这些字段就会用上游
++// 给出的数分钟等待覆盖客户端内置的毫秒级指数退避，导致客户端长时间挂起在
++// Reconnecting 状态。rate_limit_exceeded 不经过本函数，其配额重置时间不受影响。
++var openAICapacityShedRetryDelayFieldNames = []string{
++	"retry_after",
++	"retry_after_ms",
++	"resets_at",
++	"resets_in_seconds",
++}
++
++func isOpenAICapacityShedRetryAfterHeaderKey(key string) bool {
++	switch strings.ToLower(strings.TrimSpace(key)) {
++	case "retry-after", "retry-after-ms", "retry_after", "retry_after_ms":
++		return true
++	default:
++		return false
++	}
++}
++
+ // sanitizeOpenAICapacityShedErrorCodeForClient 把即将写给下游客户端的
+-// error / response.failed 事件中的容量降载错误码改写为客户端可重试的错误码。
++// error / response.failed 事件中的容量降载错误码改写为客户端可重试的错误码，
++// 并剥离上游附带的 retry-after 重试延时字段。
+ // 走到转发这一步说明网关侧 failover 已不可用（流中途）或已用尽；保留原始降载码
+-// 只会让客户端就地终止会话。错误消息原样保留；监控与账号状态判定都基于改写前
++// 只会让客户端就地终止会话，而保留数分钟级的 retry-after 则会让客户端跳过内置的
++// 毫秒级退避、长时间卡在重连倒计时。错误消息原样保留；监控与账号状态判定都基于改写前
+ // 的原始 payload，不受影响。rate_limit 等其他错误码一律不动（客户端依赖
+ // rate_limit_exceeded 原码解析重试延时）。
+ func sanitizeOpenAICapacityShedErrorCodeForClient(payload []byte) ([]byte, bool) {
+-	if len(payload) == 0 || !gjson.ValidBytes(payload) || !isOpenAIUpstreamCapacityShedEvent(payload) {
++	if len(payload) == 0 || !bytes.Contains(payload, []byte(`"error"`)) || !gjson.ValidBytes(payload) || !isOpenAIUpstreamCapacityShedEvent(payload) {
+ 		return payload, false
+ 	}
+ 	updated := payload
+@@ -1563,15 +1586,61 @@ func sanitizeOpenAICapacityShedErrorCodeForClient(payload []byte) ([]byte, bool)
+ 			continue
+ 		}
+ 		code := strings.ToLower(strings.TrimSpace(gjson.GetBytes(updated, path).String()))
+-		if code != "" && code != "server_is_overloaded" && code != "slow_down" {
++		if code != "" && code != "server_is_overloaded" && code != "slow_down" && code != openAICapacityShedRetryableClientCode {
+ 			continue
+ 		}
+-		next, err := sjson.SetBytes(updated, path, openAICapacityShedRetryableClientCode)
+-		if err != nil {
+-			return payload, false
++		if code != openAICapacityShedRetryableClientCode {
++			next, err := sjson.SetBytes(updated, path, openAICapacityShedRetryableClientCode)
++			if err != nil {
++				return payload, false
++			}
++			updated = next
++			changed = true
++		}
++		headersPath := parent + ".headers"
++		if headersResult := gjson.GetBytes(updated, headersPath); headersResult.IsObject() {
++			var removeKeys []string
++			remainingKeys := 0
++			headersResult.ForEach(func(k, _ gjson.Result) bool {
++				key := k.String()
++				if isOpenAICapacityShedRetryAfterHeaderKey(key) {
++					removeKeys = append(removeKeys, key)
++				} else {
++					remainingKeys++
++				}
++				return true
++			})
++			if len(removeKeys) > 0 {
++				if remainingKeys == 0 {
++					next, err := sjson.DeleteBytes(updated, headersPath)
++					if err != nil {
++						return payload, false
++					}
++					updated = next
++				} else {
++					for _, key := range removeKeys {
++						next, err := sjson.DeleteBytes(updated, headersPath+"."+key)
++						if err != nil {
++							return payload, false
++						}
++						updated = next
++					}
++				}
++				changed = true
++			}
++		}
++		for _, field := range openAICapacityShedRetryDelayFieldNames {
++			fieldPath := parent + "." + field
++			if !gjson.GetBytes(updated, fieldPath).Exists() {
++				continue
++			}
++			next, err := sjson.DeleteBytes(updated, fieldPath)
++			if err != nil {
++				return payload, false
++			}
++			updated = next
++			changed = true
+ 		}
+-		updated = next
+-		changed = true
+ 	}
+ 	return updated, changed
+ }
+diff --git a/backend/internal/service/openai_ws_v2_passthrough_adapter.go b/backend/internal/service/openai_ws_v2_passthrough_adapter.go
+index 1cffe0a6d..16bcff6b5 100644
+--- a/backend/internal/service/openai_ws_v2_passthrough_adapter.go
++++ b/backend/internal/service/openai_ws_v2_passthrough_adapter.go
+@@ -660,6 +660,9 @@ func (c *openAIWSClientFrameConn) WriteFrame(ctx context.Context, msgType coderw
+ 		if c.rewriteModelsETag != nil {
+ 			payload = c.rewriteModelsETag(payload)
+ 		}
++		if rewritten, changed := sanitizeOpenAICapacityShedErrorCodeForClient(payload); changed {
++			payload = rewritten
++		}
+ 	}
+ 	return c.conn.Write(ctx, msgType, payload)
+ }
+diff --git a/backend/internal/service/openai_ws_v2_passthrough_lifecycle_test.go b/backend/internal/service/openai_ws_v2_passthrough_lifecycle_test.go
+index 24afbeda0..ecc0d62e2 100644
+--- a/backend/internal/service/openai_ws_v2_passthrough_lifecycle_test.go
++++ b/backend/internal/service/openai_ws_v2_passthrough_lifecycle_test.go
+@@ -902,3 +902,35 @@ func TestPassthroughLifecycle_SecondTurnTimeoutIsNotFailoverSafe(t *testing.T) {
+ 		t.Fatal("second turn first semantic output was left unbounded")
+ 	}
+ }
++
++func TestPassthroughLifecycle_CapacityShedSanitizesErrorCodeAndStripsRetryAfter(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++	controlCtx, cancelControl := context.WithCancelCause(context.Background())
++	defer cancelControl(context.Canceled)
++	upstream := newStagedPassthroughConn()
++	upstream.Send(`{"type":"response.created","response":{"id":"resp_overload","model":"gpt-5.1"}}`)
++	upstream.Send(`{"type":"error","error":{"code":"server_is_overloaded","headers":{"retry-after":"326","retry-after-ms":"326000"},"message":"Our servers are currently overloaded. Please try again later.","type":"service_unavailable_error"},"sequence_number":3}`)
++	upstream.Send(`{"type":"response.failed","response":{"id":"resp_overload","model":"gpt-5.1","status":"failed","error":{"code":"server_is_overloaded","headers":{"retry-after":"326","retry-after-ms":"326000"},"message":"Our servers are currently overloaded. Please try again later."}},"sequence_number":4}`)
++	server, _ := startPassthroughLifecycleServer(t, controlCtx, newPassthroughLifecycleService(passthroughLifecycleConfig(), upstream), passthroughLifecycleAccount())
++	defer server.Close()
++	clientConn := dialPassthroughLifecycleClient(t, server)
++	defer func() { _ = clientConn.CloseNow() }()
++
++	created, err := readPassthroughLifecycleFrame(t, clientConn, 3*time.Second)
++	require.NoError(t, err)
++	require.Equal(t, "response.created", gjson.GetBytes(created, "type").String())
++
++	errFrame, err := readPassthroughLifecycleFrame(t, clientConn, 3*time.Second)
++	require.NoError(t, err)
++	require.Equal(t, "error", gjson.GetBytes(errFrame, "type").String())
++	require.Equal(t, "server_error", gjson.GetBytes(errFrame, "error.code").String())
++	require.False(t, gjson.GetBytes(errFrame, "error.headers").Exists())
++	require.NotContains(t, string(errFrame), "retry-after")
++
++	failedFrame, err := readPassthroughLifecycleFrame(t, clientConn, 3*time.Second)
++	require.NoError(t, err)
++	require.Equal(t, "response.failed", gjson.GetBytes(failedFrame, "type").String())
++	require.Equal(t, "server_error", gjson.GetBytes(failedFrame, "response.error.code").String())
++	require.False(t, gjson.GetBytes(failedFrame, "response.error.headers").Exists())
++	require.NotContains(t, string(failedFrame), "retry-after")
++}

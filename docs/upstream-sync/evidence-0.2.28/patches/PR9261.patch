@@ -1,0 +1,451 @@
+diff --git a/backend/internal/config/config.go b/backend/internal/config/config.go
+index d97b47537..83e6386d2 100644
+--- a/backend/internal/config/config.go
++++ b/backend/internal/config/config.go
+@@ -1225,6 +1225,10 @@ type GatewayConfig struct {
+ 	// ModelsListCacheTTLSeconds: /v1/models 模型列表短缓存 TTL（秒）
+ 	ModelsListCacheTTLSeconds int `mapstructure:"models_list_cache_ttl_seconds"`
+ 
++	// UpstreamGzipRequestHosts: 需要 gzip 压缩上游请求体的主机名白名单（默认空=关闭）。
++	// 仅对可重放的 application/json 请求体生效；用于只接受 gzip 编码的上游（如 opencode.ai）。
++	UpstreamGzipRequestHosts []string `mapstructure:"upstream_gzip_request_hosts"`
++
+ 	// UserMessageQueue: 用户消息串行队列配置
+ 	// 对 role:"user" 的真实用户消息实施账号级串行化 + RPM 自适应延迟
+ 	UserMessageQueue UserMessageQueueConfig `mapstructure:"user_message_queue"`
+@@ -1949,6 +1953,17 @@ func load(allowMissingJWTSecret bool) (*Config, error) {
+ 		return nil, fmt.Errorf("bind ENABLE_SERVER_TIMING: %w", err)
+ 	}
+ 
++	// []string 无法被 mapstructure 从环境变量字符串直接反序列化，这里显式解析逗号分隔的主机白名单。
++	if raw, ok := os.LookupEnv("GATEWAY_UPSTREAM_GZIP_REQUEST_HOSTS"); ok {
++		hosts := make([]string, 0, 4)
++		for _, host := range strings.Split(raw, ",") {
++			if host = strings.TrimSpace(host); host != "" {
++				hosts = append(hosts, host)
++			}
++		}
++		viper.Set("gateway.upstream_gzip_request_hosts", hosts)
++	}
++
+ 	// 默认值
+ 	setDefaults()
+ 
+@@ -2538,6 +2553,7 @@ func setDefaults() {
+ 	viper.SetDefault("idempotency.cleanup_batch_size", 500)
+ 
+ 	// Gateway
++	viper.SetDefault("gateway.upstream_gzip_request_hosts", []string{})
+ 	viper.SetDefault("gateway.response_header_timeout", 600) // 600秒(10分钟)等待上游响应头，LLM高负载时可能排队较久
+ 	viper.SetDefault("gateway.openai_response_header_timeout", 0)
+ 	viper.SetDefault("gateway.disable_openai_transport_error_cooldown", false)
+diff --git a/backend/internal/repository/http_upstream.go b/backend/internal/repository/http_upstream.go
+index af965e15a..480f04567 100644
+--- a/backend/internal/repository/http_upstream.go
++++ b/backend/internal/repository/http_upstream.go
+@@ -215,8 +215,9 @@ func (s *httpUpstreamService) Do(req *http.Request, proxyURL string, accountID i
+ 		return nil, err
+ 	}
+ 
+-	// 执行请求
++	// 执行请求（按配置对上游 JSON 请求体做 gzip 压缩）
+ 	client := s.httpClientForUpstreamRequest(entry.client, req)
++	client = s.httpClientWithGzip(client)
+ 	client = httpClientWithGrokAccessDeniedFallback(client)
+ 	resp, err := doUpstreamRequest(client, req, s.upstreamDrainTimeout())
+ 	if err != nil {
+@@ -278,6 +279,7 @@ func (s *httpUpstreamService) DoWithTLS(req *http.Request, proxyURL string, acco
+ 	}
+ 
+ 	client := s.httpClientForUpstreamRequest(entry.client, req)
++	client = s.httpClientWithGzip(client)
+ 	client = httpClientWithGrokAccessDeniedFallback(client)
+ 	resp, err := doUpstreamRequest(client, req, s.upstreamDrainTimeout())
+ 	if err != nil {
+diff --git a/backend/internal/repository/http_upstream_gzip_request.go b/backend/internal/repository/http_upstream_gzip_request.go
+new file mode 100644
+index 000000000..536ddec35
+--- /dev/null
++++ b/backend/internal/repository/http_upstream_gzip_request.go
+@@ -0,0 +1,184 @@
++package repository
++
++import (
++	"bytes"
++	"compress/gzip"
++	"io"
++	"log/slog"
++	"mime"
++	"net/http"
++	"strings"
++)
++
++const (
++	upstreamGzipMinBodyBytes = 16 << 10
++	upstreamGzipMaxBodyBytes = 64 << 20
++	upstreamGzipConcurrency  = 4
++)
++
++// upstreamGzipSlots bounds temporary copies and encoder work. If all slots are
++// busy the request is forwarded uncompressed instead of adding latency.
++var upstreamGzipSlots = make(chan struct{}, upstreamGzipConcurrency)
++
++// upstreamRequestGzipTransport compresses eligible JSON request bodies right
++// before they are written to the wire. Compressing at the transport boundary
++// keeps redirects and provider fallbacks on the original replayable body.
++type upstreamRequestGzipTransport struct {
++	base     http.RoundTripper
++	upstream *httpUpstreamService
++}
++
++func (t *upstreamRequestGzipTransport) RoundTrip(req *http.Request) (*http.Response, error) {
++	return t.base.RoundTrip(t.upstream.gzipUpstreamRequestBody(req))
++}
++
++// httpClientWithGzip wraps client with a gzip request-body transport when the
++// host allowlist is configured. The transport and its connection pool are
++// shared with the original client.
++func (s *httpUpstreamService) httpClientWithGzip(client *http.Client) *http.Client {
++	if client == nil || s.cfg == nil || len(s.cfg.Gateway.UpstreamGzipRequestHosts) == 0 {
++		return client
++	}
++	if _, ok := client.Transport.(*upstreamRequestGzipTransport); ok {
++		return client
++	}
++	clone := *client
++	base := client.Transport
++	if base == nil {
++		base = http.DefaultTransport
++	}
++	clone.Transport = &upstreamRequestGzipTransport{base: base, upstream: s}
++	return &clone
++}
++
++// gzipUpstreamRequestBody returns req unchanged unless it is a replayable JSON
++// body addressed to an allowlisted host and gzip saves at least 10% of the
++// bytes. The original body is never consumed on a skip.
++func (s *httpUpstreamService) gzipUpstreamRequestBody(req *http.Request) *http.Request {
++	if req == nil || req.URL == nil || req.Body == nil || req.GetBody == nil {
++		return req
++	}
++	if req.ContentLength < upstreamGzipMinBodyBytes || req.ContentLength > upstreamGzipMaxBodyBytes {
++		return req
++	}
++	if !upstreamGzipHostAllowed(req.URL.Hostname(), s.cfg.Gateway.UpstreamGzipRequestHosts) {
++		return req
++	}
++	if !compressibleUpstreamJSON(req.Header) {
++		return req
++	}
++
++	select {
++	case upstreamGzipSlots <- struct{}{}:
++	default:
++		return req
++	}
++	defer func() { <-upstreamGzipSlots }()
++
++	body, err := req.GetBody()
++	if err != nil {
++		return req
++	}
++	// Read one extra byte to detect a stale ContentLength without buffering an
++	// unbounded reader.
++	raw, err := io.ReadAll(io.LimitReader(body, req.ContentLength+1))
++	_ = body.Close()
++	if err != nil || int64(len(raw)) != req.ContentLength {
++		return req
++	}
++
++	var buf bytes.Buffer
++	zw, err := gzip.NewWriterLevel(&buf, gzip.BestSpeed)
++	if err != nil {
++		return req
++	}
++	if _, err = zw.Write(raw); err != nil {
++		return req
++	}
++	if err = zw.Close(); err != nil {
++		return req
++	}
++	if buf.Len() >= len(raw)*9/10 {
++		return req // not worth the CPU: forward the original JSON
++	}
++
++	out := req.Clone(req.Context())
++	// Some forwarding paths preserve the caller's header casing in the map.
++	for key := range out.Header {
++		if strings.EqualFold(key, "Content-Length") || strings.EqualFold(key, "Content-Encoding") {
++			delete(out.Header, key)
++		}
++	}
++	out.Header.Set("Content-Encoding", "gzip")
++	out.ContentLength = int64(buf.Len())
++	out.GetBody = func() (io.ReadCloser, error) {
++		return io.NopCloser(bytes.NewReader(buf.Bytes())), nil
++	}
++	out.Body = io.NopCloser(bytes.NewReader(buf.Bytes()))
++	_ = req.Body.Close() // the HTTP client will own and close the replacement
++
++	slog.Info("upstream_request_gzip_compressed",
++		"host", req.URL.Host,
++		"raw_bytes", len(raw),
++		"wire_bytes", buf.Len(),
++	)
++	return out
++}
++
++// upstreamGzipHostAllowed matches exact hostnames and "*.example.com" wildcards.
++func upstreamGzipHostAllowed(host string, patterns []string) bool {
++	host = strings.ToLower(strings.TrimSpace(host))
++	if host == "" {
++		return false
++	}
++	for _, pattern := range patterns {
++		pattern = strings.ToLower(strings.TrimSpace(pattern))
++		if pattern == "" {
++			continue
++		}
++		if strings.HasPrefix(pattern, "*.") {
++			if strings.HasSuffix(host, pattern[1:]) {
++				return true
++			}
++			continue
++		}
++		if host == pattern {
++			return true
++		}
++	}
++	return false
++}
++
++// compressibleUpstreamJSON rejects bodies whose bytes are already encoded,
++// signed, or not JSON.
++func compressibleUpstreamJSON(headers http.Header) bool {
++	var isJSON bool
++	for name, values := range headers {
++		switch strings.ToLower(name) {
++		case "content-type":
++			if len(values) != 1 || isJSON {
++				return false
++			}
++			mediaType, _, err := mime.ParseMediaType(values[0])
++			isJSON = err == nil && (mediaType == "application/json" || strings.HasSuffix(mediaType, "+json"))
++			if !isJSON {
++				return false
++			}
++		case "content-encoding":
++			for _, value := range values {
++				if value != "" && !strings.EqualFold(strings.TrimSpace(value), "identity") {
++					return false
++				}
++			}
++		case "content-md5", "digest", "content-digest", "signature", "signature-input", "x-amz-content-sha256":
++			return false // preserve the bytes used for an integrity check or signature
++		case "authorization":
++			for _, value := range values {
++				if strings.HasPrefix(value, "AWS4-") {
++					return false
++				}
++			}
++		}
++	}
++	return isJSON
++}
+diff --git a/backend/internal/repository/http_upstream_gzip_request_test.go b/backend/internal/repository/http_upstream_gzip_request_test.go
+new file mode 100644
+index 000000000..f789c492b
+--- /dev/null
++++ b/backend/internal/repository/http_upstream_gzip_request_test.go
+@@ -0,0 +1,175 @@
++package repository
++
++import (
++	"compress/gzip"
++	"crypto/rand"
++	"io"
++	"net/http"
++	"strings"
++	"testing"
++
++	"github.com/Wei-Shaw/sub2api/internal/config"
++)
++
++func newGzipTestService(hosts ...string) *httpUpstreamService {
++	return &httpUpstreamService{cfg: &config.Config{Gateway: config.GatewayConfig{UpstreamGzipRequestHosts: hosts}}}
++}
++
++func newGzipJSONRequest(t *testing.T, host, body string) *http.Request {
++	t.Helper()
++	req, err := http.NewRequest(http.MethodPost, "https://"+host+"/v1/chat/completions", strings.NewReader(body))
++	if err != nil {
++		t.Fatal(err)
++	}
++	req.Header.Set("Content-Type", "application/json")
++	return req
++}
++
++func gzipRepeatableJSON() string {
++	return `{"model":"glm-5.3","messages":[` +
++		strings.Repeat(`{"role":"user","content":"the quick brown fox jumps over the lazy dog"},`, 800) +
++		`{"role":"user","content":"end"}]}`
++}
++
++func gunzipTestBody(t *testing.T, rc io.ReadCloser) string {
++	t.Helper()
++	defer func() { _ = rc.Close() }()
++	gz, err := gzip.NewReader(rc)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer func() { _ = gz.Close() }()
++	decoded, err := io.ReadAll(gz)
++	if err != nil {
++		t.Fatal(err)
++	}
++	return string(decoded)
++}
++
++func TestGzipUpstreamRequestBodyCompresses(t *testing.T) {
++	svc := newGzipTestService("opencode.ai")
++	body := gzipRepeatableJSON()
++	req := newGzipJSONRequest(t, "opencode.ai", body)
++
++	out := svc.gzipUpstreamRequestBody(req)
++	if out == req {
++		t.Fatal("expected the request to be compressed")
++	}
++	if got := out.Header.Get("Content-Encoding"); got != "gzip" {
++		t.Fatalf("Content-Encoding = %q, want gzip", got)
++	}
++	if out.ContentLength <= 0 || out.ContentLength >= req.ContentLength {
++		t.Fatalf("ContentLength = %d, want smaller than %d", out.ContentLength, req.ContentLength)
++	}
++	if got := gunzipTestBody(t, out.Body); got != body {
++		t.Fatal("decoded body does not match the original")
++	}
++
++	replay, err := out.GetBody()
++	if err != nil {
++		t.Fatal(err)
++	}
++	if got := gunzipTestBody(t, replay); got != body {
++		t.Fatal("GetBody does not replay the original JSON")
++	}
++}
++
++func TestGzipUpstreamRequestBodySkips(t *testing.T) {
++	bigBody := gzipRepeatableJSON()
++	tests := []struct {
++		name string
++		req  func(t *testing.T) *http.Request
++		svc  *httpUpstreamService
++	}{
++		{
++			name: "small body",
++			svc:  newGzipTestService("opencode.ai"),
++			req: func(t *testing.T) *http.Request {
++				return newGzipJSONRequest(t, "opencode.ai", `{"a":1}`)
++			},
++		},
++		{
++			name: "host not allowlisted",
++			svc:  newGzipTestService("example.com"),
++			req: func(t *testing.T) *http.Request {
++				return newGzipJSONRequest(t, "opencode.ai", bigBody)
++			},
++		},
++		{
++			name: "non json content type",
++			svc:  newGzipTestService("opencode.ai"),
++			req: func(t *testing.T) *http.Request {
++				req := newGzipJSONRequest(t, "opencode.ai", bigBody)
++				req.Header.Set("Content-Type", "text/plain")
++				return req
++			},
++		},
++		{
++			name: "already encoded",
++			svc:  newGzipTestService("opencode.ai"),
++			req: func(t *testing.T) *http.Request {
++				req := newGzipJSONRequest(t, "opencode.ai", bigBody)
++				req.Header.Set("Content-Encoding", "br")
++				return req
++			},
++		},
++		{
++			name: "signed body",
++			svc:  newGzipTestService("opencode.ai"),
++			req: func(t *testing.T) *http.Request {
++				req := newGzipJSONRequest(t, "opencode.ai", bigBody)
++				req.Header.Set("Digest", "sha-256=:abc:")
++				return req
++			},
++		},
++		{
++			name: "incompressible",
++			svc:  newGzipTestService("opencode.ai"),
++			req: func(t *testing.T) *http.Request {
++				raw := make([]byte, 64<<10)
++				if _, err := rand.Read(raw); err != nil {
++					t.Fatal(err)
++				}
++				return newGzipJSONRequest(t, "opencode.ai", string(raw))
++			},
++		},
++		{
++			name: "stale content length",
++			svc:  newGzipTestService("opencode.ai"),
++			req: func(t *testing.T) *http.Request {
++				req := newGzipJSONRequest(t, "opencode.ai", bigBody)
++				req.ContentLength = int64(len(bigBody)) - 10
++				return req
++			},
++		},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			req := tt.req(t)
++			if out := tt.svc.gzipUpstreamRequestBody(req); out != req {
++				t.Fatalf("%s: request should not be compressed", tt.name)
++			}
++		})
++	}
++}
++
++func TestUpstreamGzipHostAllowed(t *testing.T) {
++	patterns := []string{"opencode.ai", " *.Example.com ", "*.opencode.ai"}
++	tests := []struct {
++		host string
++		want bool
++	}{
++		{"opencode.ai", true},
++		{"OpenCode.AI", true},
++		{"api.opencode.ai", true},
++		{"example.com", false}, // wildcard requires a subdomain
++		{"sub.example.com", true},
++		{"badexample.com", false},
++		{"other.ai", false},
++	}
++	for _, tt := range tests {
++		if got := upstreamGzipHostAllowed(tt.host, patterns); got != tt.want {
++			t.Errorf("upstreamGzipHostAllowed(%q) = %v, want %v", tt.host, got, tt.want)
++		}
++	}
++}
+diff --git a/deploy/config.example.yaml b/deploy/config.example.yaml
+index f669e3c62..e46015015 100644
+--- a/deploy/config.example.yaml
++++ b/deploy/config.example.yaml
+@@ -239,6 +239,11 @@ gateway:
+   # Timeout for waiting upstream response headers (seconds)
+   # 等待上游响应头超时时间（秒）
+   response_header_timeout: 600
++  # Upstream hosts whose replayable JSON request bodies are gzip-compressed.
++  # Empty disables the feature. Exact hosts and "*.example.com" wildcards are supported.
++  # 需要 gzip 压缩上游 JSON 请求体的主机白名单（空=关闭）。
++  # 支持精确主机名和 "*.example.com" 通配。
++  upstream_gzip_request_hosts: []
+   # OpenAI/Codex upstream response header timeout (seconds, 0=disabled)
+   # OpenAI/Codex 等待上游响应头超时时间（秒，0=禁用本地响应头超时）
+   openai_response_header_timeout: 0

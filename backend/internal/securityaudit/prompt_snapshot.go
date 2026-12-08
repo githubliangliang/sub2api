@@ -46,9 +46,11 @@ func extractPromptSnapshot(req Request, latestTurnOnly bool) (PromptSnapshot, er
 		return PromptSnapshot{}, errors.New("prompt audit request JSON is invalid")
 	}
 	extracted := extractProtocolSegments(strings.Clone(req.Protocol), document)
-	segments := normalizeSegmentsLatestUserFirst(extracted)
+	var segments []string
 	if latestTurnOnly {
 		segments = blockingSegmentsLatestUserAndPreviousOutput(extracted)
+	} else {
+		segments = normalizeSegmentsLatestUserFirst(extracted)
 	}
 	if len(segments) == 0 {
 		return PromptSnapshot{}, ErrNoPromptText
@@ -497,8 +499,13 @@ func blockingSegmentsLatestUserAndPreviousOutput(values []promptSegment) []strin
 
 func normalizedPromptSegments(values []promptSegment) []promptSegment {
 	normalized := make([]promptSegment, 0, len(values))
+	budget := inlineImageAuditBudget{
+		bytesLeft:      promptInlineImageMaxBytes,
+		pixelsLeft:     promptInlineImageMaxPixels,
+		candidatesLeft: promptInlineImageMaxCandidates,
+	}
 	for _, value := range values {
-		value.text = strings.TrimSpace(value.text)
+		value.text = budget.sanitize(strings.TrimSpace(value.text))
 		if value.text != "" {
 			normalized = append(normalized, value)
 		}

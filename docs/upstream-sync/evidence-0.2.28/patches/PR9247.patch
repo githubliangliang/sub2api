@@ -1,0 +1,350 @@
+diff --git a/backend/internal/repository/user_repo.go b/backend/internal/repository/user_repo.go
+index 68e4ccbc3..179f8c968 100644
+--- a/backend/internal/repository/user_repo.go
++++ b/backend/internal/repository/user_repo.go
+@@ -21,6 +21,7 @@ import (
+ 	"github.com/Wei-Shaw/sub2api/ent/userallowedgroup"
+ 	"github.com/Wei-Shaw/sub2api/ent/usersubscription"
+ 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
++	"github.com/Wei-Shaw/sub2api/internal/pkg/timezone"
+ 	"github.com/Wei-Shaw/sub2api/internal/service"
+ 	"github.com/lib/pq"
+ 
+@@ -665,6 +666,9 @@ func userListOrder(params pagination.PaginationParams) []func(*entsql.Selector)
+ 	if sortBy == "last_used_at" {
+ 		return userLastUsedAtOrder(sortOrder)
+ 	}
++	if platform, metric, ok := parseUserUsageSort(sortBy); ok {
++		return userUsageOrder(platform, metric, sortOrder, time.Now())
++	}
+ 
+ 	var field string
+ 	defaultField := true
+@@ -723,6 +727,61 @@ func userListOrder(params pagination.PaginationParams) []func(*entsql.Selector)
+ 	return []func(*entsql.Selector){dbent.Desc(field), dbent.Desc(dbuser.FieldID)}
+ }
+ 
++// Only known usage columns may select an aggregate; arbitrary sort keys retain
++// the existing ID fallback. "total" matches the displayed rolling 30-day cost.
++func parseUserUsageSort(key string) (platform, metric string, ok bool) {
++	for _, period := range []string{"today", "total"} {
++		column, found := strings.CutSuffix(key, "_"+period)
++		if !found {
++			continue
++		}
++		switch column {
++		case "usage":
++			return "", period, true
++		case "usage_anthropic", "usage_openai", "usage_gemini", "usage_antigravity":
++			return strings.TrimPrefix(column, "usage_"), period, true
++		}
++	}
++	return "", "", false
++}
++
++func userUsageOrder(platform, metric, sortOrder string, now time.Time) []func(*entsql.Selector) {
++	return []func(*entsql.Selector){func(s *entsql.Selector) {
++		ul := entsql.Table("usage_logs").As("ul")
++		usage := entsql.Select(ul.C("user_id")).
++			AppendSelectExpr(entsql.Expr("SUM(ul.actual_cost) AS cost")).
++			From(ul).
++			Where(entsql.ExprP(usageLogSuccessFilterUL)).
++			GroupBy(ul.C("user_id"))
++		// Keep the same time boundaries and platform attribution as
++		// GetBatchUserUsageStats, which supplies the values shown in the table.
++		if metric == "today" {
++			usage.Where(entsql.GTE(ul.C("created_at"), timezone.Today()))
++		} else {
++			usage.Where(entsql.GTE(ul.C("created_at"), now.AddDate(0, 0, -30))).
++				Where(entsql.LT(ul.C("created_at"), now))
++		}
++		if platform != "" {
++			g, a := entsql.Table("groups").As("g"), entsql.Table("accounts").As("a")
++			usage.LeftJoin(g).On(g.C("id"), ul.C("group_id")).
++				LeftJoin(a).On(a.C("id"), ul.C("account_id")).
++				Where(entsql.P(func(b *entsql.Builder) {
++					b.WriteString(usageLogEffectivePlatformExpr + " = ").Arg(platform)
++				}))
++		}
++		usage.As("user_usage_sort")
++		s.LeftJoin(usage).On(s.C(dbuser.FieldID), usage.C("user_id"))
++		direction := "DESC"
++		if sortOrder == pagination.SortOrderAsc {
++			direction = "ASC"
++		}
++		// Aggregate before LIMIT/OFFSET, retaining zero-usage users and using
++		// a unique tie-breaker so equal costs cannot shuffle across pages.
++		s.OrderExpr(entsql.Expr("COALESCE(" + usage.C("cost") + ", 0) " + direction))
++		s.OrderExpr(entsql.Expr(s.C(dbuser.FieldID) + " " + direction))
++	}}
++}
++
+ func (r *userRepository) GetLatestUsedAtByUserIDs(ctx context.Context, userIDs []int64) (map[int64]*time.Time, error) {
+ 	result := make(map[int64]*time.Time, len(userIDs))
+ 	if len(userIDs) == 0 {
+diff --git a/backend/internal/repository/user_repo_sort_integration_test.go b/backend/internal/repository/user_repo_sort_integration_test.go
+index ea97bbbd4..2fadd33db 100644
+--- a/backend/internal/repository/user_repo_sort_integration_test.go
++++ b/backend/internal/repository/user_repo_sort_integration_test.go
+@@ -207,3 +207,60 @@ func (s *UserRepoSuite) TestListWithFilters_SortByLastUsedAtDesc_UsesUsageLogsNo
+ }
+ 
+ func TestUserRepoSortSuiteSmoke(_ *testing.T) {}
++
++func (s *UserRepoSuite) TestListWithFilters_UsageSortBeforePagination() {
++	now := time.Now()
++	low := s.mustCreateUser(&service.User{Email: "usage-sort-low@example.com"})
++	high := s.mustCreateUser(&service.User{Email: "usage-sort-high@example.com"})
++	tie1 := s.mustCreateUser(&service.User{Email: "usage-sort-tie1@example.com"})
++	tie2 := s.mustCreateUser(&service.User{Email: "usage-sort-tie2@example.com"})
++	zero := s.mustCreateUser(&service.User{Email: "usage-sort-zero@example.com"})
++	excluded := s.mustCreateUser(&service.User{Email: "usage-sort-disabled@example.com", Status: service.StatusDisabled})
++	other := s.mustCreateUser(&service.User{Email: "unmatched@example.com"})
++	for _, entry := range []struct {
++		id   int64
++		cost float64
++	}{{low.ID, 1}, {high.ID, 9}, {tie1.ID, 4}, {tie2.ID, 4}, {excluded.ID, 100}, {other.ID, 200}} {
++		s.mustInsertUsageLog(entry.id, now)
++		_, err := integrationDB.ExecContext(s.ctx, "UPDATE usage_logs SET actual_cost = $1 WHERE user_id = $2", entry.cost, entry.id)
++		s.Require().NoError(err)
++	}
++	// Account fallback applies when no group is recorded.
++	_, err := integrationDB.ExecContext(s.ctx, "UPDATE accounts SET platform = 'openai' WHERE id IN (SELECT account_id FROM usage_logs)")
++	s.Require().NoError(err)
++	// A prior-day cost affects only the rolling period, and an expired cost
++	// must not affect either ordering. Zero-cost rows remain zero usage.
++	s.mustInsertUsageLog(low.ID, now.AddDate(0, 0, -2))
++	_, err = integrationDB.ExecContext(s.ctx, "UPDATE usage_logs SET actual_cost = 20 WHERE user_id = $1 AND created_at < $2", low.ID, now.AddDate(0, 0, -1))
++	s.Require().NoError(err)
++	s.mustInsertUsageLog(zero.ID, now.AddDate(0, 0, -40))
++	s.mustInsertUsageLog(zero.ID, now)
++	_, err = integrationDB.ExecContext(s.ctx, "UPDATE usage_logs SET actual_cost = CASE WHEN created_at < $1 THEN 1000 ELSE 0 END WHERE user_id = $2", now.AddDate(0, 0, -30), zero.ID)
++	s.Require().NoError(err)
++
++	filters := service.UserListFilters{Search: "usage-sort-", Status: service.StatusActive}
++	for _, tc := range []struct {
++		key, order string
++		want       []int64
++	}{
++		{"usage_today", "desc", []int64{high.ID, tie2.ID, tie1.ID, low.ID, zero.ID}},
++		{"usage_today", "asc", []int64{zero.ID, low.ID, tie1.ID, tie2.ID, high.ID}},
++		{"usage_total", "desc", []int64{low.ID, high.ID, tie2.ID, tie1.ID, zero.ID}},
++		{"usage_total", "asc", []int64{zero.ID, tie1.ID, tie2.ID, high.ID, low.ID}},
++		{"usage_openai_today", "desc", []int64{high.ID, tie2.ID, tie1.ID, low.ID, zero.ID}},
++		{"usage_anthropic_today", "asc", []int64{low.ID, high.ID, tie1.ID, tie2.ID, zero.ID}},
++	} {
++		s.Run(tc.key+"_"+tc.order, func() {
++			var got []int64
++			for page := 1; page <= 3; page++ {
++				users, result, err := s.repo.ListWithFilters(s.ctx, pagination.PaginationParams{Page: page, PageSize: 2, SortBy: tc.key, SortOrder: tc.order}, filters)
++				s.Require().NoError(err)
++				s.Require().Equal(int64(5), result.Total)
++				for _, u := range users {
++					got = append(got, u.ID)
++				}
++			}
++			s.Require().Equal(tc.want, got)
++		})
++	}
++}
+diff --git a/frontend/src/i18n/locales/en/admin/overview.ts b/frontend/src/i18n/locales/en/admin/overview.ts
+index 80fe950b6..f959aeb17 100644
+--- a/frontend/src/i18n/locales/en/admin/overview.ts
++++ b/frontend/src/i18n/locales/en/admin/overview.ts
+@@ -613,7 +613,7 @@ export default {
+       today: 'Today',
+       total: 'Last 30d',
+       sortBy: 'Sort By',
+-      sortCurrentPageOnly: 'Sorts current page only',
++      sortAllMatchingUsers: 'Sorts all matching users',
+       noSubscription: 'No subscription',
+       publicGroupCount: '+{count} public',
+       exclusiveLabel: 'exclusive',
+diff --git a/frontend/src/i18n/locales/zh/admin/overview.ts b/frontend/src/i18n/locales/zh/admin/overview.ts
+index 95026ff78..2788123ae 100644
+--- a/frontend/src/i18n/locales/zh/admin/overview.ts
++++ b/frontend/src/i18n/locales/zh/admin/overview.ts
+@@ -591,7 +591,7 @@ export default {
+       today: '今日',
+       total: '近30天',
+       sortBy: '排序方式',
+-      sortCurrentPageOnly: '仅对本页数据排序',
++      sortAllMatchingUsers: '对全部符合筛选条件的用户排序',
+       noSubscription: '暂无订阅',
+       publicGroupCount: '+{count} 公开',
+       exclusiveLabel: '专属',
+diff --git a/frontend/src/views/admin/UsersView.vue b/frontend/src/views/admin/UsersView.vue
+index 6c4ce8260..ebc08ec56 100644
+--- a/frontend/src/views/admin/UsersView.vue
++++ b/frontend/src/views/admin/UsersView.vue
+@@ -276,7 +276,7 @@
+       <template #table>
+         <DataTable
+           :columns="columns"
+-          :data="sortedUsers"
++          :data="users"
+           :loading="loading"
+           row-key="id"
+           selectable
+@@ -542,7 +542,7 @@
+                     </svg>
+                   </button>
+                   <div class="mt-1 border-t border-gray-100 px-3 py-1 text-[10px] normal-case tracking-normal text-gray-400 dark:border-dark-700 dark:text-dark-500">
+-                    {{ t('admin.users.sortCurrentPageOnly') }}
++                    {{ t('admin.users.sortAllMatchingUsers') }}
+                   </div>
+                 </div>
+               </div>
+@@ -1013,15 +1013,8 @@ const isColumnVisible = (key: string) => !hiddenColumns.has(key)
+ // usage 主列或任意 usage_<platform> 子列可见时都需要批量拉取用量数据
+ // 列 key → 平台名（'usage' 主列汇总所有平台时为 null）
+ // 显式数组取代 Object.keys()：保证迭代顺序（决定列头排序按钮渲染顺序）
+-// 不会因 JS 引擎差异或 USAGE_COLUMN_PLATFORMS 属性顺序调整而静默变化。
++// 不会因 JS 引擎差异或对象属性顺序调整而静默变化。
+ const USAGE_COLUMN_KEYS: readonly string[] = ['usage', 'usage_anthropic', 'usage_openai', 'usage_gemini', 'usage_antigravity']
+-const USAGE_COLUMN_PLATFORMS: Record<string, string | null> = {
+-  usage: null,
+-  usage_anthropic: 'anthropic',
+-  usage_openai: 'openai',
+-  usage_gemini: 'gemini',
+-  usage_antigravity: 'antigravity'
+-}
+ const PLATFORM_USAGE_COLUMNS = USAGE_COLUMN_KEYS.filter((k) => k !== 'usage')
+ const hasVisibleUsageColumn = computed(
+   () => !hiddenColumns.has('usage') || PLATFORM_USAGE_COLUMNS.some((k) => !hiddenColumns.has(k))
+@@ -1218,10 +1211,7 @@ const platformQuotaStats = ref<Record<number, PlatformQuotaItem[]>>({})
+ const getPlatformUsage = (userId: number, platform: string) =>
+   usageStats.value[userId]?.by_platform?.find((p) => p.platform === platform)
+ 
+-// 用量列前端排序：DataTable 工作在 server-side-sort 模式，所有 sortable
+-// 字段都会触发后端查询，而用量列数据是异步批量拉取后再合并到当前页，
+-// 因此采用独立的前端排序状态对当前页 users 做本地排序。
+-// 排序状态独立于后端 sortState 持久化；缺失数据按 0 处理（desc 沉底、asc 置顶）。
++// Usage ordering is applied by the server before pagination.
+ type UsageMetric = 'today' | 'total'
+ type UsageSortState = { key: string; metric: UsageMetric; order: 'asc' | 'desc' } | null
+ const USAGE_SORT_STORAGE_KEY = 'admin-users-usage-sort'
+@@ -1276,6 +1266,8 @@ const toggleUsageSort = (key: string, metric: UsageMetric) => {
+   }
+   persistUsageSort()
+   openUsageSortMenu.value = null
++  pagination.page = 1
++  void loadUsers()
+ }
+ 
+ // 点击图标本身不触发排序，仅开关菜单；首次排序由用户在菜单内选择 metric 触发（默认 desc，详见 toggleUsageSort）。
+@@ -1283,34 +1275,6 @@ const toggleUsageSortMenu = (key: string) => {
+   openUsageSortMenu.value = openUsageSortMenu.value === key ? null : key
+ }
+ 
+-const getUsageValue = (userId: number, key: string, metric: UsageMetric): number => {
+-  const stats = usageStats.value[userId]
+-  if (!stats) return 0
+-  const platform = USAGE_COLUMN_PLATFORMS[key]
+-  if (platform === null) {
+-    return metric === 'today' ? stats.today_actual_cost ?? 0 : stats.total_actual_cost ?? 0
+-  }
+-  const p = stats.by_platform?.find((x) => x.platform === platform)
+-  if (!p) return 0
+-  return metric === 'today' ? p.today_actual_cost ?? 0 : p.total_actual_cost ?? 0
+-}
+-
+-// 在 server-side 排序结果之上叠加用量列的本地排序；无 usageSort 时直接透传原数组。
+-// 稳定排序：等值按原 index 保序，避免拉取新用量数据时表行抖动。
+-const sortedUsers = computed(() => {
+-  const s = usageSort.value
+-  if (!s) return users.value
+-  return [...users.value]
+-    .map((row, index) => ({ row, index }))
+-    .sort((a, b) => {
+-      const av = getUsageValue(a.row.id, s.key, s.metric)
+-      const bv = getUsageValue(b.row.id, s.key, s.metric)
+-      if (av !== bv) return s.order === 'asc' ? av - bv : bv - av
+-      return a.index - b.index
+-    })
+-    .map((x) => x.row)
+-})
+-
+ const {
+   selectedIds,
+   selectedCount,
+@@ -1318,7 +1282,7 @@ const {
+   clear: clearSelection,
+   removeMany: removeSelectedIds
+ } = useTableSelection<AdminUser>({
+-  rows: sortedUsers,
++  rows: users,
+   getId: (user) => user.id
+ })
+ 
+@@ -1609,8 +1573,8 @@ const loadUsers = async () => {
+         attributes: Object.keys(attrFilters).length > 0 ? attrFilters : undefined,
+         // 始终请求 subscriptions：列隐藏时仍需用于 UserPlatformQuotaModal 的 active-subscription 警示 banner
+         include_subscriptions: true,
+-        sort_by: sortState.sort_by,
+-        sort_order: sortState.sort_order
++        sort_by: usageSort.value ? `${usageSort.value.key}_${usageSort.value.metric}` : sortState.sort_by,
++        sort_order: usageSort.value?.order ?? sortState.sort_order
+       },
+       { signal }
+     )
+diff --git a/frontend/src/views/admin/__tests__/UsersView.spec.ts b/frontend/src/views/admin/__tests__/UsersView.spec.ts
+index c59e1ce29..2924318a8 100644
+--- a/frontend/src/views/admin/__tests__/UsersView.spec.ts
++++ b/frontend/src/views/admin/__tests__/UsersView.spec.ts
+@@ -402,7 +402,7 @@ describe('admin UsersView', () => {
+     )
+   })
+ 
+-  it('clears usage current-page sort when switching to last_used_at server sort', async () => {
++  it('requests global usage sorting and clears it when switching to last_used_at', async () => {
+     vi.useFakeTimers()
+     localStorage.setItem('user-column-settings-version', '3')
+     localStorage.setItem(
+@@ -478,7 +478,11 @@ describe('admin UsersView', () => {
+     await wrapper.get('[data-test="usage-sort-usage-today"]').trigger('click')
+     await flushPromises()
+ 
+-    expect(wrapper.get('[data-test="row-order"]').text()).toBe('usage-first@example.com,last-used-first@example.com')
++    expect(listUsers).toHaveBeenLastCalledWith(1, 20, expect.objectContaining({ sort_by: 'usage_today', sort_order: 'desc' }), expect.any(Object))
++    // Keep server order even when the asynchronously loaded page costs disagree.
++    await vi.advanceTimersByTimeAsync(50)
++    await flushPromises()
++    expect(wrapper.get('[data-test="row-order"]').text()).toBe('last-used-first@example.com,usage-first@example.com')
+     expect(localStorage.getItem('admin-users-usage-sort')).toContain('"key":"usage"')
+ 
+     await wrapper.get('[data-test="sort-last-used"]').trigger('click')
+@@ -497,6 +501,33 @@ describe('admin UsersView', () => {
+     )
+   })
+ 
++  it('retains restored platform usage sorting across pages and resets the page on sort changes', async () => {
++    localStorage.setItem('user-column-settings-version', '3')
++    localStorage.setItem('user-hidden-columns', JSON.stringify(['balance_platform_quota', 'usage_anthropic', 'usage_openai', 'usage_gemini', 'usage_antigravity']))
++    localStorage.setItem('admin-users-usage-sort', JSON.stringify({ key: 'usage_openai', metric: 'total', order: 'asc' }))
++    listUsers.mockResolvedValue({ items: [createAdminUser()], total: 45, page: 1, page_size: 20, pages: 3 })
++    const wrapper = mountBulkDeleteView()
++    await flushPromises()
++    expect(listUsers).toHaveBeenLastCalledWith(1, 20, expect.objectContaining({ sort_by: 'usage_openai_total', sort_order: 'asc' }), expect.any(Object))
++    await wrapper.get('[data-test="next-page"]').trigger('click')
++    await flushPromises()
++    expect(listUsers).toHaveBeenLastCalledWith(2, 20, expect.objectContaining({ sort_by: 'usage_openai_total', sort_order: 'asc' }), expect.any(Object))
++    await wrapper.get('[data-test="usage-sort-trigger-usage"]').trigger('click')
++    await wrapper.get('[data-test="usage-sort-usage-today"]').trigger('click')
++    await flushPromises()
++    expect(listUsers).toHaveBeenLastCalledWith(1, 20, expect.objectContaining({ sort_by: 'usage_today', sort_order: 'desc' }), expect.any(Object))
++    await wrapper.get('[data-test="usage-sort-trigger-usage"]').trigger('click')
++    await wrapper.get('[data-test="usage-sort-usage-today"]').trigger('click')
++    await flushPromises()
++    expect(listUsers).toHaveBeenLastCalledWith(1, 20, expect.objectContaining({ sort_by: 'usage_today', sort_order: 'asc' }), expect.any(Object))
++    await wrapper.get('[data-test="usage-sort-trigger-usage"]').trigger('click')
++    await wrapper.get('[data-test="usage-sort-usage-today"]').trigger('click')
++    await flushPromises()
++    expect(listUsers).toHaveBeenLastCalledWith(1, 20, expect.objectContaining({ sort_by: 'created_at', sort_order: 'desc' }), expect.any(Object))
++    expect(localStorage.getItem('admin-users-usage-sort')).toBeNull()
++    wrapper.unmount()
++  })
++
+   it('keeps selected user IDs across pages and clears them after a successful bulk update', async () => {
+     let refreshed = false
+     listUsers.mockImplementation(async (page: number) => {

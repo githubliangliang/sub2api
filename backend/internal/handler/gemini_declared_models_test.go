@@ -47,11 +47,15 @@ func (r *geminiDeclaredAccounts) GetByID(_ context.Context, id int64) (*service.
 	return nil, service.ErrAccountNotFound
 }
 
-type geminiDeclaredUpstream struct{ calls int }
+type geminiDeclaredUpstream struct {
+	calls       int
+	lastRequest *http.Request
+}
 
 func (u *geminiDeclaredUpstream) Do(req *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
 	u.calls++
-	body := `{"models":[{"name":"models/from-upstream"}]}`
+	u.lastRequest = req
+	body := `{"models":[{"name":"models/from-upstream"}],"nextPageToken":"next"}`
 	if !strings.HasSuffix(req.URL.Path, "/models") {
 		body = `{"name":"models/from-upstream"}`
 	}
@@ -180,4 +184,31 @@ func TestGeminiNativeDeclaredIncludesOnlyExistingMixedAntigravityModels(t *testi
 		}
 		require.Zero(t, upstream.calls)
 	}
+}
+
+func TestGeminiNativeModelListForwardsOnlyPagination(t *testing.T) {
+	h, key, upstream := geminiDeclaredFixture(t, true)
+	request := func(query string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodGet, "/v1beta/models?"+query, nil)
+		c.Set(string(middleware.ContextKeyAPIKey), key)
+		h.GeminiV1BetaListModels(c)
+		return rec
+	}
+
+	rec := request("pageSize=3&pageToken=abc%2B%2F%3D&key=client-key&alt=ignored")
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	require.Contains(t, rec.Body.String(), `"nextPageToken":"next"`)
+	require.Equal(t, "/v1beta/models", upstream.lastRequest.URL.Path)
+	query := upstream.lastRequest.URL.Query()
+	require.Len(t, query, 2)
+	require.Equal(t, "3", query.Get("pageSize"))
+	require.Equal(t, "abc+/=", query.Get("pageToken"))
+	require.Equal(t, "synthetic-key", upstream.lastRequest.Header.Get("X-Goog-Api-Key"))
+
+	for _, query := range []string{"pageSize=-1", "pageSize=invalid", "pageToken=bad%0Avalue"} {
+		require.Equal(t, http.StatusBadRequest, request(query).Code)
+	}
+	require.Equal(t, 1, upstream.calls)
 }

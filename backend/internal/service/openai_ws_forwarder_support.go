@@ -398,11 +398,12 @@ func (s *OpenAIGatewayService) selectAccountByPreviousResponseIDForCapability(
 	excludedIDs map[int64]struct{},
 	requiredCapability OpenAIEndpointCapability,
 	requireCompact bool,
+	allowHTTPBridge ...bool,
 ) (*AccountSelectionResult, error) {
 	if s == nil {
 		return nil, nil
 	}
-	accountID, account, responseID, store := s.resolveAccountByPreviousResponseIDForCapability(ctx, groupID, previousResponseID, requestedModel, excludedIDs, requiredCapability, requireCompact)
+	accountID, account, responseID, store := s.resolveAccountByPreviousResponseIDForCapability(ctx, groupID, previousResponseID, requestedModel, excludedIDs, requiredCapability, requireCompact, allowHTTPBridge...)
 	if accountID <= 0 || account == nil || store == nil {
 		return nil, nil
 	}
@@ -458,6 +459,7 @@ func (s *OpenAIGatewayService) resolveAccountByPreviousResponseIDForCapability(
 	excludedIDs map[int64]struct{},
 	requiredCapability OpenAIEndpointCapability,
 	requireCompact bool,
+	allowHTTPBridge ...bool,
 ) (int64, *Account, string, OpenAIWSStateStore) {
 	if s == nil {
 		return 0, nil, "", nil
@@ -488,7 +490,12 @@ func (s *OpenAIGatewayService) resolveAccountByPreviousResponseIDForCapability(
 	}
 	// 非 WSv2 场景（如 force_http/全局关闭）不应使用 previous_response_id 粘连，
 	// 以保持“回滚到 HTTP”后的历史行为一致性。
-	if s.getOpenAIWSProtocolResolver().Resolve(account).Transport != OpenAIUpstreamTransportResponsesWebsocketV2 {
+	protocol := s.getOpenAIWSProtocolResolver().Resolve(account)
+	// WS ingress can keep a stored API-key continuation on explicit HTTP bridge
+	// mode as well. HTTP-only callers retain the native WS transport boundary.
+	explicitBridge := len(allowHTTPBridge) > 0 && allowHTTPBridge[0] &&
+		account.IsOpenAIApiKey() && protocol.Reason == "ws_v2_mode_http_bridge"
+	if protocol.Transport != OpenAIUpstreamTransportResponsesWebsocketV2 && !explicitBridge {
 		return 0, nil, "", nil
 	}
 	if shouldClearStickySession(account, requestedModel) || !account.IsOpenAI() || !account.IsSchedulable() {

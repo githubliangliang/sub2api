@@ -1,0 +1,450 @@
+diff --git a/backend/internal/handler/admin/admin_service_stub_test.go b/backend/internal/handler/admin/admin_service_stub_test.go
+index 628fd1813..f57ca6622 100644
+--- a/backend/internal/handler/admin/admin_service_stub_test.go
++++ b/backend/internal/handler/admin/admin_service_stub_test.go
+@@ -588,6 +588,23 @@ func (s *stubAdminService) CheckMixedChannelRisk(ctx context.Context, currentAcc
+ 	return s.checkMixedErr
+ }
+ 
++func matchesProxyFilters(proxy service.Proxy, protocol, status, search string) bool {
++	if protocol != "" && proxy.Protocol != protocol {
++		return false
++	}
++	if status != "" && proxy.Status != status {
++		return false
++	}
++	if search != "" {
++		name := strings.ToLower(proxy.Name)
++		host := strings.ToLower(proxy.Host)
++		if !strings.Contains(name, search) && !strings.Contains(host, search) {
++			return false
++		}
++	}
++	return true
++}
++
+ func (s *stubAdminService) ListProxies(ctx context.Context, page, pageSize int, protocol, status, search string, sortBy, sortOrder string) ([]service.Proxy, int64, error) {
+ 	s.lastListProxies.protocol = protocol
+ 	s.lastListProxies.status = status
+@@ -598,26 +615,24 @@ func (s *stubAdminService) ListProxies(ctx context.Context, page, pageSize int,
+ 	search = strings.TrimSpace(strings.ToLower(search))
+ 	filtered := make([]service.Proxy, 0, len(s.proxies))
+ 	for _, proxy := range s.proxies {
+-		if protocol != "" && proxy.Protocol != protocol {
++		if !matchesProxyFilters(proxy, protocol, status, search) {
+ 			continue
+ 		}
+-		if status != "" && proxy.Status != status {
+-			continue
+-		}
+-		if search != "" {
+-			name := strings.ToLower(proxy.Name)
+-			host := strings.ToLower(proxy.Host)
+-			if !strings.Contains(name, search) && !strings.Contains(host, search) {
+-				continue
+-			}
+-		}
+ 		filtered = append(filtered, proxy)
+ 	}
+ 	return filtered, int64(len(filtered)), nil
+ }
+ 
+ func (s *stubAdminService) ListProxiesWithAccountCount(ctx context.Context, page, pageSize int, protocol, status, search string, sortBy, sortOrder string) ([]service.ProxyWithAccountCount, int64, error) {
+-	return s.proxyCounts, int64(len(s.proxyCounts)), nil
++	search = strings.TrimSpace(strings.ToLower(search))
++	filtered := make([]service.ProxyWithAccountCount, 0, len(s.proxyCounts))
++	for _, item := range s.proxyCounts {
++		if !matchesProxyFilters(item.Proxy, protocol, status, search) {
++			continue
++		}
++		filtered = append(filtered, item)
++	}
++	return filtered, int64(len(filtered)), nil
+ }
+ 
+ func (s *stubAdminService) GetAllProxies(ctx context.Context) ([]service.Proxy, error) {
+diff --git a/backend/internal/repository/proxy_repo.go b/backend/internal/repository/proxy_repo.go
+index 0af72159c..ecf5eb760 100644
+--- a/backend/internal/repository/proxy_repo.go
++++ b/backend/internal/repository/proxy_repo.go
+@@ -289,16 +289,7 @@ func (r *proxyRepository) List(ctx context.Context, params pagination.Pagination
+ 
+ // ListWithFilters lists proxies with optional filtering by protocol, status, and search query
+ func (r *proxyRepository) ListWithFilters(ctx context.Context, params pagination.PaginationParams, protocol, status, search string) ([]service.Proxy, *pagination.PaginationResult, error) {
+-	q := r.client.Proxy.Query()
+-	if protocol != "" {
+-		q = q.Where(proxy.ProtocolEQ(protocol))
+-	}
+-	if status != "" {
+-		q = q.Where(proxy.StatusEQ(status))
+-	}
+-	if search != "" {
+-		q = q.Where(proxy.NameContainsFold(search))
+-	}
++	q := r.filteredProxyQuery(protocol, status, search)
+ 
+ 	total, err := q.Count(ctx)
+ 	if err != nil {
+@@ -327,16 +318,7 @@ func (r *proxyRepository) ListWithFilters(ctx context.Context, params pagination
+ 
+ // ListWithFiltersAndAccountCount lists proxies with filters and includes account count per proxy
+ func (r *proxyRepository) ListWithFiltersAndAccountCount(ctx context.Context, params pagination.PaginationParams, protocol, status, search string) ([]service.ProxyWithAccountCount, *pagination.PaginationResult, error) {
+-	q := r.client.Proxy.Query()
+-	if protocol != "" {
+-		q = q.Where(proxy.ProtocolEQ(protocol))
+-	}
+-	if status != "" {
+-		q = q.Where(proxy.StatusEQ(status))
+-	}
+-	if search != "" {
+-		q = q.Where(proxy.NameContainsFold(search))
+-	}
++	q := r.filteredProxyQuery(protocol, status, search)
+ 
+ 	total, err := q.Count(ctx)
+ 	if err != nil {
+@@ -362,6 +344,23 @@ func (r *proxyRepository) ListWithFiltersAndAccountCount(ctx context.Context, pa
+ 	return r.buildProxyWithAccountCountResult(ctx, proxies, params, int64(total))
+ }
+ 
++func (r *proxyRepository) filteredProxyQuery(protocol, status, search string) *dbent.ProxyQuery {
++	q := r.client.Proxy.Query()
++	if protocol != "" {
++		q = q.Where(proxy.ProtocolEQ(protocol))
++	}
++	if status != "" {
++		q = q.Where(proxy.StatusEQ(status))
++	}
++	if search = strings.TrimSpace(search); search != "" {
++		q = q.Where(proxy.Or(
++			proxy.NameContainsFold(search),
++			proxy.HostContainsFold(search),
++		))
++	}
++	return q
++}
++
+ func (r *proxyRepository) listWithAccountCountSort(ctx context.Context, q *dbent.ProxyQuery, params pagination.PaginationParams, total int) ([]service.ProxyWithAccountCount, *pagination.PaginationResult, error) {
+ 	proxies, err := q.
+ 		Order(dbent.Desc(proxy.FieldID)).
+diff --git a/backend/internal/repository/proxy_repo_integration_test.go b/backend/internal/repository/proxy_repo_integration_test.go
+index 8f5ef01ef..b4b321cb3 100644
+--- a/backend/internal/repository/proxy_repo_integration_test.go
++++ b/backend/internal/repository/proxy_repo_integration_test.go
+@@ -125,13 +125,33 @@ func (s *ProxyRepoSuite) TestListWithFilters_Status() {
+ }
+ 
+ func (s *ProxyRepoSuite) TestListWithFilters_Search() {
+-	s.mustCreateProxy(&service.Proxy{Name: "production-proxy", Protocol: "http", Host: "127.0.0.1", Port: 8080, Status: service.StatusActive})
+-	s.mustCreateProxy(&service.Proxy{Name: "dev-proxy", Protocol: "http", Host: "127.0.0.1", Port: 8081, Status: service.StatusActive})
++	s.mustCreateProxy(&service.Proxy{Name: "production-proxy", Protocol: "http", Host: "10.20.30.40", Port: 8080, Status: service.StatusActive})
++	s.mustCreateProxy(&service.Proxy{Name: "dev-proxy", Protocol: "http", Host: "Proxy.Example.COM", Port: 8081, Status: service.StatusActive})
+ 
+ 	proxies, _, err := s.repo.ListWithFilters(s.ctx, pagination.PaginationParams{Page: 1, PageSize: 10}, "", "", "prod")
+ 	s.Require().NoError(err)
+ 	s.Require().Len(proxies, 1)
+ 	s.Require().Contains(proxies[0].Name, "production")
++
++	proxiesByIP, _, err := s.repo.ListWithFilters(s.ctx, pagination.PaginationParams{Page: 1, PageSize: 10}, "", "", "20.30")
++	s.Require().NoError(err)
++	s.Require().Len(proxiesByIP, 1)
++	s.Require().Equal("production-proxy", proxiesByIP[0].Name)
++
++	proxiesByHostFold, _, err := s.repo.ListWithFilters(s.ctx, pagination.PaginationParams{Page: 1, PageSize: 10}, "", "", "example.com")
++	s.Require().NoError(err)
++	s.Require().Len(proxiesByHostFold, 1)
++	s.Require().Equal("dev-proxy", proxiesByHostFold[0].Name)
++
++	withCounts, _, err := s.repo.ListWithFiltersAndAccountCount(s.ctx, pagination.PaginationParams{Page: 1, PageSize: 10}, "", "", "10.20.30.40")
++	s.Require().NoError(err)
++	s.Require().Len(withCounts, 1)
++	s.Require().Equal("production-proxy", withCounts[0].Name)
++
++	withCountsByName, _, err := s.repo.ListWithFiltersAndAccountCount(s.ctx, pagination.PaginationParams{Page: 1, PageSize: 10}, "", "", "DEV")
++	s.Require().NoError(err)
++	s.Require().Len(withCountsByName, 1)
++	s.Require().Equal("dev-proxy", withCountsByName[0].Name)
+ }
+ 
+ // --- ListActive ---
+diff --git a/backend/internal/repository/proxy_repo_search_test.go b/backend/internal/repository/proxy_repo_search_test.go
+new file mode 100644
+index 000000000..cbdaa2830
+--- /dev/null
++++ b/backend/internal/repository/proxy_repo_search_test.go
+@@ -0,0 +1,115 @@
++package repository
++
++import (
++	"context"
++	"fmt"
++	"strings"
++	"testing"
++	"time"
++
++	"entgo.io/ent/dialect"
++	entsql "entgo.io/ent/dialect/sql"
++	"github.com/DATA-DOG/go-sqlmock"
++	dbent "github.com/Wei-Shaw/sub2api/ent"
++	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
++	"github.com/Wei-Shaw/sub2api/internal/service"
++	"github.com/stretchr/testify/require"
++)
++
++func proxyColumns() []string {
++	return []string{
++		"id", "created_at", "updated_at", "deleted_at", "name", "protocol", "host", "port",
++		"username", "password", "status", "expires_at", "fallback_mode", "backup_proxy_id", "expiry_warn_days",
++	}
++}
++
++func newSearchQueryMatcher() sqlmock.QueryMatcher {
++	return sqlmock.QueryMatcherFunc(func(expected, actual string) error {
++		switch expected {
++		case "count", "select":
++			if !strings.Contains(actual, `"proxies"."name" ILIKE`) ||
++				!strings.Contains(actual, `"proxies"."host" ILIKE`) ||
++				!strings.Contains(actual, " OR ") {
++				return fmt.Errorf("expected case-insensitive OR search across name and host, got: %s", actual)
++			}
++		case "account_counts":
++			if !strings.Contains(actual, "FROM accounts") {
++				return fmt.Errorf("expected account counts query, got: %s", actual)
++			}
++		}
++		return nil
++	})
++}
++
++func TestProxyRepoSearchByNameOrHostSQL(t *testing.T) {
++	t.Run("ListWithFilters matches name or host case-insensitively", func(t *testing.T) {
++		db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(newSearchQueryMatcher()))
++		require.NoError(t, err)
++		t.Cleanup(func() { _ = db.Close() })
++
++		client := dbent.NewClient(dbent.Driver(entsql.OpenDB(dialect.Postgres, db)))
++		t.Cleanup(func() { _ = client.Close() })
++
++		now := time.Now()
++		mock.ExpectQuery("count").
++			WithArgs("%192.168.1%", "%192.168.1%").
++			WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(1))
++		mock.ExpectQuery("select").
++			WithArgs("%192.168.1%", "%192.168.1%").
++			WillReturnRows(sqlmock.NewRows(proxyColumns()).AddRow(
++				int64(42), now, now, nil, "tokyo-node", "socks5", "192.168.1.50", 1080,
++				nil, nil, service.StatusActive, nil, service.FallbackModeNone, nil, 7,
++			))
++
++		repo := newProxyRepositoryWithSQL(client, db)
++		items, page, err := repo.ListWithFilters(
++			context.Background(),
++			pagination.PaginationParams{Page: 1, PageSize: 20},
++			"",
++			"",
++			" 192.168.1 ",
++		)
++		require.NoError(t, err)
++		require.Equal(t, int64(1), page.Total)
++		require.Len(t, items, 1)
++		require.Equal(t, "192.168.1.50", items[0].Host)
++		require.NoError(t, mock.ExpectationsWereMet())
++	})
++
++	t.Run("ListWithFiltersAndAccountCount matches name or host case-insensitively", func(t *testing.T) {
++		db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(newSearchQueryMatcher()))
++		require.NoError(t, err)
++		t.Cleanup(func() { _ = db.Close() })
++
++		client := dbent.NewClient(dbent.Driver(entsql.OpenDB(dialect.Postgres, db)))
++		t.Cleanup(func() { _ = client.Close() })
++
++		now := time.Now()
++		mock.ExpectQuery("count").
++			WithArgs("%proxy.example%", "%proxy.example%").
++			WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(1))
++		mock.ExpectQuery("select").
++			WithArgs("%proxy.example%", "%proxy.example%").
++			WillReturnRows(sqlmock.NewRows(proxyColumns()).AddRow(
++				int64(7), now, now, nil, "us-west", "http", "Proxy.Example.net", 8080,
++				nil, nil, service.StatusActive, nil, service.FallbackModeNone, nil, 7,
++			))
++		mock.ExpectQuery("account_counts").
++			WillReturnRows(sqlmock.NewRows([]string{"proxy_id", "count"}).AddRow(int64(7), int64(3)))
++
++		repo := newProxyRepositoryWithSQL(client, db)
++		items, page, err := repo.ListWithFiltersAndAccountCount(
++			context.Background(),
++			pagination.PaginationParams{Page: 1, PageSize: 20},
++			"",
++			"",
++			"Proxy.Example",
++		)
++		require.NoError(t, err)
++		require.Equal(t, int64(1), page.Total)
++		require.Len(t, items, 1)
++		require.Equal(t, "Proxy.Example.net", items[0].Host)
++		require.Equal(t, int64(3), items[0].AccountCount)
++		require.NoError(t, mock.ExpectationsWereMet())
++	})
++}
+diff --git a/frontend/src/components/common/ProxySelector.vue b/frontend/src/components/common/ProxySelector.vue
+index 9e25ccbdf..5078a876f 100644
+--- a/frontend/src/components/common/ProxySelector.vue
++++ b/frontend/src/components/common/ProxySelector.vue
+@@ -227,10 +227,10 @@ const selectedLabel = computed(() => {
+ })
+ 
+ const filteredProxies = computed(() => {
+-  if (!searchQuery.value) {
++  const query = searchQuery.value.trim().toLowerCase()
++  if (!query) {
+     return props.proxies
+   }
+-  const query = searchQuery.value.toLowerCase()
+   return props.proxies.filter((proxy) => {
+     const name = proxy.name.toLowerCase()
+     const host = proxy.host.toLowerCase()
+diff --git a/frontend/src/components/common/__tests__/ProxySelector.testing.spec.ts b/frontend/src/components/common/__tests__/ProxySelector.testing.spec.ts
+index f175fa6a9..0eabc4728 100644
+--- a/frontend/src/components/common/__tests__/ProxySelector.testing.spec.ts
++++ b/frontend/src/components/common/__tests__/ProxySelector.testing.spec.ts
+@@ -53,4 +53,37 @@ describe('proxy connection tests', () => {
+     await flushPromises()
+     expect(testProxy).toHaveBeenCalledTimes(4)
+   })
++
++  it('filters options by name or host/IP case-insensitively and trims whitespace', async () => {
++    const wrapper = mount(ProxySelector, {
++      props: {
++        modelValue: null,
++        proxies: [
++          { id: 1, name: 'Tokyo Node', host: '198.51.100.10', port: 8080, protocol: 'http' } as Proxy,
++          { id: 2, name: 'US West', host: 'Proxy.Example.COM', port: 1080, protocol: 'socks5' } as Proxy
++        ]
++      },
++      global: { stubs: { Icon: true } }
++    })
++    await wrapper.get('.select-trigger').trigger('click')
++
++    const searchInput = wrapper.get('.select-search-input')
++    await searchInput.setValue('  100.10  ')
++    expect(wrapper.findAll('.select-option')).toHaveLength(2)
++    expect(wrapper.text()).toContain('Tokyo Node')
++    expect(wrapper.text()).not.toContain('US West')
++
++    await searchInput.setValue('  example.com  ')
++    expect(wrapper.findAll('.select-option')).toHaveLength(2)
++    expect(wrapper.text()).toContain('US West')
++    expect(wrapper.text()).not.toContain('Tokyo Node')
++
++    await searchInput.setValue('tokyo')
++    expect(wrapper.findAll('.select-option')).toHaveLength(2)
++    expect(wrapper.text()).toContain('Tokyo Node')
++    expect(wrapper.text()).not.toContain('US West')
++
++    await searchInput.setValue('   ')
++    expect(wrapper.findAll('.select-option')).toHaveLength(3)
++  })
+ })
+diff --git a/frontend/src/i18n/locales/en/admin/resources.ts b/frontend/src/i18n/locales/en/admin/resources.ts
+index e97396375..5b88970b9 100644
+--- a/frontend/src/i18n/locales/en/admin/resources.ts
++++ b/frontend/src/i18n/locales/en/admin/resources.ts
+@@ -75,7 +75,7 @@ export default {
+       dataExportFailed: 'Failed to export data',
+       copyProxyUrl: 'Copy Proxy URL',
+       urlCopied: 'Proxy URL copied',
+-      searchProxies: 'Search proxies...',
++      searchProxies: 'Search proxy name or IP...',
+       selectorAccountCount: '{count} account | {count} accounts',
+       selectorAccountCountTitle: 'Accounts currently using this proxy',
+       allProtocols: 'All Protocols',
+diff --git a/frontend/src/i18n/locales/zh/admin/resources.ts b/frontend/src/i18n/locales/zh/admin/resources.ts
+index 7574e54fb..29cb9c0ea 100644
+--- a/frontend/src/i18n/locales/zh/admin/resources.ts
++++ b/frontend/src/i18n/locales/zh/admin/resources.ts
+@@ -111,7 +111,7 @@ export default {
+       urlCopied: '代理 URL 已复制',
+       allProtocols: '全部协议',
+       allStatus: '全部状态',
+-      searchProxies: '搜索代理...',
++      searchProxies: '搜索代理名称或 IP...',
+       selectorAccountCount: '{count} 个账号',
+       selectorAccountCountTitle: '当前绑定此代理的账号数',
+       protocols: {
+diff --git a/frontend/src/views/admin/ProxiesView.vue b/frontend/src/views/admin/ProxiesView.vue
+index e0ff03d1e..984815b86 100644
+--- a/frontend/src/views/admin/ProxiesView.vue
++++ b/frontend/src/views/admin/ProxiesView.vue
+@@ -1192,7 +1192,7 @@ const toggleSelectAllVisible = (event: Event) => {
+ const buildProxyQueryFilters = () => ({
+   protocol: filters.protocol || undefined,
+   status: (filters.status || undefined) as 'active' | 'inactive' | 'expired' | undefined,
+-  search: searchQuery.value || undefined,
++  search: searchQuery.value.trim() || undefined,
+   sort_by: sortState.sort_by,
+   sort_order: sortState.sort_order
+ })
+@@ -1821,7 +1821,7 @@ const fetchAllProxiesForBatch = async (): Promise<Proxy[]> => {
+       {
+         protocol: filters.protocol || undefined,
+         status: filters.status as any,
+-        search: searchQuery.value || undefined,
++        search: searchQuery.value.trim() || undefined,
+         sort_by: sortState.sort_by,
+         sort_order: sortState.sort_order
+       }
+diff --git a/frontend/src/views/admin/__tests__/ProxiesView.filters.spec.ts b/frontend/src/views/admin/__tests__/ProxiesView.filters.spec.ts
+index e9088e263..b3650516d 100644
+--- a/frontend/src/views/admin/__tests__/ProxiesView.filters.spec.ts
++++ b/frontend/src/views/admin/__tests__/ProxiesView.filters.spec.ts
+@@ -101,4 +101,48 @@ describe('proxy list filter pagination', () => {
+     expect(listProxies.mock.lastCall?.[0]).toBe(2)
+     expect(wrapper.get('[data-test="page"]').text()).toBe('2')
+   })
++
++  it('resets to page one and passes trimmed search query when searching by IP', async () => {
++    vi.useFakeTimers()
++    try {
++      wrapper = mountView()
++      await flushPromises()
++      await wrapper.get('[data-test="page"]').trigger('click')
++      await flushPromises()
++      expect(listProxies.mock.lastCall?.[0]).toBe(2)
++
++      listProxies.mockResolvedValueOnce({
++        items: [{ id: 10, name: 'ip-matched-proxy' }],
++        total: 1,
++        pages: 1
++      })
++
++      const searchInput = wrapper.get('input[placeholder="admin.proxies.searchProxies"]')
++      await searchInput.setValue('  192.168.1.10  ')
++      await vi.advanceTimersByTimeAsync(300)
++      await flushPromises()
++
++      expect(listProxies).toHaveBeenLastCalledWith(
++        1,
++        expect.any(Number),
++        expect.objectContaining({ search: '192.168.1.10' }),
++        { signal: expect.any(AbortSignal) }
++      )
++      expect(wrapper.get('[data-test="page"]').text()).toBe('1')
++      expect(wrapper.get('[data-test="rows"]').text()).toBe('ip-matched-proxy')
++
++      await searchInput.setValue('   ')
++      await vi.advanceTimersByTimeAsync(300)
++      await flushPromises()
++
++      expect(listProxies).toHaveBeenLastCalledWith(
++        1,
++        expect.any(Number),
++        expect.objectContaining({ search: undefined }),
++        { signal: expect.any(AbortSignal) }
++      )
++    } finally {
++      vi.useRealTimers()
++    }
++  })
+ })

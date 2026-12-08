@@ -1,0 +1,1044 @@
+diff --git a/backend/internal/handler/openai_automation_bootstrap_test.go b/backend/internal/handler/openai_automation_bootstrap_test.go
+index 0710008f6..e7a8c9cd2 100644
+--- a/backend/internal/handler/openai_automation_bootstrap_test.go
++++ b/backend/internal/handler/openai_automation_bootstrap_test.go
+@@ -1,11 +1,14 @@
+ package handler
+ 
+ import (
++	"net/http/httptest"
+ 	"strings"
+ 	"testing"
+ 
++	"github.com/gin-gonic/gin"
+ 	"github.com/stretchr/testify/require"
+ 	"github.com/tidwall/gjson"
++	"go.uber.org/zap"
+ )
+ 
+ const automationBootstrapPrompt = "Review the project and report any important changes."
+@@ -82,12 +85,20 @@ func TestNormalizeCodexAutomationBootstrapRejectsUnsafeShapes(t *testing.T) {
+ 			body: codexAutomationBootstrapBody(t, validOutput, `,"call_id":"call-1"`),
+ 		},
+ 		{
+-			name: "previous response",
+-			body: []byte(`{"model":"gpt-5","previous_response_id":"resp-1","input":[{"type":"function_call_output","namespace":"codex_app","name":"automation_update","output":` + mustJSON(t, validOutput) + `}]}`),
++			name: "ambiguous call context",
++			body: []byte(`{"model":"gpt-5","input":[{"type":"function_call_output","namespace":"codex_app","name":"automation_update","output":` + mustJSON(t, validOutput) + `},{"type":"function_call"}]}`),
+ 		},
+ 		{
+-			name: "real call context",
+-			body: []byte(`{"model":"gpt-5","input":[{"type":"function_call_output","namespace":"codex_app","name":"automation_update","output":` + mustJSON(t, validOutput) + `},{"type":"function_call","call_id":"call-1"}]}`),
++			name: "ambiguous built-in call context",
++			body: []byte(`{"model":"gpt-5","input":[{"type":"function_call_output","namespace":"codex_app","name":"automation_update","output":` + mustJSON(t, validOutput) + `},{"type":"computer_call"}]}`),
++		},
++		{
++			name: "ambiguous tool search call without call id or id",
++			body: []byte(`{"model":"gpt-5","input":[{"type":"function_call_output","namespace":"codex_app","name":"automation_update","output":` + mustJSON(t, validOutput) + `},{"type":"tool_search_call"}]}`),
++		},
++		{
++			name: "non-string previous response id",
++			body: []byte(`{"model":"gpt-5","previous_response_id":null,"input":[{"type":"function_call_output","namespace":"codex_app","name":"automation_update","output":` + mustJSON(t, validOutput) + `}]}`),
+ 		},
+ 		{
+ 			name: "mismatched memory id",
+@@ -190,16 +201,19 @@ Read the reference index and report changes. Preserve A &amp; B and &lt;tags&gt;
+ 	}
+ 	for _, invalid := range []string{
+ 		strings.Replace(output, "2026-09-09T00:33:34.775Z", "yesterday", 1),
++		strings.Replace(output, "2026-09-09T00:33:34.775Z", " 2026-09-09T00:33:34.775Z ", 1),
++		strings.Replace(output, "2026-09-09T00:33:34.775Z", "<v>2026-09-09T00:33:34.775Z</v>", 1),
+ 		strings.Replace(output, "<current_time_iso>2026-09-09T00:33:34.775Z</current_time_iso>", "", 1),
+ 		strings.Replace(output, "Read the reference index and report changes. Preserve A &amp; B and &lt;tags&gt;.", " ", 1),
+ 		strings.Replace(output, "<instructions>", `<instructions source="other">`, 1),
+-		strings.Replace(output, "<instructions>", "<instructions><nested/>", 1),
++		strings.Replace(output, "</instructions>", "", 1),
++		output + "<heartbeat><automation_id>dup</automation_id></heartbeat>",
++		`<heartbeat><automation_id>wiki</automation_id><current_time_iso>2026-09-09T00:33:34.775Z</current_time_iso><instructions>a</heartbeat>OUTSIDE<heartbeat><fake>b</fake></instructions></heartbeat>`,
+ 	} {
+-		require.False(t, validCodexAutomationHeartbeat(invalid))
++		require.False(t, validCodexAutomationHeartbeat(invalid), invalid)
+ 	}
+ 	for _, guarded := range [][]byte{
+ 		codexAutomationBootstrapBody(t, output, `,"call_id":"call-1"`),
+-		[]byte(strings.Replace(string(body), `"model":"gpt-5"`, `"model":"gpt-5","previous_response_id":"resp-1"`, 1)),
+ 		[]byte(strings.Replace(string(body), `"namespace":"codex_app"`, `"namespace":"other"`, 1)),
+ 	} {
+ 		unchanged, normalized := normalizeCodexAutomationBootstrap(guarded)
+@@ -208,6 +222,134 @@ Read the reference index and report changes. Preserve A &amp; B and &lt;tags&gt;
+ 	}
+ }
+ 
++func TestNormalizeCodexAutomationBootstrapHeartbeatLiteralClosingTagAndHistoryVariants(t *testing.T) {
++	// 正文内包含字面量 </instructions> 时仍应按外层边界正确识别。
++	promptWithClosingTag := "<heartbeat>\n" +
++		"  <automation_id>prompt-audit</automation_id>\n" +
++		"  <current_time_iso>2026-11-22T14:55:28.776Z</current_time_iso>\n" +
++		"  <instructions>\n" +
++		"Verify all <instructions>...</instructions> blocks in prompts/ are properly closed.\n" +
++		"  </instructions>\n" +
++		"</heartbeat>"
++	got, changed := normalizeCodexAutomationBootstrap(codexAutomationBootstrapBody(t, promptWithClosingTag, ""))
++	require.True(t, changed)
++	require.Equal(t, promptWithClosingTag, gjson.GetBytes(got, "input.0.content.0.text").String())
++
++	// Bootstrap（Automation: ...）格式与历史上下文、托管工具（含无 id 的 web_search_call / x_search_call /
++	// 带 id 的 tool_search_call）共存时也能正常归一化。
++	bootstrapText := codexAutomationBootstrap("wiki", "never", automationBootstrapPrompt)
++	withHistory := []byte(`{"model":"gpt-6.1-sol","previous_response_id":"resp_1","input":[` +
++		`{"type":"function_call","call_id":"call_1","name":"exec","arguments":"{}"},` +
++		`{"type":"function_call_output","call_id":"call_1","output":"ok"},` +
++		`{"type":"web_search_call","status":"completed"},` +
++		`{"type":"x_search_call","id":"xs_1","status":"completed"},` +
++		`{"type":"tool_search_call","id":"ts_1","arguments":{"query":"repo"}},` +
++		`{"type":"function_call_output","namespace":"codex_app","name":"automation_update","output":` + mustJSON(t, bootstrapText) + `}` +
++		`]}`)
++	got, changed = normalizeCodexAutomationBootstrap(withHistory)
++	require.True(t, changed)
++	require.Equal(t, "message", gjson.GetBytes(got, "input.5.type").String())
++	require.Equal(t, "user", gjson.GetBytes(got, "input.5.role").String())
++	require.Equal(t, bootstrapText, gjson.GetBytes(got, "input.5.content.0.text").String())
++
++	// automation_update 与 delegation（create_thread）同帧共存时不得互相死锁。
++	mixedDelegation := []byte(`{"model":"gpt-6.1-sol","input":[` +
++		`{"type":"function_call_output","namespace":"codex_app","name":"create_thread","output":` + mustJSON(t, delegationEnvelope) + `},` +
++		`{"type":"function_call_output","namespace":"codex_app","name":"automation_update","output":"<heartbeat><automation_id>wiki</automation_id></heartbeat>"}` +
++		`]}`)
++	got, changed = normalizeCodexAutomationBootstrap(mixedDelegation)
++	require.True(t, changed)
++	require.Equal(t, "message", gjson.GetBytes(got, "input.1.type").String())
++	got, changed = normalizeCodexDelegationBootstrap(got)
++	require.True(t, changed)
++	require.Equal(t, "message", gjson.GetBytes(got, "input.0.type").String())
++
++	// 未在 untrusted 白名单里的 standalone agent ExternalMessage（如 browser_tabs）
++	// 不得阻断同请求中 automation_update 的归一化。
++	mixedAgent := []byte(`{"model":"gpt-6.1-sol","input":[` +
++		`{"type":"function_call_output","id":"fco_1","namespace":"agent","name":"browser_tabs","output":"<tabs/>"},` +
++		`{"type":"function_call_output","id":"fco_2","namespace":"codex_app","name":"automation_update","output":` + mustJSON(t, promptWithClosingTag) + `}` +
++		`]}`)
++	got, changed = normalizeCodexAutomationBootstrap(mixedAgent)
++	require.True(t, changed)
++	require.Equal(t, "function_call_output", gjson.GetBytes(got, "input.0.type").String())
++	require.Equal(t, "agent", gjson.GetBytes(got, "input.0.namespace").String())
++	require.Equal(t, "message", gjson.GetBytes(got, "input.1.type").String())
++	require.Equal(t, "user", gjson.GetBytes(got, "input.1.role").String())
++}
++
++func TestNormalizeCodexAutomationBootstrapHeartbeatWithUnescapedInstructionsAndHistory(t *testing.T) {
++	// 复现 Codex Desktop Windows 定时任务真实载荷：
++	// 1. <instructions> 含未 XML 转义的 PowerShell `&`、`<OrderNo>`、`<单号>` 与 CRLF；
++	// 2. 长对话复用同一线程，包含历史配对的 function_call / function_call_output、
++	//    item_reference、web_search_call（无 call_id 仅有 id）与多轮历史 heartbeat。
++	heartbeat1 := "<heartbeat>\r\n" +
++		"  <automation_id>automation</automation_id>\r\n" +
++		"  <current_time_iso>2026-11-22T14:55:28.776Z</current_time_iso>\r\n" +
++		"  <instructions>\r\n" +
++		"每轮仅运行一次：\n" +
++		"& 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe' -File 'Run-Monitor.ps1'\n" +
++		"再定位slt<OrderNo>所在行，证据 runs/verified_<单号>.png，支持 <nested/> 标签。\r\n" +
++		"  </instructions>\r\n" +
++		"</heartbeat>\r\n"
++	heartbeat2 := "<heartbeat>\r\n" +
++		"  <automation_id>automation</automation_id>\r\n" +
++		"  <current_time_iso>2026-11-23T04:58:10.100Z</current_time_iso>\r\n" +
++		"  <instructions>\r\n" +
++		"第二轮定时检查：a < b && c > d\r\n" +
++		"  </instructions>\r\n" +
++		"</heartbeat>\r\n"
++
++	body := []byte(`{` +
++		`"model":"gpt-6.1-sol",` +
++		`"previous_response_id":"resp_hist_1",` +
++		`"metadata":{"large":9007199254740993},` +
++		`"input":[` +
++		`{"type":"message","role":"user","content":"initial"},` +
++		`{"type":"function_call","call_id":"call_1","name":"exec","arguments":"{}"},` +
++		`{"type":"function_call_output","call_id":"call_1","output":"ok"},` +
++		`{"type":"web_search_call","id":"ws_1","status":"completed"},` +
++		`{"type":"item_reference","id":"item_1"},` +
++		`{"type":"function_call_output","id":"fco_1","namespace":"codex_app","name":"automation_update","output":` + mustJSON(t, heartbeat1) + `},` +
++		`{"type":"function_call_output","id":"fco_2","namespace":"codex_app","name":"automation_update","output":` + mustJSON(t, heartbeat2) + `},` +
++		`{"type":"message","role":"user","content":"？？"}` +
++		`]}`)
++
++	got, changed := normalizeCodexAutomationBootstrap(body)
++	require.True(t, changed)
++	require.Equal(t, "resp_hist_1", gjson.GetBytes(got, "previous_response_id").String())
++	require.Equal(t, "9007199254740993", gjson.GetBytes(got, "metadata.large").Raw)
++	// 历史调用上下文保持原样
++	require.Equal(t, "call_1", gjson.GetBytes(got, "input.1.call_id").String())
++	require.Equal(t, "call_1", gjson.GetBytes(got, "input.2.call_id").String())
++	require.Equal(t, "ws_1", gjson.GetBytes(got, "input.3.id").String())
++	require.Equal(t, "item_1", gjson.GetBytes(got, "input.4.id").String())
++	// 两轮 heartbeat 均被转为标准 user message，内容原样保留
++	require.Equal(t, "message", gjson.GetBytes(got, "input.5.type").String())
++	require.Equal(t, "user", gjson.GetBytes(got, "input.5.role").String())
++	require.Equal(t, heartbeat1, gjson.GetBytes(got, "input.5.content.0.text").String())
++	require.False(t, gjson.GetBytes(got, "input.5.namespace").Exists())
++	require.Equal(t, "message", gjson.GetBytes(got, "input.6.type").String())
++	require.Equal(t, "user", gjson.GetBytes(got, "input.6.role").String())
++	require.Equal(t, heartbeat2, gjson.GetBytes(got, "input.6.content.0.text").String())
++	require.Equal(t, "？？", gjson.GetBytes(got, "input.7.content").String())
++
++	// 幂等
++	again, changedAgain := normalizeCodexAutomationBootstrap(got)
++	require.False(t, changedAgain)
++	require.Equal(t, got, again)
++
++	// 首轮无历史上下文时也能通过 HTTP call_id 校验
++	firstTurn := codexAutomationBootstrapBody(t, heartbeat1, "")
++	firstTurnNormalized, firstChanged := normalizeCodexAutomationBootstrap(firstTurn)
++	require.True(t, firstChanged)
++	h := &OpenAIGatewayHandler{}
++	w := httptest.NewRecorder()
++	c, _ := gin.CreateTestContext(w)
++	require.True(t, h.validateFunctionCallOutputRequest(c, firstTurnNormalized, zap.NewNop()))
++	require.False(t, c.Writer.Written())
++}
++
+ // The byte precheck must stay a necessary condition: an escaped type or tool
+ // name is still a candidate, and a body without either is returned untouched
+ // without the token scan and decode.
+diff --git a/backend/internal/handler/openai_codex_call_output_gate_test.go b/backend/internal/handler/openai_codex_call_output_gate_test.go
+index 6a7a7decb..77205af93 100644
+--- a/backend/internal/handler/openai_codex_call_output_gate_test.go
++++ b/backend/internal/handler/openai_codex_call_output_gate_test.go
+@@ -53,7 +53,7 @@ func TestCodexCallOutputGateAdmitsEveryRewrite(t *testing.T) {
+ 			parts = append(parts, items[rng.Intn(len(items))])
+ 		}
+ 		body := []byte(`{"model":"gpt-5","tools":[{"type":"function","name":"automation_update"}],"input":[` + strings.Join(parts, ",") + `]}`)
+-		_, rewritten := normalizeCodexCallOutputBootstrap(body, isCodexAutomationCandidate, false)
++		_, rewritten := normalizeCodexCallOutputBootstrap(body, isCodexAutomationCandidate, true)
+ 		if rewritten {
+ 			rewrites++
+ 			require.True(t, mayContainCodexCallOutputCandidate(body, "automation_update"), "%s", body)
+diff --git a/backend/internal/handler/openai_gateway_handler.go b/backend/internal/handler/openai_gateway_handler.go
+index c72c5f69b..280074a18 100644
+--- a/backend/internal/handler/openai_gateway_handler.go
++++ b/backend/internal/handler/openai_gateway_handler.go
+@@ -1865,7 +1865,10 @@ func normalizeCodexAutomationBootstrap(body []byte) ([]byte, bool) {
+ 	if !mayContainCodexCallOutputCandidate(body, "automation_update") {
+ 		return body, false
+ 	}
+-	return normalizeCodexCallOutputBootstrap(body, isCodexAutomationCandidate, false)
++	// 定时任务复用已有长对话时，会在历史调用上下文之后追加 automation_update heartbeat，
++	// 也可能携带 previous_response_id；它仍是客户端注入的触发消息而非历史工具调用的结果，
++	// 因此允许它与可明确配对的历史上下文共存。
++	return normalizeCodexCallOutputBootstrap(body, isCodexAutomationCandidate, true)
+ }
+ 
+ // mayContainCodexCallOutputCandidate is a necessary condition for a bootstrap
+@@ -1922,8 +1925,8 @@ func normalizeCodexCallOutputBootstrap(body []byte, isCandidate func(map[string]
+ 
+ 	// Responses built-ins follow the *_call / *_call_output naming convention,
+ 	// so classify by the wire type shape instead of maintaining an incomplete
+-	// allowlist. Delegation may coexist with historical anchors only when their
+-	// IDs make them unambiguous; automation retains the bootstrap-only boundary.
++	// allowlist. Delegation and automation may coexist with historical anchors
++	// only when their IDs make them unambiguous.
+ 	for _, raw := range input {
+ 		item, ok := raw.(map[string]any)
+ 		if !ok {
+@@ -1931,19 +1934,32 @@ func normalizeCodexCallOutputBootstrap(body []byte, isCandidate func(map[string]
+ 		}
+ 		typ := stringField(item, "type")
+ 		if isCandidate(item) {
+-			callIDValue, exists := item["call_id"]
+-			callID, isString := callIDValue.(string)
+-			if exists && (!isString || strings.TrimSpace(callID) != "") {
++			if !hasMissingOrBlankCallID(item) {
+ 				return body, false
+ 			}
+ 			continue
+ 		}
++		if allowHistoricalContext && isCodexCoexistingStandaloneOutput(item) {
++			continue
++		}
+ 		if typ == "item_reference" {
+ 			if allowHistoricalContext && strings.TrimSpace(stringField(item, "id")) != "" {
+ 				continue
+ 			}
+ 			return body, false
+ 		}
++		if isResponsesServerSideCallType(typ) {
++			if allowHistoricalContext {
++				continue
++			}
++			return body, false
++		}
++		if typ == "tool_search_call" {
++			if allowHistoricalContext && (strings.TrimSpace(stringField(item, "call_id")) != "" || strings.TrimSpace(stringField(item, "id")) != "") {
++				continue
++			}
++			return body, false
++		}
+ 		if strings.HasSuffix(typ, "_call") || isResponsesCallOutputType(typ) {
+ 			if allowHistoricalContext && strings.TrimSpace(stringField(item, "call_id")) != "" {
+ 				continue
+@@ -2040,6 +2056,48 @@ func isResponsesCallOutputType(typ string) bool {
+ 	return strings.HasSuffix(typ, "_call_output") || typ == "tool_search_output"
+ }
+ 
++// isResponsesServerSideCallType 识别服务端托管的 Responses *_call 历史项。
++// 这类项不与客户端 *_call_output 配对，协议上不带 call_id（且 store=false 回放可能无 id）。
++func isResponsesServerSideCallType(typ string) bool {
++	switch typ {
++	case "web_search_call", "x_search_call", "file_search_call", "code_interpreter_call", "image_generation_call", "mcp_call":
++		return true
++	default:
++		return false
++	}
++}
++
++func hasMissingOrBlankCallID(item map[string]any) bool {
++	callIDValue, exists := item["call_id"]
++	if !exists {
++		return true
++	}
++	callID, isString := callIDValue.(string)
++	return isString && strings.TrimSpace(callID) == ""
++}
++
++// isCodexCoexistingStandaloneOutput 允许同一请求中的合法兄弟 Codex ExternalMessage 共存：
++//  1. automation_update 与 delegation（create_thread/send_message_to_thread）可共存，避免两步归一化互相死锁；
++//  2. namespace=="agent" 的 standalone 环境上下文（如 browser_tabs/terminal_info）与 codex_app 任务触发独立，
++//     不应阻断 automation/delegation 归一化。
++//
++// 注意：不放行 codex_app/codex_tui 下畸形的非候选输出，保留原有拒绝语义。
++func isCodexCoexistingStandaloneOutput(item map[string]any) bool {
++	if !hasMissingOrBlankCallID(item) {
++		return false
++	}
++	if isCodexAutomationCandidate(item) || isCodexDelegationCandidate(item) {
++		return true
++	}
++	if stringField(item, "type") != "function_call_output" ||
++		stringField(item, "namespace") != "agent" ||
++		strings.TrimSpace(stringField(item, "name")) == "" {
++		return false
++	}
++	_, ok := item["output"].(string)
++	return ok
++}
++
+ func isCodexDelegationCandidate(item map[string]any) bool {
+ 	if stringField(item, "type") != "function_call_output" ||
+ 		!isCodexDelegationTool(stringField(item, "namespace"), stringField(item, "name")) {
+@@ -2134,77 +2192,107 @@ func validCodexAutomationLastRun(value string) bool {
+ 	return err == nil && runAt.UnixMilli() == epochMillis
+ }
+ 
++// validCodexAutomationHeartbeat 校验 Codex Desktop 生成的 <heartbeat> 触发信封。
++// Codex Desktop 通过字符串拼接写入 <instructions> 正文，不会对用户 prompt 中的
++// `&`、`<OrderNo>` 等字符做 XML 转义，因此外层标签仍按精确字面量严格校验，
++// 而 <instructions>...</instructions> 内部作为原始文本提取。
+ func validCodexAutomationHeartbeat(value string) bool {
+-	decoder := xml.NewDecoder(strings.NewReader(value))
+-	var rootSeen, automationIDSeen bool
+-	var childName string
+-	var childText bytes.Buffer
+-	fields := make(map[string]string)
+-	depth := 0
++	rest := strings.TrimSpace(value)
++	if !strings.HasPrefix(rest, "<heartbeat>") || !strings.HasSuffix(rest, "</heartbeat>") {
++		return false
++	}
++	inner := rest[len("<heartbeat>") : len(rest)-len("</heartbeat>")]
++
++	fields := make(map[string]string, 3)
+ 	for {
+-		token, err := decoder.Token()
+-		if err == io.EOF {
+-			id := fields["automation_id"]
+-			timestamp, hasTime := fields["current_time_iso"]
+-			instructions, hasInstructions := fields["instructions"]
+-			if hasTime != hasInstructions {
+-				return false
+-			}
+-			if hasTime {
+-				if _, err := time.Parse(time.RFC3339Nano, timestamp); err != nil || strings.TrimSpace(instructions) == "" {
+-					return false
+-				}
+-			}
+-			return rootSeen && automationIDSeen && depth == 0 &&
+-				strings.TrimSpace(id) == id && validCodexAutomationID(id)
++		inner = strings.TrimSpace(inner)
++		if inner == "" {
++			break
++		}
++		var tagName, closeTag string
++		switch {
++		case strings.HasPrefix(inner, "<automation_id>"):
++			tagName, closeTag = "automation_id", "</automation_id>"
++		case strings.HasPrefix(inner, "<current_time_iso>"):
++			tagName, closeTag = "current_time_iso", "</current_time_iso>"
++		case strings.HasPrefix(inner, "<instructions>"):
++			tagName, closeTag = "instructions", "</instructions>"
++		default:
++			return false
+ 		}
+-		if err != nil {
++		if _, duplicate := fields[tagName]; duplicate {
+ 			return false
+ 		}
+-		switch current := token.(type) {
+-		case xml.StartElement:
+-			depth++
+-			if current.Name.Space != "" || len(current.Attr) != 0 || depth > 2 {
+-				return false
+-			}
+-			if depth == 1 {
+-				if rootSeen || current.Name.Local != "heartbeat" {
+-					return false
+-				}
+-				rootSeen = true
+-			} else {
+-				childName = current.Name.Local
+-				switch childName {
+-				case "automation_id", "current_time_iso", "instructions":
+-				default:
+-					return false
+-				}
+-				if _, duplicate := fields[childName]; duplicate {
+-					return false
+-				}
+-				childText.Reset()
+-			}
+-		case xml.EndElement:
+-			if current.Name.Space != "" {
+-				return false
+-			}
+-			if depth == 2 {
+-				fields[childName] = childText.String()
+-				automationIDSeen = automationIDSeen || childName == "automation_id"
+-			}
+-			depth--
+-			if depth < 0 {
+-				return false
++		inner = inner[len("<")+len(tagName)+len(">"):]
++		var end int
++		if tagName == "instructions" {
++			end = findHeartbeatInstructionsEnd(inner, fields)
++		} else {
++			end = strings.Index(inner, closeTag)
++		}
++		if end < 0 {
++			return false
++		}
++		fields[tagName] = inner[:end]
++		inner = inner[end+len(closeTag):]
++	}
++
++	id, hasID := fields["automation_id"]
++	if !hasID || strings.TrimSpace(id) != id || !validCodexAutomationID(id) {
++		return false
++	}
++	timestamp, hasTime := fields["current_time_iso"]
++	instructions, hasInstructions := fields["instructions"]
++	if hasTime != hasInstructions {
++		return false
++	}
++	if hasTime {
++		if strings.TrimSpace(timestamp) != timestamp {
++			return false
++		}
++		if _, err := time.Parse(time.RFC3339Nano, timestamp); err != nil {
++			return false
++		}
++		if strings.TrimSpace(instructions) == "" || strings.Contains(instructions, "</heartbeat>") {
++			return false
++		}
++	}
++	return true
++}
++
++// findHeartbeatInstructionsEnd 寻找与当前 <instructions> 配对的结束标签偏移。
++// 允许正文内包含字面量 `</instructions>`，仅当其后（跳过空白）紧跟信封结尾或尚未出现的
++// 合法兄弟标签（`<automation_id>` / `<current_time_iso>`）时才视为结束边界；
++// 若其后紧跟重复标签，直接返回 -1 拒绝。
++func findHeartbeatInstructionsEnd(inner string, fields map[string]string) int {
++	const closeTag = "</instructions>"
++	offset := 0
++	for {
++		rel := strings.Index(inner[offset:], closeTag)
++		if rel < 0 {
++			return -1
++		}
++		end := offset + rel
++		after := strings.TrimSpace(inner[end+len(closeTag):])
++		if after == "" {
++			return end
++		}
++		if strings.HasPrefix(after, "<instructions>") {
++			return -1
++		}
++		if strings.HasPrefix(after, "<automation_id>") {
++			if _, seen := fields["automation_id"]; !seen {
++				return end
+ 			}
+-		case xml.CharData:
+-			if depth == 2 {
+-				_, _ = childText.Write(current)
+-			} else if len(bytes.TrimSpace(current)) != 0 {
+-				return false
++			return -1
++		}
++		if strings.HasPrefix(after, "<current_time_iso>") {
++			if _, seen := fields["current_time_iso"]; !seen {
++				return end
+ 			}
+-		case xml.Comment, xml.ProcInst, xml.Directive:
+-			return false
++			return -1
+ 		}
++		offset = end + len(closeTag)
+ 	}
+ }
+ 
+diff --git a/backend/internal/service/openai_codex_transform.go b/backend/internal/service/openai_codex_transform.go
+index 6cfa79e71..27062cda6 100644
+--- a/backend/internal/service/openai_codex_transform.go
++++ b/backend/internal/service/openai_codex_transform.go
+@@ -1790,20 +1790,22 @@ func filterCodexInputWithOptions(input []any, opts codexInputFilterOptions) []an
+ 		}
+ 
+ 		if isCodexToolCallItemType(typ) {
+-			callID, ok := m["call_id"].(string)
+-			if !ok || strings.TrimSpace(callID) == "" {
+-				if id, ok := m["id"].(string); ok && strings.TrimSpace(id) != "" {
+-					callID = id
+-					ensureCopy()
+-					newItem["call_id"] = callID
++			if !isCodexExternalMessageOutputMap(m, typ) {
++				callID, ok := m["call_id"].(string)
++				if !ok || strings.TrimSpace(callID) == "" {
++					if id, ok := m["id"].(string); ok && strings.TrimSpace(id) != "" {
++						callID = id
++						ensureCopy()
++						newItem["call_id"] = callID
++					}
+ 				}
+-			}
+ 
+-			if callID != "" {
+-				fixedCallID := fixCallIDPrefix(callID)
+-				if fixedCallID != callID {
+-					ensureCopy()
+-					newItem["call_id"] = fixedCallID
++				if callID != "" {
++					fixedCallID := fixCallIDPrefix(callID)
++					if fixedCallID != callID {
++						ensureCopy()
++						newItem["call_id"] = fixedCallID
++					}
+ 				}
+ 			}
+ 		}
+@@ -1852,6 +1854,24 @@ func filterCodexInputWithOptions(input []any, opts codexInputFilterOptions) []an
+ 	return filtered
+ }
+ 
++// isCodexExternalMessageOutputMap 识别 Codex ExternalMessage 形态的 standalone
++// function_call_output（无 call_id 或空白 call_id，且带有非空字符串 name）。
++// 这类项不是工具调用回执，不能把其 id 提升为 call_id，否则 OAuth 路径的孤儿清理会把它静默丢弃，
++// WSv2 路径也会因伪造出无对应 function_call 的 call_id 触发上游 400。
++func isCodexExternalMessageOutputMap(item map[string]any, typ string) bool {
++	if !strings.EqualFold(strings.TrimSpace(typ), "function_call_output") {
++		return false
++	}
++	if callIDVal, exists := item["call_id"]; exists {
++		callID, ok := callIDVal.(string)
++		if !ok || strings.TrimSpace(callID) != "" {
++			return false
++		}
++	}
++	name, ok := item["name"].(string)
++	return ok && strings.TrimSpace(name) != ""
++}
++
+ func isCodexToolCallItemType(typ string) bool {
+ 	switch typ {
+ 	case "function_call",
+diff --git a/backend/internal/service/openai_gateway_forward.go b/backend/internal/service/openai_gateway_forward.go
+index 3f653501f..609aa6891 100644
+--- a/backend/internal/service/openai_gateway_forward.go
++++ b/backend/internal/service/openai_gateway_forward.go
+@@ -135,7 +135,13 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
+ 		keepToolCallNamespaces := shouldKeepOpenAIResponsesToolCallNamespaces(
+ 			account, wsDecision.Transport, passthroughEnabled, compactPath, body,
+ 		)
+-		body, err = stripOpenAIResponsesInputNamespaces(body, keepToolCallNamespaces)
++		keepExternalMessageNamespaces := shouldKeepOpenAIResponsesExternalMessageNamespaces(
++			account, wsDecision.Transport, passthroughEnabled, compactPath,
++		)
++		body, err = stripOpenAIResponsesInputNamespacesWithOptions(body, openAIResponsesInputNamespaceStripOptions{
++			keepToolCallNamespaces:        keepToolCallNamespaces,
++			keepExternalMessageNamespaces: keepExternalMessageNamespaces,
++		})
+ 		if err != nil {
+ 			setOpsUpstreamError(c, http.StatusBadRequest, err.Error(), "")
+ 			c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{
+diff --git a/backend/internal/service/openai_responses_namespace.go b/backend/internal/service/openai_responses_namespace.go
+index 99276eccb..a9b714c54 100644
+--- a/backend/internal/service/openai_responses_namespace.go
++++ b/backend/internal/service/openai_responses_namespace.go
+@@ -164,10 +164,85 @@ var openAIResponsesToolCallItemTypes = map[string]bool{
+ 	"mcp_tool_call":    true,
+ }
+ 
++// shouldKeepOpenAIResponsesExternalMessageNamespaces 判定清理 input 残留 namespace 时
++// 是否保留 Codex ExternalMessage（无 call_id、带 name 与 namespace 的 function_call_output）
++// 上的 namespace。
++//
++// Codex 0.167+ 使用此类 standalone function_call_output 传递外部上下文（如 agent.*、
++// codex_app.automation_update 等）。非 compact 且未开启摊平的 OAuth / API Key 转发
++// 若把该字段剥离，兼容 Codex 协议的上游会将其误判为 "named result without namespace"
++// 并直接 400；而标准 Responses API 本身同样会拒绝无 call_id 的 function_call_output，
++// 因此在非 compact、非摊平路径上保留该字段不会增加回归风险。
++func shouldKeepOpenAIResponsesExternalMessageNamespaces(
++	account *Account,
++	transport OpenAIUpstreamTransport,
++	passthroughEnabled bool,
++	compactPath bool,
++) bool {
++	if account == nil || compactPath {
++		return false
++	}
++	if account.IsOpenAIApiKey() {
++		return true
++	}
++	if !account.IsOpenAIOAuthLike() {
++		return false
++	}
++	return !shouldFlattenOpenAIResponsesNamespaces(account, transport, passthroughEnabled, compactPath)
++}
++
+ func isOpenAIResponsesToolCallItemType(itemType string) bool {
+ 	return openAIResponsesToolCallItemTypes[strings.ToLower(strings.TrimSpace(itemType))]
+ }
+ 
++// isCodexExternalMessageOutputItem 识别 Codex ExternalMessage 形态的 standalone
++// function_call_output（缺失或空白 call_id，且同时带有非空字符串 name 与 namespace）。
++// 单次遍历 item 同时校验重复键：任意关键字段（type/call_id/name/namespace）重复或类型非字符串
++// 一律返回 false，避免 gjson 首键语义与上游尾键语义不一致导致走私。
++func isCodexExternalMessageOutputItem(item gjson.Result) bool {
++	if !item.IsObject() {
++		return false
++	}
++	var (
++		typeCount, callIDCount, nameCount, nsCount int
++		validType, validName, validNS              bool
++		invalidCallID                              bool
++	)
++	item.ForEach(func(key, val gjson.Result) bool {
++		switch key.String() {
++		case "type":
++			typeCount++
++			if typeCount > 1 || val.Type != gjson.String {
++				return false
++			}
++			validType = strings.EqualFold(strings.TrimSpace(val.String()), "function_call_output")
++		case "call_id":
++			callIDCount++
++			if callIDCount > 1 || val.Type != gjson.String || strings.TrimSpace(val.String()) != "" {
++				invalidCallID = true
++				return false
++			}
++		case "name":
++			nameCount++
++			if nameCount > 1 || val.Type != gjson.String {
++				return false
++			}
++			validName = strings.TrimSpace(val.String()) != ""
++		case "namespace":
++			nsCount++
++			if nsCount > 1 || val.Type != gjson.String {
++				return false
++			}
++			validNS = strings.TrimSpace(val.String()) != ""
++		}
++		return true
++	})
++	return typeCount == 1 && validType &&
++		callIDCount <= 1 && !invalidCallID &&
++		nameCount == 1 && validName &&
++		nsCount == 1 && validNS
++}
++
+ func flattenOpenAIResponsesNamespaces(c *gin.Context, body []byte) ([]byte, error) {
+ 	if !bytes.Contains(body, openAIResponsesNamespaceFieldBytes) {
+ 		return body, nil
+@@ -191,6 +266,11 @@ func flattenOpenAIResponsesNamespaces(c *gin.Context, body []byte) ([]byte, erro
+ 	return rebuilt, nil
+ }
+ 
++type openAIResponsesInputNamespaceStripOptions struct {
++	keepToolCallNamespaces        bool
++	keepExternalMessageNamespaces bool
++}
++
+ // stripOpenAIResponsesInputNamespaces removes namespace only from direct input
+ // array items. Namespace declarations and nested namespace fields are left
+ // untouched. Rebuilding the input array once keeps this linear for long
+@@ -204,6 +284,12 @@ func flattenOpenAIResponsesNamespaces(c *gin.Context, body []byte) ([]byte, erro
+ // namespace，让 Codex 调用能按上游要求原样回传；判定见
+ // shouldKeepOpenAIResponsesToolCallNamespaces。
+ func stripOpenAIResponsesInputNamespaces(body []byte, keepToolCallNamespaces bool) ([]byte, error) {
++	return stripOpenAIResponsesInputNamespacesWithOptions(body, openAIResponsesInputNamespaceStripOptions{
++		keepToolCallNamespaces: keepToolCallNamespaces,
++	})
++}
++
++func stripOpenAIResponsesInputNamespacesWithOptions(body []byte, opts openAIResponsesInputNamespaceStripOptions) ([]byte, error) {
+ 	if !bytes.Contains(body, openAIResponsesNamespaceFieldBytes) {
+ 		return body, nil
+ 	}
+@@ -223,7 +309,8 @@ func stripOpenAIResponsesInputNamespaces(body []byte, keepToolCallNamespaces boo
+ 	var stripErr error
+ 	input.ForEach(func(_, item gjson.Result) bool {
+ 		if !item.IsObject() || !item.Get("namespace").Exists() ||
+-			(keepToolCallNamespaces && isOpenAIResponsesToolCallItemType(item.Get("type").String())) {
++			(opts.keepToolCallNamespaces && isOpenAIResponsesToolCallItemType(item.Get("type").String())) ||
++			(opts.keepExternalMessageNamespaces && isCodexExternalMessageOutputItem(item)) {
+ 			return true
+ 		}
+ 		itemBody, err := sjson.Delete(item.Raw, "namespace")
+diff --git a/backend/internal/service/openai_responses_namespace_benchmark_test.go b/backend/internal/service/openai_responses_namespace_benchmark_test.go
+index 7cd84ff96..0fc02864c 100644
+--- a/backend/internal/service/openai_responses_namespace_benchmark_test.go
++++ b/backend/internal/service/openai_responses_namespace_benchmark_test.go
+@@ -64,3 +64,27 @@ func BenchmarkStripOpenAIResponsesInputNamespaces(b *testing.B) {
+ func BenchmarkStripOpenAIResponsesInputNamespacesLegacy(b *testing.B) {
+ 	benchmarkStripOpenAIResponsesInputNamespaces(b, "legacy", legacyStripOpenAIResponsesInputNamespaces)
+ }
++
++func BenchmarkStripOpenAIResponsesInputNamespacesKeepExternalMessage(b *testing.B) {
++	body := []byte(`{"tools":[{"type":"function","name":"exec"}],"input":[` +
++		`{"type":"function_call_output","id":"fco_1","namespace":"agent","name":"browser_tabs","output":"` + strings.Repeat("x", 1<<20) + `"},` +
++		`{"type":"message","role":"user","content":"hi"}]}`)
++	opts := openAIResponsesInputNamespaceStripOptions{
++		keepToolCallNamespaces:        false,
++		keepExternalMessageNamespaces: true,
++	}
++	out, err := stripOpenAIResponsesInputNamespacesWithOptions(body, opts)
++	if err != nil || !bytes.Equal(body, out) {
++		b.Fatalf("expected no-op preservation, err=%v", err)
++	}
++	b.ReportAllocs()
++	b.SetBytes(int64(len(body)))
++	b.ResetTimer()
++	for i := 0; i < b.N; i++ {
++		out, err = stripOpenAIResponsesInputNamespacesWithOptions(body, opts)
++		if err != nil {
++			b.Fatal(err)
++		}
++		runtime.KeepAlive(out)
++	}
++}
+diff --git a/backend/internal/service/openai_responses_namespace_forward_test.go b/backend/internal/service/openai_responses_namespace_forward_test.go
+index badfae118..36932d0b3 100644
+--- a/backend/internal/service/openai_responses_namespace_forward_test.go
++++ b/backend/internal/service/openai_responses_namespace_forward_test.go
+@@ -208,3 +208,130 @@ func TestOpenAIGatewayService_ForwardClearsStaleNamespaceNames(t *testing.T) {
+ 	require.NoError(t, err)
+ 	require.Empty(t, openAIResponsesNamespaceNames(c))
+ }
++
++// API Key 转发 Codex 请求时，即使顶层 tools 没有 type:"namespace" 声明，
++// 也必须保留 Codex ExternalMessage（无 call_id、带 name+namespace 的 function_call_output）
++// 上的 namespace，避免兼容上游报 "named result without namespace" 400；
++// 同时仍清理普通带 call_id 输出项和 message 上的残留 namespace。
++func TestOpenAIGatewayService_APIKeyPreservesCodexExternalMessageNamespace(t *testing.T) {
++	body := []byte(`{
++		"model":"gpt-6.1-sol",
++		"stream":false,
++		"tools":[{"type":"function","name":"exec","parameters":{"type":"object"}}],
++		"input":[
++			{"type":"function_call","call_id":"call_1","name":"exec","arguments":"{}"},
++			{"type":"function_call_output","call_id":"call_1","namespace":"leftover","name":"exec","output":"ok"},
++			{"type":"function_call_output","id":"fco_ext_1","namespace":"agent","name":"browser_tabs","output":"<tabs/>"},
++			{"type":"function_call_output","id":"fco_ext_2","namespace":"codex_app","name":"automation_update","output":"<heartbeat/>"},
++			{"type":"message","role":"user","namespace":"leftover","content":[{"type":"input_text","text":"hello"}]}
++		]
++	}`)
++	upstream := &httpUpstreamRecorder{responses: []*http.Response{
++		newOpenAIRejectedFieldTestResponse(http.StatusOK, namespaceForwardOKResponse),
++	}}
++	c := newOpenAIRejectedFieldTestContext(body)
++
++	result, err := newOpenAIRejectedFieldTestService(upstream).Forward(
++		context.Background(), c, newOpenAIRejectedFieldTestAccount(), body,
++	)
++
++	require.NoError(t, err)
++	require.NotNil(t, result)
++	require.Len(t, upstream.bodies, 1)
++	forwarded := upstream.bodies[0]
++
++	require.False(t, gjson.GetBytes(forwarded, "input.1.namespace").Exists(), "带 call_id 的普通输出项仍应清理残留 namespace")
++	require.Equal(t, "agent", gjson.GetBytes(forwarded, "input.2.namespace").String(), "agent ExternalMessage 必须保留 namespace")
++	require.Equal(t, "codex_app", gjson.GetBytes(forwarded, "input.3.namespace").String(), "codex_app ExternalMessage 必须保留 namespace")
++	require.False(t, gjson.GetBytes(forwarded, "input.4.namespace").Exists(), "普通 message 仍应清理残留 namespace")
++}
++
++// OAuth 非 compact、非摊平转发时，必须保留 Codex ExternalMessage（含 id）的原生形态与 namespace，
++// 不得把 id 提升为 call_id 导致孤儿清理将其静默丢弃。
++func TestOpenAIGatewayService_OAuthPreservesCodexExternalMessageNamespace(t *testing.T) {
++	body := []byte(`{
++		"model":"gpt-5.6-terra",
++		"stream":false,
++		"instructions":"test",
++		"input":[
++			{"type":"function_call_output","id":"fco_ext_1","namespace":"agent","name":"browser_tabs","output":"<tabs/>"},
++			{"type":"message","role":"user","namespace":"leftover","content":[{"type":"input_text","text":"hi"}]}
++		]
++	}`)
++	upstream := &httpUpstreamRecorder{responses: []*http.Response{
++		newOpenAIRejectedFieldTestResponse(http.StatusOK, namespaceForwardOKResponse),
++	}}
++	c := newOpenAIRejectedFieldTestContext(body)
++
++	result, err := newOpenAIRejectedFieldTestService(upstream).Forward(
++		context.Background(), c, newOpenAIOAuthNamespaceTestAccount(), body,
++	)
++
++	require.NoError(t, err)
++	require.NotNil(t, result)
++	require.Len(t, upstream.bodies, 1)
++	forwarded := upstream.bodies[0]
++
++	require.Len(t, gjson.GetBytes(forwarded, "input").Array(), 2, "ExternalMessage 不得被孤儿清理静默丢弃")
++	require.Equal(t, "function_call_output", gjson.GetBytes(forwarded, "input.0.type").String())
++	require.Equal(t, "agent", gjson.GetBytes(forwarded, "input.0.namespace").String())
++	require.Equal(t, "browser_tabs", gjson.GetBytes(forwarded, "input.0.name").String())
++	require.False(t, gjson.GetBytes(forwarded, "input.0.call_id").Exists(), "不得把 ExternalMessage 的 id 伪造为 call_id")
++	require.Equal(t, "message", gjson.GetBytes(forwarded, "input.1.type").String())
++	require.False(t, gjson.GetBytes(forwarded, "input.1.namespace").Exists())
++}
++
++// compact 与 flatten 模式下仍全量剥离 ExternalMessage 的 namespace，同时保留该项本身（不伪造 call_id、不静默丢弃）。
++func TestOpenAIGatewayService_CompactAndFlattenStillStripExternalMessageNamespace(t *testing.T) {
++	body := []byte(`{
++		"model":"gpt-5.6-terra",
++		"stream":false,
++		"instructions":"test",
++		"input":[
++			{"type":"function_call_output","id":"fco_ext_1","namespace":"agent","name":"browser_tabs","output":"<tabs/>"}
++		]
++	}`)
++
++	t.Run("oauth_compact", func(t *testing.T) {
++		upstream := &httpUpstreamRecorder{responses: []*http.Response{
++			newOpenAIRejectedFieldTestResponse(http.StatusOK, namespaceForwardOKResponse),
++		}}
++		c := newOpenAIRejectedFieldTestContext(body)
++		c.Request.URL.Path = "/v1/responses/compact"
++
++		result, err := newOpenAIRejectedFieldTestService(upstream).Forward(
++			context.Background(), c, newOpenAIOAuthNamespaceTestAccount(), body,
++		)
++		require.NoError(t, err)
++		require.NotNil(t, result)
++		require.Len(t, upstream.bodies, 1)
++		forwarded := upstream.bodies[0]
++		require.Len(t, gjson.GetBytes(forwarded, "input").Array(), 1)
++		require.Equal(t, "function_call_output", gjson.GetBytes(forwarded, "input.0.type").String())
++		require.Equal(t, "browser_tabs", gjson.GetBytes(forwarded, "input.0.name").String())
++		require.False(t, gjson.GetBytes(forwarded, "input.0.call_id").Exists())
++		require.False(t, gjson.GetBytes(forwarded, "input.0.namespace").Exists())
++	})
++
++	t.Run("oauth_flatten", func(t *testing.T) {
++		upstream := &httpUpstreamRecorder{responses: []*http.Response{
++			newOpenAIRejectedFieldTestResponse(http.StatusOK, namespaceForwardOKResponse),
++		}}
++		c := newOpenAIRejectedFieldTestContext(body)
++		account := newOpenAIOAuthNamespaceTestAccount()
++		account.Extra = map[string]any{"openai_responses_flatten_namespaces": true}
++
++		result, err := newOpenAIRejectedFieldTestService(upstream).Forward(
++			context.Background(), c, account, body,
++		)
++		require.NoError(t, err)
++		require.NotNil(t, result)
++		require.Len(t, upstream.bodies, 1)
++		forwarded := upstream.bodies[0]
++		require.Len(t, gjson.GetBytes(forwarded, "input").Array(), 1)
++		require.Equal(t, "function_call_output", gjson.GetBytes(forwarded, "input.0.type").String())
++		require.Equal(t, "browser_tabs", gjson.GetBytes(forwarded, "input.0.name").String())
++		require.False(t, gjson.GetBytes(forwarded, "input.0.call_id").Exists())
++		require.False(t, gjson.GetBytes(forwarded, "input.0.namespace").Exists())
++	})
++}
+diff --git a/backend/internal/service/openai_responses_namespace_test.go b/backend/internal/service/openai_responses_namespace_test.go
+index 22364c626..2a540b778 100644
+--- a/backend/internal/service/openai_responses_namespace_test.go
++++ b/backend/internal/service/openai_responses_namespace_test.go
+@@ -281,3 +281,117 @@ func TestStripOpenAIResponsesInputNamespacesKeepsToolCallNamespaces(t *testing.T
+ 		require.False(t, gjson.GetBytes(strippedAll, "input."+strconv.Itoa(index)+".namespace").Exists())
+ 	}
+ }
++
++func TestShouldKeepOpenAIResponsesExternalMessageNamespaces(t *testing.T) {
++	oauth := &Account{Platform: PlatformOpenAI, Type: AccountTypeOAuth}
++	apiKey := &Account{Platform: PlatformOpenAI, Type: AccountTypeAPIKey}
++	setupToken := &Account{Platform: PlatformOpenAI, Type: AccountTypeSetupToken}
++	grokOAuth := &Account{Platform: PlatformGrok, Type: AccountTypeOAuth}
++	flattenOAuth := &Account{
++		Platform: PlatformOpenAI,
++		Type:     AccountTypeOAuth,
++		Extra:    map[string]any{"openai_responses_flatten_namespaces": true},
++	}
++
++	tests := []struct {
++		name               string
++		account            *Account
++		transport          OpenAIUpstreamTransport
++		passthroughEnabled bool
++		compactPath        bool
++		want               bool
++	}{
++		{name: "oauth_http_keeps", account: oauth, transport: OpenAIUpstreamTransportHTTPSSE, want: true},
++		{name: "oauth_http_passthrough_keeps", account: oauth, transport: OpenAIUpstreamTransportHTTPSSE, passthroughEnabled: true, want: true},
++		{name: "oauth_compact_strips", account: oauth, transport: OpenAIUpstreamTransportHTTPSSE, compactPath: true, want: false},
++		{name: "oauth_flatten_enabled_strips", account: flattenOAuth, transport: OpenAIUpstreamTransportHTTPSSE, want: false},
++		{name: "apikey_http_keeps", account: apiKey, transport: OpenAIUpstreamTransportHTTPSSE, want: true},
++		{name: "apikey_compact_strips", account: apiKey, transport: OpenAIUpstreamTransportHTTPSSE, compactPath: true, want: false},
++		{name: "setup_token_keeps", account: setupToken, transport: OpenAIUpstreamTransportHTTPSSE, want: true},
++		{name: "grok_oauth_strips", account: grokOAuth, transport: OpenAIUpstreamTransportHTTPSSE, want: false},
++		{name: "nil_account_strips", account: nil, transport: OpenAIUpstreamTransportHTTPSSE, want: false},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			require.Equal(t, tt.want, shouldKeepOpenAIResponsesExternalMessageNamespaces(
++				tt.account, tt.transport, tt.passthroughEnabled, tt.compactPath,
++			))
++		})
++	}
++}
++
++func TestStripOpenAIResponsesInputNamespacesKeepsCodexExternalMessages(t *testing.T) {
++	body := []byte(`{
++		"input":[
++			{"type":"function_call_output","id":"fco_1","namespace":"codex_app","name":"automation_update","output":"<heartbeat/>"},
++			{"type":"function_call_output","id":"fco_2","call_id":"","namespace":"agent","name":"browser_tabs","output":"tabs"},
++			{"type":"function_call_output","id":"fco_3","call_id":"   ","namespace":"agent","name":"terminal_info","output":"tty"},
++			{"type":"function_call_output","call_id":"call_1","namespace":"codex_app","name":"exec","output":"ok"},
++			{"type":"function_call_output","namespace":"leftover","output":"ok"},
++			{"type":"function_call_output","call_id":null,"namespace":"agent","name":"browser_tabs","output":"bad"},
++			{"type":"function_call_output","call_id":42,"namespace":"agent","name":"browser_tabs","output":"bad"},
++			{"type":"function_call_output","namespace":"","name":"browser_tabs","output":"bad"},
++			{"type":"function_call_output","namespace":"agent","name":"","output":"bad"},
++			{"type":"function_call","namespace":"collaboration","name":"spawn_agent","call_id":"call_2","arguments":"{}"},
++			{"type":"message","namespace":"leftover","role":"user","content":"hi"}
++		]
++	}`)
++
++	// 仅保留 ExternalMessage（模拟 API Key 未声明 namespace 工具时）：
++	// 前 3 个合法 ExternalMessage 保留 namespace，其余全部清理（含普通 tool output 和未声明工具的 function_call）。
++	got, err := stripOpenAIResponsesInputNamespacesWithOptions(body, openAIResponsesInputNamespaceStripOptions{
++		keepToolCallNamespaces:        false,
++		keepExternalMessageNamespaces: true,
++	})
++	require.NoError(t, err)
++	require.Equal(t, "codex_app", gjson.GetBytes(got, "input.0.namespace").String())
++	require.Equal(t, "agent", gjson.GetBytes(got, "input.1.namespace").String())
++	require.Equal(t, "agent", gjson.GetBytes(got, "input.2.namespace").String())
++	for index := 3; index <= 10; index++ {
++		require.False(t, gjson.GetBytes(got, "input."+strconv.Itoa(index)+".namespace").Exists(), "input.%d", index)
++	}
++
++	// 同时保留工具调用项与 ExternalMessage：input.9 的 function_call 也保留 namespace。
++	gotBoth, err := stripOpenAIResponsesInputNamespacesWithOptions(body, openAIResponsesInputNamespaceStripOptions{
++		keepToolCallNamespaces:        true,
++		keepExternalMessageNamespaces: true,
++	})
++	require.NoError(t, err)
++	require.Equal(t, "codex_app", gjson.GetBytes(gotBoth, "input.0.namespace").String())
++	require.Equal(t, "agent", gjson.GetBytes(gotBoth, "input.1.namespace").String())
++	require.Equal(t, "agent", gjson.GetBytes(gotBoth, "input.2.namespace").String())
++	require.Equal(t, "collaboration", gjson.GetBytes(gotBoth, "input.9.namespace").String())
++	for _, index := range []int{3, 4, 5, 6, 7, 8, 10} {
++		require.False(t, gjson.GetBytes(gotBoth, "input."+strconv.Itoa(index)+".namespace").Exists(), "input.%d", index)
++	}
++
++	// 关闭保留（compact / flatten 模式）：所有项包括 ExternalMessage 均清理。
++	gotNone, err := stripOpenAIResponsesInputNamespacesWithOptions(body, openAIResponsesInputNamespaceStripOptions{})
++	require.NoError(t, err)
++	for index := 0; index <= 10; index++ {
++		require.False(t, gjson.GetBytes(gotNone, "input."+strconv.Itoa(index)+".namespace").Exists(), "input.%d", index)
++	}
++
++	// 重复键走私防护：任意关键字段（type/call_id/name/namespace）重复时不得豁免清理。
++	smuggled := []struct {
++		name string
++		item string
++	}{
++		{"duplicate_call_id", `{"type":"function_call_output","call_id":"","call_id":"call_real","namespace":"leftover","name":"exec","output":"ok"}`},
++		{"duplicate_type", `{"type":"function_call_output","type":"message","namespace":"leftover","name":"x","role":"user","content":"hi"}`},
++		{"duplicate_namespace", `{"type":"function_call_output","namespace":"agent","namespace":null,"name":"browser_tabs","output":"ok"}`},
++		{"duplicate_name", `{"type":"function_call_output","name":"browser_tabs","name":"","namespace":"leftover","output":"ok"}`},
++	}
++	for _, tc := range smuggled {
++		t.Run(tc.name, func(t *testing.T) {
++			require.False(t, isCodexExternalMessageOutputItem(gjson.Parse(tc.item)))
++			req := []byte(`{"input":[` + tc.item + `]}`)
++			stripped, err := stripOpenAIResponsesInputNamespacesWithOptions(req, openAIResponsesInputNamespaceStripOptions{
++				keepToolCallNamespaces:        true,
++				keepExternalMessageNamespaces: true,
++			})
++			require.NoError(t, err)
++			require.NotEqual(t, string(req), string(stripped), "smuggled duplicate-key item must not be exempted")
++		})
++	}
++}
+diff --git a/backend/internal/service/openai_responses_rejected_field_retry.go b/backend/internal/service/openai_responses_rejected_field_retry.go
+index eca75c88b..18fc353df 100644
+--- a/backend/internal/service/openai_responses_rejected_field_retry.go
++++ b/backend/internal/service/openai_responses_rejected_field_retry.go
+@@ -398,9 +398,14 @@ func removeOpenAIResponsesRejectedReasoningContentAtIndex(body []byte, index int
+ 
+ func removeOpenAIResponsesRejectedNamespaceAtIndex(body []byte, index int) ([]byte, string, bool, error) {
+ 	itemPath := fmt.Sprintf("input.%d", index)
+-	itemType := strings.ToLower(strings.TrimSpace(gjson.GetBytes(body, itemPath+".type").String()))
++	item := gjson.GetBytes(body, itemPath)
++	itemType := strings.ToLower(strings.TrimSpace(item.Get("type").String()))
+ 	switch itemType {
+ 	case "function_call", "tool_call", "custom_tool_call", "mcp_tool_call":
++	case "function_call_output":
++		if !isCodexExternalMessageOutputItem(item) {
++			return nil, "", false, nil
++		}
+ 	default:
+ 		return nil, "", false, nil
+ 	}
+diff --git a/backend/internal/service/openai_responses_rejected_field_retry_test.go b/backend/internal/service/openai_responses_rejected_field_retry_test.go
+index 4ed3e3ba2..7712cf356 100644
+--- a/backend/internal/service/openai_responses_rejected_field_retry_test.go
++++ b/backend/internal/service/openai_responses_rejected_field_retry_test.go
+@@ -152,6 +152,24 @@ func TestNormalizeOpenAIResponsesRejectedFieldRetryBodyBindsNamespacePathToRejec
+ 	require.False(t, gjson.GetBytes(retryBody, "input.1.namespace").Exists())
+ }
+ 
++func TestNormalizeOpenAIResponsesRejectedFieldRetryBodyStripsExternalMessageNamespace(t *testing.T) {
++	body := []byte(`{"input":[{"type":"function_call_output","id":"fco_1","namespace":"agent","name":"browser_tabs","output":"<tabs/>"},{"type":"function_call_output","call_id":"call_1","namespace":"leftover","name":"exec","output":"ok"}]}`)
++	responseBody := []byte(`{"error":{"code":"unknown_parameter","message":"Unknown parameter: 'input[0].namespace'.","param":"input[0].namespace"}}`)
++
++	retryBody, _, changed, err := normalizeOpenAIResponsesRejectedFieldRetryBody(http.StatusBadRequest, body, responseBody)
++	require.NoError(t, err)
++	require.True(t, changed)
++	require.False(t, gjson.GetBytes(retryBody, "input.0.namespace").Exists())
++	require.Equal(t, "browser_tabs", gjson.GetBytes(retryBody, "input.0.name").String())
++
++	// 带有效 call_id 的普通 function_call_output 不会被此反应式分支处理。
++	ordinaryResp := []byte(`{"error":{"code":"unknown_parameter","message":"Unknown parameter: 'input[1].namespace'.","param":"input[1].namespace"}}`)
++	retryBody, _, changed, err = normalizeOpenAIResponsesRejectedFieldRetryBody(http.StatusBadRequest, body, ordinaryResp)
++	require.NoError(t, err)
++	require.False(t, changed)
++	require.Nil(t, retryBody)
++}
++
+ func TestNormalizeOpenAIResponsesRejectedFieldRetryBodyDoesNotTreatMaxOutputTokensSuggestionAsRejection(t *testing.T) {
+ 	body := []byte(`{"max_tokens":4096,"max_output_tokens":2048}`)
+ 	responseBody := []byte(`{"error":{"code":"unknown_parameter","message":"Unknown parameter: max_tokens. Use max_output_tokens instead."}}`)

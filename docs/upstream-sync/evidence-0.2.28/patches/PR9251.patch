@@ -1,0 +1,477 @@
+diff --git a/backend/internal/handler/gemini_mixed_models_test.go b/backend/internal/handler/gemini_mixed_models_test.go
+index 3f5ed0140..70252639c 100644
+--- a/backend/internal/handler/gemini_mixed_models_test.go
++++ b/backend/internal/handler/gemini_mixed_models_test.go
+@@ -87,11 +87,15 @@ func TestAppendUpstreamGeminiModelsPreservesMetadata(t *testing.T) {
+ // Exercise the real handler's native-upstream branch, including scope fallback.
+ type geminiMixedModelsUpstream struct {
+ 	service.HTTPUpstream
+-	status int
+-	body   string
++	status  int
++	body    string
++	lastReq *http.Request
++	calls   int
+ }
+ 
+-func (u *geminiMixedModelsUpstream) Do(_ *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
++func (u *geminiMixedModelsUpstream) Do(req *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
++	u.lastReq = req
++	u.calls++
+ 	return &http.Response{StatusCode: u.status, Header: http.Header{"Content-Type": {"application/json"}, "X-Request-Id": {"native-id"}}, Body: io.NopCloser(strings.NewReader(u.body))}, nil
+ }
+ func TestGeminiNativeModelsMergesNativeUpstream(t *testing.T) {
+@@ -240,3 +244,122 @@ func TestGeminiNativeModelsUnmappedAccountKeepsUpstream(t *testing.T) {
+ 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+ 	require.Equal(t, 2, f.upstream.calls)
+ }
++
++func TestGeminiV1BetaListModels_PaginationQueryForwarding(t *testing.T) {
++	newHandler := func(upstream *geminiMixedModelsUpstream, allowlist service.GroupModelAllowlist, includeMixedAG bool) (*GatewayHandler, *service.APIKey) {
++		id := int64(48)
++		accounts := []service.Account{
++			{ID: 1, Platform: service.PlatformGemini, Type: service.AccountTypeAPIKey, Credentials: map[string]any{"api_key": "upstream-key"}},
++		}
++		if includeMixedAG {
++			accounts = append(accounts, service.Account{
++				ID:          2,
++				Platform:    service.PlatformAntigravity,
++				Extra:       map[string]any{"mixed_scheduling": true},
++				Credentials: map[string]any{"model_mapping": map[string]any{"gemini-synced-custom": "gemini-3.8-flash-high"}},
++			})
++		}
++		repo := &geminiAllowlistAccountRepoStub{gatewayModelsAccountRepoStub: gatewayModelsAccountRepoStub{byGroup: map[int64][]service.Account{id: accounts}}}
++		h := &GatewayHandler{geminiCompatService: service.NewGeminiMessagesCompatService(repo, nil, nil, nil, nil, nil, upstream, nil, &config.Config{})}
++		key := &service.APIKey{GroupID: &id, Group: &service.Group{ID: id, Platform: service.PlatformGemini, ModelAllowlist: allowlist}}
++		return h, key
++	}
++
++	t.Run("allowlists pageSize and pageToken and drops key and unknown params", func(t *testing.T) {
++		upstream := &geminiMixedModelsUpstream{
++			status: http.StatusOK,
++			body:   `{"models":[{"name":"models/gemini-page-2"}]}`,
++		}
++		h, key := newHandler(upstream, service.GroupModelAllowlist{}, true)
++		rec := httptest.NewRecorder()
++		c, _ := gin.CreateTestContext(rec)
++		c.Request = httptest.NewRequest(http.MethodGet, "/v1beta/models?pageSize=1000&pageToken=abc%2B%2F%3D%3D&key=sk-client-secret&alt=json&foo=bar", nil)
++		c.Set(string(middleware.ContextKeyAPIKey), key)
++
++		h.GeminiV1BetaListModels(c)
++		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
++		require.NotNil(t, upstream.lastReq)
++		gotQuery := upstream.lastReq.URL.Query()
++		require.Equal(t, "1000", gotQuery.Get("pageSize"))
++		require.Equal(t, "abc+/==", gotQuery.Get("pageToken"))
++		require.Empty(t, gotQuery.Get("key"))
++		require.Empty(t, gotQuery.Get("alt"))
++		require.Empty(t, gotQuery.Get("foo"))
++		require.Len(t, gotQuery, 2)
++		// 后续分页不重复附加混合分组的 Antigravity 模型。
++		require.Contains(t, rec.Body.String(), "models/gemini-page-2")
++		require.NotContains(t, rec.Body.String(), "models/gemini-synced-custom")
++	})
++
++	t.Run("pageSize zero succeeds and omits pageSize upstream", func(t *testing.T) {
++		upstream := &geminiMixedModelsUpstream{
++			status: http.StatusOK,
++			body:   `{"models":[{"name":"models/gemini-page-1"}],"nextPageToken":"tok-2"}`,
++		}
++		h, key := newHandler(upstream, service.GroupModelAllowlist{}, true)
++		rec := httptest.NewRecorder()
++		c, _ := gin.CreateTestContext(rec)
++		c.Request = httptest.NewRequest(http.MethodGet, "/v1beta/models?pageSize=0", nil)
++		c.Set(string(middleware.ContextKeyAPIKey), key)
++
++		h.GeminiV1BetaListModels(c)
++		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
++		require.NotNil(t, upstream.lastReq)
++		require.Empty(t, upstream.lastReq.URL.RawQuery)
++		// 首页仍附加混合分组的 Antigravity 模型并保留 nextPageToken。
++		require.Contains(t, rec.Body.String(), "models/gemini-synced-custom")
++		require.Contains(t, rec.Body.String(), `"nextPageToken":"tok-2"`)
++	})
++
++	t.Run("invalid pagination params return 400 without hitting upstream", func(t *testing.T) {
++		for _, target := range []string{
++			"/v1beta/models?pageSize=-1",
++			"/v1beta/models?pageSize=abc",
++			"/v1beta/models?pageToken=bad%0Atoken",
++			"/v1beta/models?pageToken=" + strings.Repeat("x", 4097),
++		} {
++			upstream := &geminiMixedModelsUpstream{status: http.StatusOK, body: `{"models":[]}`}
++			h, key := newHandler(upstream, service.GroupModelAllowlist{}, false)
++			rec := httptest.NewRecorder()
++			c, _ := gin.CreateTestContext(rec)
++			c.Request = httptest.NewRequest(http.MethodGet, target, nil)
++			c.Set(string(middleware.ContextKeyAPIKey), key)
++
++			h.GeminiV1BetaListModels(c)
++			require.Equal(t, http.StatusBadRequest, rec.Code, target)
++			require.Zero(t, upstream.calls, target)
++		}
++	})
++
++	t.Run("allowlist dropping all models on a page keeps empty array and nextPageToken", func(t *testing.T) {
++		upstream := &geminiMixedModelsUpstream{
++			status: http.StatusOK,
++			body:   `{"models":[{"name":"models/gemini-blocked"}],"nextPageToken":"tok-2"}`,
++		}
++		h, key := newHandler(upstream, service.GroupModelAllowlist{Enabled: true, Models: []string{"gemini-allowed"}}, false)
++		rec := httptest.NewRecorder()
++		c, _ := gin.CreateTestContext(rec)
++		c.Request = httptest.NewRequest(http.MethodGet, "/v1beta/models?pageSize=1", nil)
++		c.Set(string(middleware.ContextKeyAPIKey), key)
++
++		h.GeminiV1BetaListModels(c)
++		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
++		require.JSONEq(t, `{"models":[],"nextPageToken":"tok-2"}`, rec.Body.String())
++	})
++
++	t.Run("upstream error passes through untouched when allowlist is enabled", func(t *testing.T) {
++		upstream := &geminiMixedModelsUpstream{
++			status: http.StatusBadRequest,
++			body:   `{"error":{"code":400,"message":"Invalid page token","status":"INVALID_ARGUMENT"}}`,
++		}
++		h, key := newHandler(upstream, service.GroupModelAllowlist{Enabled: true, Models: []string{"gemini-allowed"}}, false)
++		rec := httptest.NewRecorder()
++		c, _ := gin.CreateTestContext(rec)
++		c.Request = httptest.NewRequest(http.MethodGet, "/v1beta/models?pageToken=expired", nil)
++		c.Set(string(middleware.ContextKeyAPIKey), key)
++
++		h.GeminiV1BetaListModels(c)
++		require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
++		require.JSONEq(t, upstream.body, rec.Body.String())
++	})
++}
+diff --git a/backend/internal/handler/gemini_v1beta_handler.go b/backend/internal/handler/gemini_v1beta_handler.go
+index c30807fdf..dc8956769 100644
+--- a/backend/internal/handler/gemini_v1beta_handler.go
++++ b/backend/internal/handler/gemini_v1beta_handler.go
+@@ -48,6 +48,12 @@ func (h *GatewayHandler) GeminiV1BetaListModels(c *gin.Context) {
+ 		return
+ 	}
+ 
++	listQuery, err := service.ParseGeminiListModelsQuery(c.Query("pageSize"), c.Query("pageToken"))
++	if err != nil {
++		googleError(c, http.StatusBadRequest, err.Error())
++		return
++	}
++
+ 	// 分组级模型白名单开启时过滤 models[].name（名字形如 models/xxx）。
+ 	filterGeminiModels := func(models []gemini.Model) []gemini.Model {
+ 		if apiKey.Group == nil || !apiKey.Group.ModelAllowlistEnabled() {
+@@ -106,7 +112,7 @@ func (h *GatewayHandler) GeminiV1BetaListModels(c *gin.Context) {
+ 		return
+ 	}
+ 
+-	res, err := h.geminiCompatService.ForwardListModels(c.Request.Context(), account)
++	res, err := h.geminiCompatService.ForwardListModelsWithQuery(c.Request.Context(), account, listQuery)
+ 	if err != nil {
+ 		googleError(c, http.StatusBadGateway, err.Error())
+ 		return
+@@ -115,13 +121,14 @@ func (h *GatewayHandler) GeminiV1BetaListModels(c *gin.Context) {
+ 		c.JSON(http.StatusOK, gemini.ModelsListResponse{Models: filterGeminiModels(mergeGeminiModelLists(gemini.DefaultModels(), agModels))})
+ 		return
+ 	}
+-	if res.StatusCode == http.StatusOK && len(agModels) > 0 {
++	// 仅在首页附加混合分组内的 Antigravity 模型，避免后续分页重复追加。
++	if res.StatusCode == http.StatusOK && len(agModels) > 0 && listQuery.PageToken == "" {
+ 		if merged, ok := appendUpstreamGeminiModels(res.Body, agModels); ok {
+ 			res.Body = merged
+ 		}
+ 	}
+ 
+-	if apiKey.Group != nil && apiKey.Group.ModelAllowlistEnabled() {
++	if res.StatusCode == http.StatusOK && apiKey.Group != nil && apiKey.Group.ModelAllowlistEnabled() {
+ 		if filtered, dropped, ok := filterUpstreamGeminiModelsBody(res.Body, apiKey.Group.ModelAllowlist); ok && dropped {
+ 			// 只在确有条目被过滤时替换响应体；全命中或解析失败时保持原始响应，
+ 			// 统一经 writeUpstreamResponse 写出（保留全部上游响应头）。
+diff --git a/backend/internal/service/gemini_models_endpoints.go b/backend/internal/service/gemini_models_endpoints.go
+index 0364cd1f5..1893808f2 100644
+--- a/backend/internal/service/gemini_models_endpoints.go
++++ b/backend/internal/service/gemini_models_endpoints.go
+@@ -7,8 +7,10 @@ import (
+ 	"fmt"
+ 	"io"
+ 	"net/http"
++	"net/url"
+ 	"slices"
+ 	"sort"
++	"strconv"
+ 	"strings"
+ 
+ 	"github.com/Wei-Shaw/sub2api/internal/pkg/gemini"
+@@ -24,6 +26,68 @@ import (
+ // errGeminiModelsUpstreamStatus 在 Vertex 分页读取遇到非 2xx 时中止分页，原始响应由调用方另行保存。
+ var errGeminiModelsUpstreamStatus = errors.New("upstream model list returned non-2xx status")
+ 
++const maxGeminiListModelsPageTokenLen = 4096
++
++// GeminiListModelsQuery 表示 GET /v1beta/models 允许透传到 AI Studio 兼容上游的分页查询参数。
++// 仅白名单放行 pageSize 与 pageToken，避免把客户端鉴权用的 ?key= 或其他任意参数透传给上游。
++type GeminiListModelsQuery struct {
++	PageSize  int
++	PageToken string
++}
++
++// ParseGeminiListModelsQuery 校验并解析客户端传入的 pageSize 与 pageToken 查询参数。
++// pageSize 允许为空或非负整数（0 表示沿用上游默认值）；pageToken 作为不透明游标仅拒绝控制字符与超长输入。
++func ParseGeminiListModelsQuery(rawPageSize, rawPageToken string) (GeminiListModelsQuery, error) {
++	var q GeminiListModelsQuery
++	if rawPageSize != "" {
++		n, err := strconv.Atoi(rawPageSize)
++		if err != nil || n < 0 {
++			return GeminiListModelsQuery{}, errors.New("pageSize must be a non-negative integer")
++		}
++		q.PageSize = n
++	}
++	if rawPageToken != "" {
++		if !isSafeOpaquePageToken(rawPageToken) {
++			return GeminiListModelsQuery{}, errors.New("invalid pageToken")
++		}
++		q.PageToken = rawPageToken
++	}
++	return q, nil
++}
++
++func isSafeOpaquePageToken(token string) bool {
++	if len(token) > maxGeminiListModelsPageTokenLen {
++		return false
++	}
++	for i := 0; i < len(token); i++ {
++		b := token[i]
++		if b < 0x20 || b == 0x7f {
++			return false
++		}
++	}
++	return true
++}
++
++func (q GeminiListModelsQuery) toURLValues() (url.Values, error) {
++	if q.PageSize < 0 {
++		return nil, errors.New("pageSize must be a non-negative integer")
++	}
++	if q.PageToken != "" && !isSafeOpaquePageToken(q.PageToken) {
++		return nil, errors.New("invalid pageToken")
++	}
++	if q.PageSize == 0 && q.PageToken == "" {
++		return nil, nil
++	}
++	values := url.Values{}
++	if q.PageSize > 0 {
++		values.Set("pageSize", strconv.Itoa(q.PageSize))
++	}
++	if q.PageToken != "" {
++		values.Set("pageToken", q.PageToken)
++	}
++	return values, nil
++}
++
+ // DeclaredModelIDs 在分组内每个可调度 Gemini 账号都有生效的 model_mapping（含 Google One 的默认映射）时，
+ // 返回这些映射键的并集（去重排序，通配符键原样保留）。有账号未配置映射时该账号接受任意模型，返回空，
+ // 模型接口由选中账号的上游应答。
+@@ -163,11 +227,21 @@ func modelsEndpointAccountRank(a *Account) int {
+ // AI Studio 兼容账号原样返回上游响应；Vertex 服务账号读取 Google 发布方模型列表后转换格式，
+ // 上游非 2xx 时原样返回该响应；Vertex API Key 账号返回内置列表。
+ func (s *GeminiMessagesCompatService) ForwardListModels(ctx context.Context, account *Account) (*UpstreamHTTPResult, error) {
++	return s.ForwardListModelsWithQuery(ctx, account, GeminiListModelsQuery{})
++}
++
++// ForwardListModelsWithQuery 读取账号上游的模型列表，并将白名单分页查询参数（pageSize、pageToken）
++// 透传给 AI Studio 兼容上游；Vertex 账号仍返回聚合后的完整列表或内置列表。
++func (s *GeminiMessagesCompatService) ForwardListModelsWithQuery(ctx context.Context, account *Account, query GeminiListModelsQuery) (*UpstreamHTTPResult, error) {
+ 	if account == nil {
+ 		return nil, errors.New("account is nil")
+ 	}
+ 	if !account.IsVertexServiceAccount() {
+-		return s.forwardGeminiModelsGET(ctx, account, "/v1beta/models")
++		queryValues, err := query.toURLValues()
++		if err != nil {
++			return nil, err
++		}
++		return s.forwardGeminiModelsGET(ctx, account, "/v1beta/models", queryValues)
+ 	}
+ 	if account.IsVertexAPIKey() {
+ 		return geminiModelsJSONResult(http.StatusOK, gemini.FallbackModelsList())
+@@ -195,7 +269,7 @@ func (s *GeminiMessagesCompatService) ForwardGetModel(ctx context.Context, accou
+ 		return nil, errors.New("account is nil")
+ 	}
+ 	if !account.IsVertexServiceAccount() {
+-		return s.forwardGeminiModelsGET(ctx, account, "/v1beta/models/"+model)
++		return s.forwardGeminiModelsGET(ctx, account, "/v1beta/models/"+model, nil)
+ 	}
+ 	if account.IsVertexAPIKey() {
+ 		return geminiModelsJSONResult(http.StatusOK, gemini.FallbackModel(model))
+@@ -226,7 +300,8 @@ func (s *GeminiMessagesCompatService) ForwardGetModel(ctx context.Context, accou
+ 
+ // forwardGeminiModelsGET 向 AI Studio 兼容上游转发模型接口的 GET 请求。
+ // path 会被直接拼到上游 base URL 后面，因此按路径护栏逐片段校验，见 upstream_path_guard.go。
+-func (s *GeminiMessagesCompatService) forwardGeminiModelsGET(ctx context.Context, account *Account, path string) (*UpstreamHTTPResult, error) {
++// query 仅接受白名单过滤后的查询参数，通过结构化 URL 合并写入，避免直接拼接原始查询串。
++func (s *GeminiMessagesCompatService) forwardGeminiModelsGET(ctx context.Context, account *Account, path string, query url.Values) (*UpstreamHTTPResult, error) {
+ 	sanitizedPath, ok := sanitizedUpstreamPathSuffix(path)
+ 	if !ok || sanitizedPath == "" {
+ 		return nil, errors.New("invalid path")
+@@ -237,7 +312,10 @@ func (s *GeminiMessagesCompatService) forwardGeminiModelsGET(ctx context.Context
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	fullURL := strings.TrimRight(normalizedBaseURL, "/") + sanitizedPath
++	fullURL, err := buildGeminiModelsEndpointURL(normalizedBaseURL, sanitizedPath, query)
++	if err != nil {
++		return nil, err
++	}
+ 
+ 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fullURL, nil)
+ 	if err != nil {
+@@ -267,6 +345,28 @@ func (s *GeminiMessagesCompatService) forwardGeminiModelsGET(ctx context.Context
+ 	return s.doGeminiModelsGET(req, account)
+ }
+ 
++func buildGeminiModelsEndpointURL(normalizedBaseURL, sanitizedPath string, query url.Values) (string, error) {
++	u, err := url.Parse(normalizedBaseURL)
++	if err != nil {
++		return "", fmt.Errorf("invalid base_url: %w", err)
++	}
++	u.Fragment = ""
++	u.ForceQuery = false
++	u.Path = strings.TrimRight(u.Path, "/") + sanitizedPath
++	u.RawPath = ""
++	if len(query) > 0 {
++		q := u.Query()
++		for k, vals := range query {
++			if len(vals) == 0 {
++				continue
++			}
++			q.Set(k, vals[0])
++		}
++		u.RawQuery = q.Encode()
++	}
++	return u.String(), nil
++}
++
+ // listVertexGeminiModels 读取 Vertex 服务账号在指定区域可用的 Gemini 模型。
+ // 上游返回非 2xx 时 failure 为该页的原始响应，modelIDs 与 err 均为空。
+ func (s *GeminiMessagesCompatService) listVertexGeminiModels(ctx context.Context, account *Account, location string) (modelIDs []string, failure *UpstreamHTTPResult, err error) {
+diff --git a/backend/internal/service/gemini_models_endpoints_test.go b/backend/internal/service/gemini_models_endpoints_test.go
+index 962f64277..1a511ef9c 100644
+--- a/backend/internal/service/gemini_models_endpoints_test.go
++++ b/backend/internal/service/gemini_models_endpoints_test.go
+@@ -6,6 +6,7 @@ import (
+ 	"context"
+ 	"encoding/json"
+ 	"net/http"
++	"strings"
+ 	"testing"
+ 
+ 	"github.com/Wei-Shaw/sub2api/internal/config"
+@@ -229,3 +230,108 @@ func TestForwardModels_VertexMultiRegionAccountReadsGlobalList(t *testing.T) {
+ 	require.Equal(t, http.StatusOK, res.StatusCode)
+ 	require.Equal(t, globalList, upstream.lastReq.URL.String())
+ }
++
++func TestParseGeminiListModelsQuery(t *testing.T) {
++	q, err := ParseGeminiListModelsQuery("", "")
++	require.NoError(t, err)
++	require.Equal(t, GeminiListModelsQuery{}, q)
++
++	q, err = ParseGeminiListModelsQuery("0", "")
++	require.NoError(t, err)
++	require.Equal(t, GeminiListModelsQuery{PageSize: 0}, q)
++
++	q, err = ParseGeminiListModelsQuery("1000", "Chttb2RlbHMvZ2VtaW5p+abc/def==")
++	require.NoError(t, err)
++	require.Equal(t, GeminiListModelsQuery{PageSize: 1000, PageToken: "Chttb2RlbHMvZ2VtaW5p+abc/def=="}, q)
++
++	q, err = ParseGeminiListModelsQuery("", strings.Repeat("a", maxGeminiListModelsPageTokenLen))
++	require.NoError(t, err)
++	require.Len(t, q.PageToken, maxGeminiListModelsPageTokenLen)
++
++	for _, badSize := range []string{"-1", "abc", "1.5", "10\n", " 10"} {
++		_, err = ParseGeminiListModelsQuery(badSize, "")
++		require.Error(t, err, "pageSize=%q", badSize)
++	}
++	for _, badToken := range []string{
++		"tok\r\n",
++		"tok\x00",
++		"tok\x7f",
++		strings.Repeat("a", maxGeminiListModelsPageTokenLen+1),
++	} {
++		_, err = ParseGeminiListModelsQuery("", badToken)
++		require.Error(t, err, "pageToken len=%d", len(badToken))
++	}
++}
++
++func TestForwardListModelsWithQuery_ForwardsPaginationParams(t *testing.T) {
++	t.Run("forwards pageSize and base64 pageToken with proper encoding", func(t *testing.T) {
++		upstream := &httpUpstreamRecorder{resp: vertexModelsJSONResponse(http.StatusOK, `{"models":[{"name":"models/gemini-2.5-pro"}]}`)}
++		svc := newGeminiModelsEndpointsTestService(nil, upstream)
++		account := &Account{ID: 261, Platform: PlatformGemini, Type: AccountTypeAPIKey, Credentials: map[string]any{
++			"api_key":  "sk-pool",
++			"base_url": "https://relay.example.com/proxy/",
++		}}
++
++		res, err := svc.ForwardListModelsWithQuery(context.Background(), account, GeminiListModelsQuery{
++			PageSize:  1000,
++			PageToken: "abc+/def==",
++		})
++		require.NoError(t, err)
++		require.Equal(t, http.StatusOK, res.StatusCode)
++		require.Equal(t, "https://relay.example.com/proxy/v1beta/models?pageSize=1000&pageToken=abc%2B%2Fdef%3D%3D", upstream.lastReq.URL.String())
++		require.Equal(t, "sk-pool", upstream.lastReq.Header.Get("x-goog-api-key"))
++	})
++
++	t.Run("merges with existing base_url query params and strips fragment", func(t *testing.T) {
++		upstream := &httpUpstreamRecorder{resp: vertexModelsJSONResponse(http.StatusOK, `{"models":[]}`)}
++		svc := newGeminiModelsEndpointsTestService(nil, upstream)
++		account := &Account{ID: 262, Platform: PlatformGemini, Type: AccountTypeAPIKey, Credentials: map[string]any{
++			"api_key":  "sk-pool",
++			"base_url": "https://relay.example.com/gateway?tenant=alpha#frag",
++		}}
++
++		res, err := svc.ForwardListModelsWithQuery(context.Background(), account, GeminiListModelsQuery{PageSize: 50})
++		require.NoError(t, err)
++		require.Equal(t, http.StatusOK, res.StatusCode)
++		require.Equal(t, "https://relay.example.com/gateway/v1beta/models?pageSize=50&tenant=alpha", upstream.lastReq.URL.String())
++	})
++
++	t.Run("pageSize zero omits pageSize and leaves URL clean", func(t *testing.T) {
++		upstream := &httpUpstreamRecorder{resp: vertexModelsJSONResponse(http.StatusOK, `{"models":[]}`)}
++		svc := newGeminiModelsEndpointsTestService(nil, upstream)
++		account := &Account{ID: 263, Platform: PlatformGemini, Type: AccountTypeAPIKey, Credentials: map[string]any{
++			"api_key":  "sk-pool",
++			"base_url": "https://relay.example.com",
++		}}
++
++		res, err := svc.ForwardListModelsWithQuery(context.Background(), account, GeminiListModelsQuery{PageSize: 0})
++		require.NoError(t, err)
++		require.Equal(t, http.StatusOK, res.StatusCode)
++		require.Equal(t, "https://relay.example.com/v1beta/models", upstream.lastReq.URL.String())
++	})
++
++	t.Run("rejects invalid direct query before hitting upstream", func(t *testing.T) {
++		upstream := &httpUpstreamRecorder{}
++		svc := newGeminiModelsEndpointsTestService(nil, upstream)
++		account := &Account{ID: 264, Platform: PlatformGemini, Type: AccountTypeAPIKey, Credentials: map[string]any{"api_key": "sk-pool"}}
++
++		_, err := svc.ForwardListModelsWithQuery(context.Background(), account, GeminiListModelsQuery{PageSize: -1})
++		require.Error(t, err)
++		_, err = svc.ForwardListModelsWithQuery(context.Background(), account, GeminiListModelsQuery{PageToken: "bad\n"})
++		require.Error(t, err)
++		require.Empty(t, upstream.requests)
++	})
++
++	t.Run("vertex service account ignores AI Studio pagination query", func(t *testing.T) {
++		upstream := &httpUpstreamRecorder{resp: vertexModelsJSONResponse(http.StatusOK, `{"publisherModels":[{"name":"publishers/google/models/gemini-2.5-flash"}]}`)}
++		svc := newGeminiModelsEndpointsTestService(nil, upstream)
++
++		res, err := svc.ForwardListModelsWithQuery(context.Background(), vertexModelSyncTestAccount(nil), GeminiListModelsQuery{
++			PageSize:  10,
++			PageToken: "client-token",
++		})
++		require.NoError(t, err)
++		require.Equal(t, http.StatusOK, res.StatusCode)
++		require.Equal(t, "https://us-central1-aiplatform.googleapis.com/v1beta1/publishers/google/models?pageSize=300", upstream.lastReq.URL.String())
++	})
++}

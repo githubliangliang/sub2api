@@ -1,0 +1,522 @@
+diff --git a/backend/internal/service/account_usage_antigravity_auth_test.go b/backend/internal/service/account_usage_antigravity_auth_test.go
+new file mode 100644
+index 000000000..03ae72eaa
+--- /dev/null
++++ b/backend/internal/service/account_usage_antigravity_auth_test.go
+@@ -0,0 +1,130 @@
++//go:build unit
++
++package service
++
++import (
++	"context"
++	"net/http"
++	"net/http/httptest"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/Wei-Shaw/sub2api/internal/config"
++	"github.com/Wei-Shaw/sub2api/internal/pkg/antigravity"
++	"github.com/stretchr/testify/require"
++)
++
++func TestAntigravityUsage_AuthenticationStatus(t *testing.T) {
++	t.Setenv(antigravityForwardBaseURLEnv, "")
++	now := time.Now()
++	expired := now.Add(-antigravityOAuthExpirySkew - time.Minute).Unix()
++	withinRefreshMargin := now.Add(-time.Minute).Unix()
++	fresh := now.Add(time.Hour).Format(time.RFC3339)
++
++	tests := []struct {
++		name          string
++		expiresAt     any
++		refreshToken  string
++		accountError  string
++		upstreamCode  int
++		upstreamBody  string
++		wantCode      string
++		wantReauth    bool
++		wantForbidden string
++		wantCalls     int32
++		force         bool
++		renew         bool
++	}{
++		{name: "expired with refresh token", expiresAt: expired, refreshToken: "fake-refresh", wantCode: "access_token_expired", upstreamCode: 200, renew: true},
++		{name: "forced query skips known expired access token", expiresAt: expired, refreshToken: "fake-refresh", wantCode: "access_token_expired", force: true},
++		{name: "expired without refresh token", expiresAt: expired, wantCode: "access_token_expired", wantReauth: true},
++		{name: "past refresh margin but still accepted", expiresAt: withinRefreshMargin, refreshToken: "fake-refresh", upstreamCode: 200, wantCalls: 3, force: true},
++		{name: "known refresh rejection and expired access", expiresAt: expired, refreshToken: "fake-refresh", accountError: "Token refresh failed (non-retryable): invalid_grant", wantCode: "access_token_expired", wantReauth: true},
++		{name: "known refresh and access rejection", expiresAt: fresh, refreshToken: "fake-refresh", accountError: "Token refresh failed (non-retryable): invalid_grant", upstreamCode: 401, wantCode: "unauthenticated", wantReauth: true, wantCalls: 1},
++		{name: "saved refresh error does not hide successful quota", expiresAt: fresh, refreshToken: "fake-refresh", accountError: "Token refresh failed (non-retryable): invalid_grant", upstreamCode: 200, wantCalls: 3},
++		{name: "access rejected without refresh", expiresAt: fresh, upstreamCode: 401, wantCode: "unauthenticated", wantReauth: true, wantCalls: 1},
++		{name: "known verification restriction", expiresAt: expired, refreshToken: "fake-refresh", accountError: "403 VALIDATION_REQUIRED", wantCode: "forbidden", wantForbidden: "validation"},
++		{name: "401 cannot establish refresh rejection", expiresAt: fresh, refreshToken: "fake-refresh", accountError: "Token refresh failed (non-retryable): invalid_client", upstreamCode: 401, upstreamBody: "UNAUTHENTICATED", wantCode: "unauthenticated", wantCalls: 1},
++		{name: "401 with unknown expiration", expiresAt: "legacy", refreshToken: "fake-refresh", upstreamCode: 401, upstreamBody: "invalid_grant", wantCode: "unauthenticated", wantCalls: 1, renew: true},
++		{name: "verified ban", expiresAt: fresh, refreshToken: "fake-refresh", upstreamCode: 403, upstreamBody: "TOS_VIOLATION", wantCode: "forbidden", wantForbidden: "violation", wantCalls: 1},
++		{name: "rate limit", expiresAt: fresh, refreshToken: "fake-refresh", upstreamCode: 429, upstreamBody: "RESOURCE_EXHAUSTED", wantCode: "rate_limited", wantCalls: 1},
++		{name: "valid access token", expiresAt: fresh, refreshToken: "fake-refresh", upstreamCode: 200, wantCalls: 3},
++	}
++	for _, tc := range tests {
++		t.Run(tc.name, func(t *testing.T) {
++			var calls atomic.Int32
++			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
++				calls.Add(1)
++				if tc.upstreamCode == 200 || req.Header.Get("Authorization") == "Bearer renewed-fake-access" {
++					body := `{}`
++					if req.URL.Path == "/v1internal:fetchAvailableModels" {
++						body = `{"models":{"gemini-3-flash":{"quotaInfo":{"remainingFraction":0.75}}}}`
++					}
++					_, _ = w.Write([]byte(body))
++					return
++				}
++				if tc.upstreamCode == 0 {
++					http.Error(w, "unexpected quota request", http.StatusUnauthorized)
++					return
++				}
++				http.Error(w, tc.upstreamBody, tc.upstreamCode)
++			}))
++			t.Cleanup(server.Close)
++			oldURLs, oldAvailability := antigravity.BaseURLs, antigravity.DefaultURLAvailability
++			t.Cleanup(func() {
++				antigravity.BaseURLs, antigravity.DefaultURLAvailability = oldURLs, oldAvailability
++			})
++			antigravity.BaseURLs = []string{server.URL, server.URL}
++			antigravity.DefaultURLAvailability = antigravity.NewURLAvailability(time.Minute)
++
++			account := Account{
++				ID:           7,
++				Platform:     PlatformAntigravity,
++				Type:         AccountTypeOAuth,
++				Status:       StatusActive,
++				ErrorMessage: tc.accountError,
++				Credentials: map[string]any{
++					"access_token":  "fake-access",
++					"refresh_token": tc.refreshToken,
++					"expires_at":    tc.expiresAt,
++				},
++			}
++			if tc.accountError != "" {
++				account.Status = StatusError
++			}
++
++			repo := &usageErrorAccountRepo{stubOpenAIAccountRepo: stubOpenAIAccountRepo{accounts: []Account{account}}}
++			svc := &AccountUsageService{
++				accountRepo:             repo,
++				cache:                   NewUsageCache(),
++				antigravityQuotaFetcher: NewAntigravityQuotaFetcher(nil, &config.Config{}),
++			}
++			usage, err := svc.GetUsage(context.Background(), account.ID, tc.force)
++			require.NoError(t, err)
++			require.Equal(t, tc.wantCode, usage.ErrorCode)
++			require.Equal(t, tc.wantReauth, usage.NeedsReauth)
++			require.Equal(t, tc.wantForbidden, usage.ForbiddenType)
++			require.Equal(t, tc.wantCalls, calls.Load())
++			require.Zero(t, repo.clearCalls)
++
++			if tc.renew {
++				cached, err := svc.GetUsage(context.Background(), account.ID)
++				require.NoError(t, err)
++				require.Equal(t, tc.wantCode, cached.ErrorCode)
++				require.Equal(t, tc.wantCalls, calls.Load())
++
++				// Another authorized path saved renewed credentials. The next quota
++				// read should recover without a manual cache bypass or reauthorization.
++				repo.accounts[0].Credentials["expires_at"] = fresh
++				repo.accounts[0].Credentials["access_token"] = "renewed-fake-access"
++				usage, err := svc.GetUsage(context.Background(), account.ID)
++				require.NoError(t, err)
++				require.Empty(t, usage.ErrorCode)
++				require.False(t, usage.NeedsReauth)
++				require.Contains(t, usage.AntigravityQuota, "gemini-3-flash")
++				require.Equal(t, tc.wantCalls+3, calls.Load())
++			}
++		})
++	}
++}
+diff --git a/backend/internal/service/account_usage_antigravity_force_test.go b/backend/internal/service/account_usage_antigravity_force_test.go
+index e2fdd1372..1edd63b2d 100644
+--- a/backend/internal/service/account_usage_antigravity_force_test.go
++++ b/backend/internal/service/account_usage_antigravity_force_test.go
+@@ -3,6 +3,7 @@
+ package service
+ 
+ import (
++	"crypto/sha256"
+ 	"testing"
+ 	"time"
+ )
+@@ -13,27 +14,28 @@ func TestCachedAntigravityUsage_ForceSkipsFreshCache(t *testing.T) {
+ 	s := &AccountUsageService{cache: NewUsageCache()}
+ 	resetsAt := time.Now().Add(2 * time.Hour)
+ 	stored := &UsageInfo{FiveHour: &UsageProgress{ResetsAt: &resetsAt}}
+-	s.cache.antigravityCache.Store(int64(6), &antigravityUsageCache{usageInfo: stored, timestamp: time.Now()})
++	tokenHash := sha256.Sum256([]byte("test-token"))
++	s.cache.antigravityCache.Store(int64(6), &antigravityUsageCache{accessTokenHash: tokenHash, usageInfo: stored, timestamp: time.Now()})
+ 
+-	usage, ok := s.cachedAntigravityUsage(6, false)
++	usage, ok := s.cachedAntigravityUsage(6, tokenHash, false)
+ 	if !ok || usage != stored {
+ 		t.Fatalf("fresh cache should answer a normal query, got ok=%v", ok)
+ 	}
+ 	if usage.FiveHour.RemainingSeconds <= 0 {
+ 		t.Fatalf("remaining seconds should be recalculated, got %d", usage.FiveHour.RemainingSeconds)
+ 	}
+-	if usage, ok := s.cachedAntigravityUsage(6, true); ok || usage != nil {
++	if usage, ok := s.cachedAntigravityUsage(6, tokenHash, true); ok || usage != nil {
+ 		t.Fatalf("a forced query must skip the cache")
+ 	}
+ }
+ 
+ func TestCachedAntigravityUsage_ExpiredOrMissing(t *testing.T) {
+ 	s := &AccountUsageService{cache: NewUsageCache()}
+-	if _, ok := s.cachedAntigravityUsage(7, false); ok {
++	if _, ok := s.cachedAntigravityUsage(7, [sha256.Size]byte{}, false); ok {
+ 		t.Fatalf("missing entry must miss")
+ 	}
+ 	s.cache.antigravityCache.Store(int64(7), &antigravityUsageCache{usageInfo: &UsageInfo{}, timestamp: time.Now().Add(-time.Hour)})
+-	if _, ok := s.cachedAntigravityUsage(7, false); ok {
++	if _, ok := s.cachedAntigravityUsage(7, [sha256.Size]byte{}, false); ok {
+ 		t.Fatalf("expired entry must miss")
+ 	}
+ }
+diff --git a/backend/internal/service/account_usage_service.go b/backend/internal/service/account_usage_service.go
+index a35c2f111..7d0be4335 100644
+--- a/backend/internal/service/account_usage_service.go
++++ b/backend/internal/service/account_usage_service.go
+@@ -3,6 +3,7 @@ package service
+ import (
+ 	"bytes"
+ 	"context"
++	"crypto/sha256"
+ 	"encoding/json"
+ 	"fmt"
+ 	"log"
+@@ -119,8 +120,9 @@ type windowStatsCacheKey struct {
+ 
+ // antigravityUsageCache 缓存 Antigravity 额度数据
+ type antigravityUsageCache struct {
+-	usageInfo *UsageInfo
+-	timestamp time.Time
++	accessTokenHash [sha256.Size]byte
++	usageInfo       *UsageInfo
++	timestamp       time.Time
+ }
+ 
+ const (
+@@ -277,9 +279,9 @@ type UsageInfo struct {
+ 	// 状态标记（从 ForbiddenType / HTTP 错误码推导）
+ 	NeedsVerify bool `json:"needs_verify,omitempty"` // 需要人工验证（forbidden_type=validation）
+ 	IsBanned    bool `json:"is_banned,omitempty"`    // 账号被封（forbidden_type=violation）
+-	NeedsReauth bool `json:"needs_reauth,omitempty"` // token 失效需重新授权（401）
++	NeedsReauth bool `json:"needs_reauth,omitempty"` // 已确认需要重新授权
+ 
+-	// 错误码（机器可读）：forbidden / unauthenticated / rate_limited / network_error
++	// 错误码（机器可读）：forbidden / unauthenticated / access_token_expired / rate_limited / network_error
+ 	ErrorCode string `json:"error_code,omitempty"`
+ 
+ 	// 获取 usage 时的错误信息（降级返回，而非 500）
+@@ -428,13 +430,9 @@ func (s *AccountUsageService) getUsageForAccount(ctx context.Context, account *A
+ 		return usage, err
+ 	}
+ 
+-	// Antigravity 平台：使用 AntigravityQuotaFetcher 获取额度
+ 	if account.Platform == PlatformAntigravity {
+-		usage, err := s.getAntigravityUsage(ctx, account, forceProbe)
+-		if err == nil {
+-			s.tryClearRecoverableAccountError(ctx, account)
+-		}
+-		return usage, err
++		// Quota responses cannot establish that a refresh credential recovered.
++		return s.getAntigravityUsage(ctx, account, forceProbe)
+ 	}
+ 
+ 	if account.Platform == PlatformGrok {
+@@ -1162,7 +1160,7 @@ func (s *AccountUsageService) getGeminiUsage(ctx context.Context, account *Accou
+ // cachedAntigravityUsage returns the account's cached usage while it is fresh, unless force is
+ // set: a manual refresh (the usage cell's query button, force=true) must reach Google, or an
+ // account upgraded or reset upstream keeps showing the old figures for the cache TTL.
+-func (s *AccountUsageService) cachedAntigravityUsage(accountID int64, force bool) (*UsageInfo, bool) {
++func (s *AccountUsageService) cachedAntigravityUsage(accountID int64, accessTokenHash [sha256.Size]byte, force bool) (*UsageInfo, bool) {
+ 	if force {
+ 		return nil, false
+ 	}
+@@ -1171,7 +1169,7 @@ func (s *AccountUsageService) cachedAntigravityUsage(accountID int64, force bool
+ 		return nil, false
+ 	}
+ 	cache, ok := cached.(*antigravityUsageCache)
+-	if !ok || time.Since(cache.timestamp) >= antigravityCacheTTL(cache.usageInfo) {
++	if !ok || cache.accessTokenHash != accessTokenHash || time.Since(cache.timestamp) >= antigravityCacheTTL(cache.usageInfo) {
+ 		return nil, false
+ 	}
+ 	usage := cache.usageInfo
+@@ -1182,21 +1180,29 @@ func (s *AccountUsageService) cachedAntigravityUsage(accountID int64, force bool
+ 
+ // getAntigravityUsage 获取 Antigravity 账户额度；force 跳过缓存（仍经 singleflight 合并并发请求）。
+ func (s *AccountUsageService) getAntigravityUsage(ctx context.Context, account *Account, force bool) (*UsageInfo, error) {
++	now := time.Now()
++	if account.Type == AccountTypeOAuth {
++		// OAuth stores expires_at with a refresh margin, before the provider deadline.
++		if expiresAt := account.GetCredentialAsTime("expires_at"); expiresAt != nil && !now.Before(expiresAt.Add(antigravityOAuthExpirySkew)) {
++			return antigravityUsageWithAccountStatus(&UsageInfo{
++				UpdatedAt: &now,
++				ErrorCode: errorCodeAccessTokenExpired,
++				Error:     "OAuth access token expired",
++			}, account), nil
++		}
++	}
+ 	if s.antigravityQuotaFetcher == nil || !s.antigravityQuotaFetcher.CanFetch(account) {
+-		now := time.Now()
+ 		return &UsageInfo{UpdatedAt: &now}, nil
+ 	}
+ 
+-	// 1. 检查缓存
+-	if usage, ok := s.cachedAntigravityUsage(account.ID, force); ok {
+-		return usage, nil
++	accessTokenHash := sha256.Sum256([]byte(account.GetCredential("access_token")))
++	if usage, ok := s.cachedAntigravityUsage(account.ID, accessTokenHash, force); ok {
++		return antigravityUsageWithAccountStatus(usage, account), nil
+ 	}
+ 
+-	// 2. singleflight 防止并发击穿
+-	flightKey := fmt.Sprintf("ag-usage:%d", account.ID)
++	flightKey := fmt.Sprintf("ag-usage:%d:%x", account.ID, accessTokenHash)
+ 	result, flightErr, _ := s.cache.antigravityFlight.Do(flightKey, func() (any, error) {
+-		// 再次检查缓存（等待期间可能已被填充）
+-		if usage, ok := s.cachedAntigravityUsage(account.ID, force); ok {
++		if usage, ok := s.cachedAntigravityUsage(account.ID, accessTokenHash, force); ok {
+ 			return usage, nil
+ 		}
+ 
+@@ -1208,18 +1214,18 @@ func (s *AccountUsageService) getAntigravityUsage(ctx context.Context, account *
+ 		fetchResult, err := s.antigravityQuotaFetcher.FetchQuota(fetchCtx, account, proxyURL)
+ 		if err != nil {
+ 			degraded := buildAntigravityDegradedUsage(err)
+-			enrichUsageWithAccountError(degraded, account)
+ 			s.cache.antigravityCache.Store(account.ID, &antigravityUsageCache{
+-				usageInfo: degraded,
+-				timestamp: time.Now(),
++				accessTokenHash: accessTokenHash,
++				usageInfo:       degraded,
++				timestamp:       time.Now(),
+ 			})
+ 			return degraded, nil
+ 		}
+ 
+-		enrichUsageWithAccountError(fetchResult.UsageInfo, account)
+ 		s.cache.antigravityCache.Store(account.ID, &antigravityUsageCache{
+-			usageInfo: fetchResult.UsageInfo,
+-			timestamp: time.Now(),
++			accessTokenHash: accessTokenHash,
++			usageInfo:       fetchResult.UsageInfo,
++			timestamp:       time.Now(),
+ 		})
+ 		return fetchResult.UsageInfo, nil
+ 	})
+@@ -1232,7 +1238,7 @@ func (s *AccountUsageService) getAntigravityUsage(ctx context.Context, account *
+ 		now := time.Now()
+ 		return &UsageInfo{UpdatedAt: &now}, nil
+ 	}
+-	return usage, nil
++	return antigravityUsageWithAccountStatus(usage, account), nil
+ }
+ 
+ func (s *AccountUsageService) getGrokUsage(ctx context.Context, account *Account, force bool) (*UsageInfo, error) {
+@@ -1422,6 +1428,19 @@ func antigravityCacheTTL(info *UsageInfo) time.Duration {
+ 	return apiCacheTTL
+ }
+ 
++func antigravityUsageWithAccountStatus(raw *UsageInfo, account *Account) *UsageInfo {
++	usage := *raw
++	if account.Type == AccountTypeOAuth && (usage.ErrorCode == errorCodeUnauthenticated || usage.ErrorCode == errorCodeAccessTokenExpired) {
++		message := strings.ToLower(strings.TrimSpace(account.ErrorMessage))
++		refreshRejected := account.Status == StatusError &&
++			strings.HasPrefix(message, "token refresh failed (non-retryable):") &&
++			(strings.Contains(message, "invalid_grant") || strings.Contains(message, "invalid_refresh_token"))
++		usage.NeedsReauth = refreshRejected || strings.TrimSpace(account.GetCredential("refresh_token")) == ""
++	}
++	enrichUsageWithAccountError(&usage, account)
++	return &usage
++}
++
+ // buildAntigravityDegradedUsage 从 FetchQuota 错误构建降级 UsageInfo
+ func buildAntigravityDegradedUsage(err error) *UsageInfo {
+ 	now := time.Now()
+@@ -1440,8 +1459,8 @@ func buildAntigravityDegradedUsage(err error) *UsageInfo {
+ 	case strings.Contains(errStr, "HTTP 401") ||
+ 		strings.Contains(errStr, "UNAUTHENTICATED") ||
+ 		strings.Contains(errStr, "invalid_grant"):
++		// This endpoint only checks the access token.
+ 		info.ErrorCode = errorCodeUnauthenticated
+-		info.NeedsReauth = true
+ 	case strings.Contains(errStr, "HTTP 429"):
+ 		info.ErrorCode = errorCodeRateLimited
+ 	default:
+@@ -1458,7 +1477,7 @@ func buildAntigravityDegradedUsage(err error) *UsageInfo {
+ //
+ // 场景 2（降级路径）：被封号的账号 OAuth token 失效，FetchAvailableModels 返回 401，
+ //
+-//	降级逻辑设置了 needs_reauth，但账号实际是 403 封号/需验证，需覆盖为正确状态。
++//	已知的封禁或验证状态优先于额度查询的认证错误。
+ func enrichUsageWithAccountError(info *UsageInfo, account *Account) {
+ 	if info == nil || account == nil || account.Status != StatusError {
+ 		return
+diff --git a/backend/internal/service/antigravity_oauth_service.go b/backend/internal/service/antigravity_oauth_service.go
+index 5d4390d9c..e54e3c853 100644
+--- a/backend/internal/service/antigravity_oauth_service.go
++++ b/backend/internal/service/antigravity_oauth_service.go
+@@ -129,7 +129,7 @@ func (s *AntigravityOAuthService) ExchangeCode(ctx context.Context, input *Antig
+ 	s.sessionStore.Delete(input.SessionID)
+ 
+ 	// 计算过期时间（减去 5 分钟安全窗口）
+-	expiresAt := time.Now().Unix() + tokenResp.ExpiresIn - 300
++	expiresAt := time.Now().Unix() + tokenResp.ExpiresIn - int64(antigravityOAuthExpirySkew/time.Second)
+ 
+ 	result := &AntigravityTokenInfo{
+ 		AccessToken:  tokenResp.AccessToken,
+@@ -166,6 +166,8 @@ func (s *AntigravityOAuthService) ExchangeCode(ctx context.Context, input *Antig
+ 	return result, nil
+ }
+ 
++const antigravityOAuthExpirySkew = 5 * time.Minute
++
+ // RefreshToken 刷新 token
+ func (s *AntigravityOAuthService) RefreshToken(ctx context.Context, refreshToken, proxyURL string) (*AntigravityTokenInfo, error) {
+ 	var lastErr error
+@@ -186,7 +188,7 @@ func (s *AntigravityOAuthService) RefreshToken(ctx context.Context, refreshToken
+ 		tokenResp, err := client.RefreshToken(ctx, refreshToken)
+ 		if err == nil {
+ 			now := time.Now()
+-			expiresAt := now.Unix() + tokenResp.ExpiresIn - 300
++			expiresAt := now.Unix() + tokenResp.ExpiresIn - int64(antigravityOAuthExpirySkew/time.Second)
+ 			fmt.Printf("[AntigravityOAuth] Token refreshed: expires_in=%d, expires_at=%d (%s)\n",
+ 				tokenResp.ExpiresIn, expiresAt, time.Unix(expiresAt, 0).Format("2006-01-02 15:04:05"))
+ 			return &AntigravityTokenInfo{
+diff --git a/backend/internal/service/antigravity_quota_fetcher.go b/backend/internal/service/antigravity_quota_fetcher.go
+index 31ef20f62..2b7216a7e 100644
+--- a/backend/internal/service/antigravity_quota_fetcher.go
++++ b/backend/internal/service/antigravity_quota_fetcher.go
+@@ -21,10 +21,11 @@ const (
+ 	forbiddenTypeForbidden  = "forbidden"
+ 
+ 	// 机器可读的错误码
+-	errorCodeForbidden       = "forbidden"
+-	errorCodeUnauthenticated = "unauthenticated"
+-	errorCodeRateLimited     = "rate_limited"
+-	errorCodeNetworkError    = "network_error"
++	errorCodeForbidden          = "forbidden"
++	errorCodeUnauthenticated    = "unauthenticated"
++	errorCodeAccessTokenExpired = "access_token_expired"
++	errorCodeRateLimited        = "rate_limited"
++	errorCodeNetworkError       = "network_error"
+ )
+ 
+ // AntigravityQuotaFetcher 从 Antigravity API 获取额度
+diff --git a/frontend/src/components/account/AccountUsageCell.vue b/frontend/src/components/account/AccountUsageCell.vue
+index 885b3af2a..2dc92af8f 100644
+--- a/frontend/src/components/account/AccountUsageCell.vue
++++ b/frontend/src/components/account/AccountUsageCell.vue
+@@ -292,14 +292,14 @@
+         </div>
+       </div>
+ 
+-      <!-- Needs reauth (401) -->
++      <!-- Confirmed reauthorization requirement -->
+       <div v-else-if="needsReauth" class="space-y-1">
+         <span class="inline-block rounded px-1.5 py-0.5 text-[10px] font-medium bg-orange-100 text-orange-700 dark:bg-orange-900/40 dark:text-orange-300">
+           {{ t('admin.accounts.needsReauth') }}
+         </span>
+       </div>
+ 
+-      <!-- Degraded error (non-403, non-401) -->
++      <!-- Quota fetch status -->
+       <div v-else-if="usageInfo?.error" class="space-y-1">
+         <span class="inline-block rounded px-1.5 py-0.5 text-[10px] font-medium bg-amber-100 text-amber-700 dark:bg-amber-900/40 dark:text-amber-300">
+           {{ usageErrorLabel }}
+@@ -1518,12 +1518,14 @@ const isForbidden = computed(() => !!usageInfo.value?.is_forbidden)
+ const forbiddenType = computed(() => usageInfo.value?.forbidden_type || 'forbidden')
+ const validationURL = computed(() => usageInfo.value?.validation_url || '')
+ 
+-// 需要重新授权（401）
++// 已确认需要重新授权
+ const needsReauth = computed(() => !!usageInfo.value?.needs_reauth)
+ 
+-// 降级错误标签（rate_limited / network_error）
++// 配额查询错误标签
+ const usageErrorLabel = computed(() => {
+   const code = usageInfo.value?.error_code
++  if (code === 'access_token_expired') return t('admin.accounts.accessTokenExpired')
++  if (code === 'unauthenticated') return t('admin.accounts.usageAuthenticationFailed')
+   if (code === 'rate_limited') return t('admin.accounts.rateLimited')
+   return t('admin.accounts.usageError')
+ })
+diff --git a/frontend/src/components/account/__tests__/AccountUsageCell.spec.ts b/frontend/src/components/account/__tests__/AccountUsageCell.spec.ts
+index 38d2acd58..207cf0b40 100644
+--- a/frontend/src/components/account/__tests__/AccountUsageCell.spec.ts
++++ b/frontend/src/components/account/__tests__/AccountUsageCell.spec.ts
+@@ -128,6 +128,23 @@ describe('AccountUsageCell', () => {
+     wrapper.unmount()
+   })
+ 
++  it.each([
++    ['access_token_expired', false, 'accessTokenExpired'],
++    ['unauthenticated', false, 'usageAuthenticationFailed'],
++    ['unauthenticated', true, 'needsReauth'],
++  ])('labels Antigravity usage error %s (reauth %s)', async (errorCode, needsReauth, label) => {
++    getUsage.mockResolvedValue({ error_code: errorCode, error: 'quota unavailable', needs_reauth: needsReauth })
++    const wrapper = mount(AccountUsageCell, {
++      props: { account: makeAccount({ id: 6403 }) },
++      global: { stubs: { AccountQuotaInfo: true } }
++    })
++    await flushPromises()
++
++    expect(wrapper.text()).toContain(`admin.accounts.${label}`)
++    expect(wrapper.text().includes('admin.accounts.needsReauth')).toBe(needsReauth)
++    wrapper.unmount()
++  })
++
+   it('shows Antigravity local usage and separate account/user costs when the upstream query fails', async () => {
+     getUsage.mockRejectedValue(new Error('upstream quota unavailable'))
+     const wrapper = mount(AccountUsageCell, {
+diff --git a/frontend/src/i18n/locales/en/admin/accounts.ts b/frontend/src/i18n/locales/en/admin/accounts.ts
+index 6da92454f..f1ef215dc 100644
+--- a/frontend/src/i18n/locales/en/admin/accounts.ts
++++ b/frontend/src/i18n/locales/en/admin/accounts.ts
+@@ -1870,6 +1870,8 @@ export default {
+       copyLink: 'Copy Link',
+       linkCopied: 'Link Copied',
+       needsReauth: 'Re-auth Required',
++      accessTokenExpired: 'Access Token Expired',
++      usageAuthenticationFailed: 'Quota Authentication Failed',
+       rateLimited: 'Rate Limited',
+       usageError: 'Fetch Error'
+     },
+diff --git a/frontend/src/i18n/locales/zh/admin/accounts.ts b/frontend/src/i18n/locales/zh/admin/accounts.ts
+index 4cb68a4bb..9ee0a042c 100644
+--- a/frontend/src/i18n/locales/zh/admin/accounts.ts
++++ b/frontend/src/i18n/locales/zh/admin/accounts.ts
+@@ -647,6 +647,8 @@ export default {
+       copyLink: '复制链接',
+       linkCopied: '链接已复制',
+       needsReauth: '需要重新授权',
++      accessTokenExpired: '访问令牌已过期',
++      usageAuthenticationFailed: '额度查询认证失败',
+       rateLimited: '限流中',
+       usageError: '获取失败',
+       testing: '测试中...',
+diff --git a/frontend/src/types/index.ts b/frontend/src/types/index.ts
+index ab8433774..c0882b558 100644
+--- a/frontend/src/types/index.ts
++++ b/frontend/src/types/index.ts
+@@ -1561,9 +1561,9 @@ export interface AccountUsageInfo {
+   // 状态标记（后端自动推导）
+   needs_verify?: boolean    // 需要人工验证（forbidden_type=validation）
+   is_banned?: boolean       // 账号被封（forbidden_type=violation）
+-  needs_reauth?: boolean    // token 失效需重新授权（401）
++  needs_reauth?: boolean    // 已确认需要重新授权
+ 
+-  // 机器可读错误码：forbidden / unauthenticated / rate_limited / network_error
++  // 机器可读错误码：forbidden / unauthenticated / access_token_expired / rate_limited / network_error
+   error_code?: string
+ 
+   error?: string            // usage 获取失败时的错误信息

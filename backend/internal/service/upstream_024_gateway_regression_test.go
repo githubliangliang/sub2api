@@ -199,7 +199,7 @@ func TestUpstream024GeminiFinalToolTurn(t *testing.T) {
 		{"historical tool turn", []any{map[string]any{"role": "user", "content": []any{tool, text}}, map[string]any{"role": "assistant", "content": "answer"}}, 2, []int{2, 1}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			out, err := convertClaudeMessagesToGeminiContents(tc.messages, map[string]string{"call_1": "inspect"}, false)
+			out, err := convertClaudeMessagesToGeminiContents(tc.messages, map[string]string{"call_1": "inspect"}, false, false)
 			require.NoError(t, err)
 			require.Len(t, out, tc.turns)
 			for i, n := range tc.parts {

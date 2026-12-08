@@ -1,0 +1,472 @@
+diff --git a/backend/internal/service/billing_service.go b/backend/internal/service/billing_service.go
+index bd50b1e31..db34a9902 100644
+--- a/backend/internal/service/billing_service.go
++++ b/backend/internal/service/billing_service.go
+@@ -1152,7 +1152,7 @@ func (s *BillingService) initFallbackPricing() {
+ // getFallbackPricing 根据模型系列获取回退价格
+ func (s *BillingService) getFallbackPricing(model string) *ModelPricing {
+ 	modelLower := normalizeAntigravityClaudeTierAlias(strings.ToLower(model))
+-	if modelLower == "gpt-image-2.6-flare" || modelLower == "gpt-image-2.6-sunburst" {
++	if isGPTImage26Model(modelLower) {
+ 		p := openAIGPTImage25FallbackPricing
+ 		return &ModelPricing{
+ 			InputPricePerToken: p.InputCostPerToken, CacheReadPricePerToken: p.CacheReadInputTokenCost,
+diff --git a/backend/internal/service/openai_images.go b/backend/internal/service/openai_images.go
+index 327aed6e5..272ad0503 100644
+--- a/backend/internal/service/openai_images.go
++++ b/backend/internal/service/openai_images.go
+@@ -193,6 +193,15 @@ func (r *OpenAIImagesRequest) IsEdits() bool {
+ 	return r != nil && r.Endpoint == openAIImagesEditsEndpoint
+ }
+ 
++func (r *OpenAIImagesRequest) HasImageInputs() bool {
++	return r != nil && (len(r.InputImageURLs) > 0 ||
++		len(r.Uploads) > 0 ||
++		strings.TrimSpace(r.MaskImageURL) != "" ||
++		r.MaskUpload != nil ||
++		strings.TrimSpace(r.MarkupImageURL) != "" ||
++		r.MarkupUpload != nil)
++}
++
+ func (r *OpenAIImagesRequest) StickySessionSeed() string {
+ 	if r == nil {
+ 		return ""
+@@ -302,7 +311,6 @@ func parseOpenAIImagesJSONRequest(body []byte, req *OpenAIImagesRequest) error {
+ 	req.Moderation = strings.TrimSpace(gjson.GetBytes(body, "moderation").String())
+ 	req.InputFidelity = strings.TrimSpace(gjson.GetBytes(body, "input_fidelity").String())
+ 	req.Style = strings.TrimSpace(gjson.GetBytes(body, "style").String())
+-	req.HasMask = gjson.GetBytes(body, "mask").Exists()
+ 	if outputCompression := gjson.GetBytes(body, "output_compression"); outputCompression.Exists() {
+ 		if outputCompression.Type != gjson.Number {
+ 			return fmt.Errorf("invalid output_compression field type")
+@@ -331,51 +339,106 @@ func parseOpenAIImagesJSONRequest(body []byte, req *OpenAIImagesRequest) error {
+ 			}
+ 		}
+ 	}
+-	if req.IsEdits() {
+-		images := gjson.GetBytes(body, "images")
+-		if images.Exists() {
+-			if !images.IsArray() {
+-				return fmt.Errorf("invalid images field type")
++	hasExplicitImagesField := false
++	if images := gjson.GetBytes(body, "images"); images.Exists() && images.Type != gjson.Null {
++		hasExplicitImagesField = true
++		if !images.IsArray() {
++			return fmt.Errorf("invalid images field type")
++		}
++		for _, item := range images.Array() {
++			imageURL, err := extractOpenAIImagesJSONInputURL(item, "images[]")
++			if err != nil {
++				return err
+ 			}
+-			for _, item := range images.Array() {
+-				if imageURL := strings.TrimSpace(item.Get("image_url").String()); imageURL != "" {
+-					req.InputImageURLs = append(req.InputImageURLs, imageURL)
+-					continue
++			if imageURL != "" {
++				req.InputImageURLs = append(req.InputImageURLs, imageURL)
++			}
++		}
++	}
++	if singleImage := gjson.GetBytes(body, "image"); singleImage.Exists() && singleImage.Type != gjson.Null {
++		hasExplicitImagesField = true
++		switch {
++		case singleImage.IsArray():
++			for _, item := range singleImage.Array() {
++				imageURL, err := extractOpenAIImagesJSONInputURL(item, "image[]")
++				if err != nil {
++					return err
+ 				}
+-				if item.Get("file_id").Exists() {
+-					return fmt.Errorf("images[].file_id is not supported (use images[].image_url instead)")
++				if imageURL != "" {
++					req.InputImageURLs = append(req.InputImageURLs, imageURL)
+ 				}
+ 			}
++		default:
++			imageURL, err := extractOpenAIImagesJSONInputURL(singleImage, "image")
++			if err != nil {
++				return err
++			}
++			if imageURL != "" {
++				req.InputImageURLs = append(req.InputImageURLs, imageURL)
++			}
++		}
++	}
++	if mask := gjson.GetBytes(body, "mask"); mask.Exists() && mask.Type != gjson.Null {
++		maskImageURL, err := extractOpenAIImagesJSONInputURL(mask, "mask")
++		if err != nil {
++			return err
+ 		}
+-		if maskImageURL := strings.TrimSpace(gjson.GetBytes(body, "mask.image_url").String()); maskImageURL != "" {
++		if maskImageURL != "" {
+ 			req.MaskImageURL = maskImageURL
+ 			req.HasMask = true
+ 		}
+-		if gjson.GetBytes(body, "mask.file_id").Exists() {
+-			return fmt.Errorf("mask.file_id is not supported (use mask.image_url instead)")
++	}
++	if markup := gjson.GetBytes(body, "markup"); markup.Exists() && markup.Type != gjson.Null {
++		if !markup.IsObject() {
++			return fmt.Errorf("invalid markup field type")
+ 		}
+-		if markup := gjson.GetBytes(body, "markup"); markup.Exists() && markup.Type != gjson.Null {
+-			if !markup.IsObject() {
+-				return fmt.Errorf("invalid markup field type")
+-			}
+-			if markup.Get("file_id").Exists() {
+-				return fmt.Errorf("markup.file_id is not supported (use markup.image_url instead)")
+-			}
+-			req.MarkupImageURL = strings.TrimSpace(markup.Get("image_url").String())
+-			if req.MarkupImageURL == "" {
+-				return fmt.Errorf("markup.image_url is required")
+-			}
++		if markup.Get("file_id").Exists() {
++			return fmt.Errorf("markup.file_id is not supported (use markup.image_url instead)")
++		}
++		req.MarkupImageURL = strings.TrimSpace(markup.Get("image_url").String())
++		if req.MarkupImageURL == "" {
++			req.MarkupImageURL = strings.TrimSpace(markup.Get("url").String())
+ 		}
+-		if len(req.InputImageURLs) == 0 {
+-			return fmt.Errorf("images[].image_url is required")
++		if req.MarkupImageURL == "" {
++			return fmt.Errorf("markup.image_url is required")
+ 		}
+ 	}
++	if (req.IsEdits() || hasExplicitImagesField || req.MaskImageURL != "" || req.MarkupImageURL != "") && len(req.InputImageURLs) == 0 {
++		return fmt.Errorf("images[].image_url is required")
++	}
+ 	req.HasNativeOptions = hasOpenAINativeImageOptions(func(path string) bool {
+-		return gjson.GetBytes(body, path).Exists()
++		v := gjson.GetBytes(body, path)
++		return v.Exists() && v.Type != gjson.Null
+ 	})
+ 	return nil
+ }
+ 
++func extractOpenAIImagesJSONInputURL(value gjson.Result, field string) (string, error) {
++	if !value.Exists() || value.Type == gjson.Null {
++		return "", nil
++	}
++	if value.Type == gjson.String {
++		trimmed := strings.TrimSpace(value.String())
++		if trimmed == "" {
++			return "", fmt.Errorf("%s.image_url is required", field)
++		}
++		return trimmed, nil
++	}
++	if !value.IsObject() {
++		return "", fmt.Errorf("invalid %s field type", field)
++	}
++	if value.Get("file_id").Exists() {
++		return "", fmt.Errorf("%s.file_id is not supported (use %s.image_url instead)", field, field)
++	}
++	if imageURL := strings.TrimSpace(value.Get("image_url").String()); imageURL != "" {
++		return imageURL, nil
++	}
++	if imageURL := strings.TrimSpace(value.Get("url").String()); imageURL != "" {
++		return imageURL, nil
++	}
++	return "", fmt.Errorf("%s.image_url is required", field)
++}
++
+ func parseOpenAIImagesMultipartRequest(body []byte, contentType string, req *OpenAIImagesRequest) error {
+ 	_, params, err := mime.ParseMediaType(contentType)
+ 	if err != nil {
+@@ -529,7 +592,7 @@ func parseOpenAIImagesMultipartRequest(body []byte, contentType string, req *Ope
+ 		}
+ 	}
+ 
+-	if len(req.Uploads) == 0 && req.IsEdits() {
++	if len(req.Uploads) == 0 && (req.IsEdits() || req.MaskUpload != nil || req.MarkupUpload != nil) {
+ 		return fmt.Errorf("image file is required")
+ 	}
+ 	return nil
+@@ -634,7 +697,7 @@ func classifyOpenAIImagesCapability(req *OpenAIImagesRequest) OpenAIImagesCapabi
+ 	if req.Stream || req.N != 1 || req.HasMask || req.HasNativeOptions {
+ 		return OpenAIImagesCapabilityNative
+ 	}
+-	if req.IsEdits() && !req.Multipart {
++	if (req.IsEdits() && !req.Multipart) || (!req.IsEdits() && req.HasImageInputs()) {
+ 		return OpenAIImagesCapabilityNative
+ 	}
+ 	if req.ResponseFormat != "" && req.ResponseFormat != "b64_json" {
+diff --git a/backend/internal/service/openai_images26_test.go b/backend/internal/service/openai_images26_test.go
+index 4961fa58e..4e18d6a16 100644
+--- a/backend/internal/service/openai_images26_test.go
++++ b/backend/internal/service/openai_images26_test.go
+@@ -290,7 +290,7 @@ func TestGPTImage26InvalidNativeOptions(t *testing.T) {
+ 
+ func TestGPTImage26BillingWithoutDynamicPricing(t *testing.T) {
+ 	svc := &BillingService{}
+-	for _, model := range []string{"gpt-image-2.6-flare", "gpt-image-2.6-sunburst"} {
++	for _, model := range []string{"gpt-image-2.6", "gpt-image-2.6-flare", "gpt-image-2.6-sunburst", "gpt-image-2.6-flare-2026-11-06"} {
+ 		p, err := svc.GetModelPricing(model)
+ 		require.NoError(t, err)
+ 		require.Equal(t, 5e-6, p.InputPricePerToken)
+@@ -301,3 +301,137 @@ func TestGPTImage26BillingWithoutDynamicPricing(t *testing.T) {
+ 		require.Zero(t, p.OutputPricePerToken)
+ 	}
+ }
++
++func TestGPTImage26UnifiedGenerationsWithImageInputs(t *testing.T) {
++	for _, model := range []string{"gpt-image-2.6", "gpt-image-2.6-flare", "gpt-image-2.6-sunburst", "gpt-image-2.6-flare-2026-11-06"} {
++		for _, multipartInput := range []bool{false, true} {
++			t.Run(fmt.Sprintf("%s/multipart=%t", model, multipartInput), func(t *testing.T) {
++				body := []byte(fmt.Sprintf(`{"model":%q,"prompt":"combine and edit","complexity":"high","quality":"high","size":"1024x1024","images":[{"image_url":"data:image/png;base64,aW1nMQ=="},{"url":"https://example.com/ref2.png"}],"mask":{"image_url":"data:image/png;base64,bWFzaw=="},"markup":{"image_url":"data:image/png;base64,bWFya3Vw"}}`, model))
++				contentType := "application/json"
++				if multipartInput {
++					var buf bytes.Buffer
++					writer := multipart.NewWriter(&buf)
++					for key, value := range map[string]string{
++						"model": model, "prompt": "combine and edit", "complexity": "high", "quality": "high", "size": "1024x1024",
++					} {
++						require.NoError(t, writer.WriteField(key, value))
++					}
++					for _, partSpec := range []struct{ field, content string }{
++						{"image[]", "img1"},
++						{"image[]", "img2"},
++						{"mask", "mask"},
++						{"markup", "markup"},
++					} {
++						header := textproto.MIMEHeader{}
++						header.Set("Content-Disposition", fmt.Sprintf(`form-data; name=%q; filename="in.png"`, partSpec.field))
++						header.Set("Content-Type", "image/png")
++						part, err := writer.CreatePart(header)
++						require.NoError(t, err)
++						_, err = part.Write([]byte(partSpec.content))
++						require.NoError(t, err)
++					}
++					require.NoError(t, writer.Close())
++					body, contentType = buf.Bytes(), writer.FormDataContentType()
++				}
++
++				c, _ := newOpenAIImagesTestContext(t, body)
++				c.Request.Header.Set("Content-Type", contentType)
++				upstream := &httpUpstreamRecorder{resp: openAIImagesJSONResponse()}
++				svc := newOpenAIImagesTestService(upstream)
++
++				parsed, err := svc.ParseOpenAIImagesRequest(c, body)
++				require.NoError(t, err)
++				require.Equal(t, OpenAIImagesCapabilityNative, parsed.RequiredCapability)
++				require.Len(t, gjson.GetBytes(parsed.ModerationBody(), "images").Array(), 4)
++
++				result, err := svc.ForwardImages(context.Background(), c, directImagesTestAccount(), body, parsed, "")
++				require.NoError(t, err)
++				require.Equal(t, "/backend-api/codex/images/generations", result.UpstreamEndpoint)
++				require.Len(t, gjson.GetBytes(upstream.lastBody, "images").Array(), 2)
++				require.NotEmpty(t, gjson.GetBytes(upstream.lastBody, "mask.image_url").String())
++				require.NotEmpty(t, gjson.GetBytes(upstream.lastBody, "markup.image_url").String())
++				require.Equal(t, "high", gjson.GetBytes(upstream.lastBody, "complexity").String())
++			})
++		}
++	}
++
++	for _, invalidBody := range []string{
++		`{"model":"gpt-image-2.6-flare","prompt":"edit","images":[]}`,
++		`{"model":"gpt-image-2.6-flare","prompt":"edit","images":"bad"}`,
++		`{"model":"gpt-image-2.6-flare","prompt":"edit","images":[{"file_id":"file-1"}]}`,
++		`{"model":"gpt-image-2.6-flare","prompt":"edit","images":[{"image_url":"data:image/png;base64,AA=="},{}]}`,
++		`{"model":"gpt-image-2.6-flare","prompt":"edit","images":["data:image/png;base64,AA==",""]}`,
++		`{"model":"gpt-image-2.6-flare","prompt":"edit","images":[{"image_url":"data:image/png;base64,AA=="}],"mask":{}}`,
++		`{"model":"gpt-image-2.6-flare","prompt":"edit","images":[{"image_url":"data:image/png;base64,AA=="}],"mask":""}`,
++		`{"model":"gpt-image-2.6-flare","prompt":"edit","mask":{"image_url":"data:image/png;base64,AA=="}}`,
++		`{"model":"gpt-image-2.6-flare","prompt":"edit","markup":{"image_url":"data:image/png;base64,AA=="}}`,
++	} {
++		t.Run(invalidBody, func(t *testing.T) {
++			c, _ := newOpenAIImagesTestContext(t, []byte(invalidBody))
++			_, err := newOpenAIImagesTestService(nil).ParseOpenAIImagesRequest(c, []byte(invalidBody))
++			require.Error(t, err)
++		})
++	}
++
++	nullOptionalBody := []byte(`{"prompt":"draw a cat","images":null,"mask":null,"markup":null}`)
++	cNull, _ := newOpenAIImagesTestContext(t, nullOptionalBody)
++	parsedNull, err := newOpenAIImagesTestService(nil).ParseOpenAIImagesRequest(cNull, nullOptionalBody)
++	require.NoError(t, err)
++	require.False(t, parsedNull.HasMask)
++	require.False(t, parsedNull.HasImageInputs())
++	require.Equal(t, OpenAIImagesCapabilityBasic, parsedNull.RequiredCapability)
++}
++
++func TestGPTImage26EditsFallsForwardToUnifiedGenerationsWhenEditsUnavailable(t *testing.T) {
++	for _, status := range []int{http.StatusNotFound, http.StatusMethodNotAllowed} {
++		t.Run(fmt.Sprint(status), func(t *testing.T) {
++			var paths []string
++			var lastPayload []byte
++			upstream := &codexModelsHTTPUpstreamStub{do: func(req *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
++				paths = append(paths, req.URL.Path)
++				lastPayload, _ = io.ReadAll(req.Body)
++				if len(paths) == 1 {
++					return &http.Response{
++						StatusCode: status,
++						Header:     http.Header{},
++						Body:       io.NopCloser(strings.NewReader(`{"error":{"message":"edits endpoint retired"}}`)),
++					}, nil
++				}
++				return openAIImagesJSONResponse(), nil
++			}}
++			body := []byte(`{"model":"gpt-image-2.6-flare","prompt":"edit","complexity":"low","images":[{"image_url":"data:image/png;base64,AA=="}],"markup":{"image_url":"data:image/png;base64,bWFya3Vw"}}`)
++			c, _ := newOpenAIImagesTestContext(t, body)
++			c.Request.URL.Path = openAIImagesEditsEndpoint
++			svc := newOpenAIImagesTestService(upstream)
++			parsed, err := svc.ParseOpenAIImagesRequest(c, body)
++			require.NoError(t, err)
++			result, err := svc.ForwardImages(context.Background(), c, directImagesTestAccount(), body, parsed, "")
++			require.NoError(t, err)
++			require.NotNil(t, result)
++			require.Equal(t, []string{"/backend-api/codex/images/edits", "/backend-api/codex/images/generations"}, paths)
++			require.Len(t, gjson.GetBytes(lastPayload, "images").Array(), 1)
++			require.Equal(t, "data:image/png;base64,bWFya3Vw", gjson.GetBytes(lastPayload, "markup.image_url").String())
++		})
++	}
++
++	t.Run("model_not_found_404_does_not_retry_generations_on_same_account", func(t *testing.T) {
++		var paths []string
++		upstream := &codexModelsHTTPUpstreamStub{do: func(req *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
++			paths = append(paths, req.URL.Path)
++			return &http.Response{
++				StatusCode: http.StatusNotFound,
++				Header:     http.Header{},
++				Body:       io.NopCloser(strings.NewReader(`{"error":{"code":"model_not_found","message":"The model 'gpt-image-2.6-flare' does not exist"}}`)),
++			}, nil
++		}}
++		body := []byte(`{"model":"gpt-image-2.6-flare","prompt":"edit","images":[{"image_url":"data:image/png;base64,AA=="}]}`)
++		c, _ := newOpenAIImagesTestContext(t, body)
++		c.Request.URL.Path = openAIImagesEditsEndpoint
++		svc := newOpenAIImagesTestService(upstream)
++		parsed, err := svc.ParseOpenAIImagesRequest(c, body)
++		require.NoError(t, err)
++		_, err = svc.ForwardImages(context.Background(), c, directImagesTestAccount(), body, parsed, "")
++		require.Error(t, err)
++		require.Equal(t, []string{"/backend-api/codex/images/edits"}, paths)
++	})
++}
+diff --git a/backend/internal/service/openai_images_direct.go b/backend/internal/service/openai_images_direct.go
+index b93009157..5a83013cf 100644
+--- a/backend/internal/service/openai_images_direct.go
++++ b/backend/internal/service/openai_images_direct.go
+@@ -14,6 +14,7 @@ import (
+ )
+ 
+ type openAIImagesForceResponsesContextKey struct{}
++type openAIImagesForceUnifiedGenerationsContextKey struct{}
+ 
+ func withOpenAIImagesForceResponses(ctx context.Context) context.Context {
+ 	return context.WithValue(ctx, openAIImagesForceResponsesContextKey{}, true)
+@@ -27,11 +28,30 @@ func isOpenAIImagesForceResponses(ctx context.Context) bool {
+ 	return forced
+ }
+ 
++func withOpenAIImagesForceUnifiedGenerations(ctx context.Context) context.Context {
++	return context.WithValue(ctx, openAIImagesForceUnifiedGenerationsContextKey{}, true)
++}
++
++func isOpenAIImagesForceUnifiedGenerations(ctx context.Context) bool {
++	if ctx == nil {
++		return false
++	}
++	forced, _ := ctx.Value(openAIImagesForceUnifiedGenerationsContextKey{}).(bool)
++	return forced
++}
++
++func isGPTImage26Model(model string) bool {
++	normalized := strings.ToLower(strings.TrimSpace(model))
++	return normalized == "gpt-image-2.6" || strings.HasPrefix(normalized, "gpt-image-2.6-")
++}
++
+ // 显式列出已接入的模型，不把未来模型或未知快照自动送到直调端点。
+ func usesCodexDirectImages(model string) bool {
++	if isGPTImage26Model(model) {
++		return true
++	}
+ 	switch strings.TrimSpace(model) {
+ 	case "gpt-image-1.5", "gpt-image-2",
+-		"gpt-image-2.6-flare", "gpt-image-2.6-sunburst",
+ 		"gpt-image-2.5-flare", "gpt-image-2.5-sunburst",
+ 		"gpt-image-2.5-flare-2026-09-08", "gpt-image-2.5-sunburst-2026-09-08":
+ 		return true
+@@ -43,16 +63,15 @@ func usesCodexDirectImages(model string) bool {
+ // Codex Responses binds image_generation to an internal model and cannot
+ // preserve the requested 2.6 model. Do not fall back to that bridge for 2.6.
+ func requiresCodexDirectImages(model string) bool {
+-	switch strings.TrimSpace(model) {
+-	case "gpt-image-2.6-flare", "gpt-image-2.6-sunburst":
+-		return true
+-	default:
+-		return false
+-	}
++	return isGPTImage26Model(model)
+ }
+ 
+ // 正式转发与后台测试共用同一份端点选择和请求构造。
+ func buildOpenAIImagesOAuthPayload(parsed *OpenAIImagesRequest, model string) ([]byte, string, error) {
++	return buildOpenAIImagesOAuthPayloadForContext(context.Background(), parsed, model)
++}
++
++func buildOpenAIImagesOAuthPayloadForContext(ctx context.Context, parsed *OpenAIImagesRequest, model string) ([]byte, string, error) {
+ 	if parsed == nil {
+ 		return nil, "", fmt.Errorf("parsed images request is required")
+ 	}
+@@ -109,8 +128,10 @@ func buildOpenAIImagesOAuthPayload(parsed *OpenAIImagesRequest, model string) ([
+ 	}
+ 
+ 	endpoint := "/images/generations"
+-	if parsed.IsEdits() {
++	if parsed.IsEdits() && !isOpenAIImagesForceUnifiedGenerations(ctx) {
+ 		endpoint = "/images/edits"
++	}
++	if parsed.IsEdits() || parsed.HasImageInputs() {
+ 		images := make([]map[string]string, 0, len(parsed.InputImageURLs)+len(parsed.Uploads))
+ 		for _, imageURL := range parsed.InputImageURLs {
+ 			if imageURL = strings.TrimSpace(imageURL); imageURL != "" {
+diff --git a/backend/internal/service/openai_images_responses.go b/backend/internal/service/openai_images_responses.go
+index 54541b298..b260389ba 100644
+--- a/backend/internal/service/openai_images_responses.go
++++ b/backend/internal/service/openai_images_responses.go
+@@ -408,7 +408,7 @@ func buildOpenAIImagesResponsesRequest(parsed *OpenAIImagesRequest, toolModel st
+ 	req, _ = sjson.SetRawBytes(req, "input", input)
+ 
+ 	action := "generate"
+-	if parsed.IsEdits() {
++	if parsed.IsEdits() || len(inputImages) > 0 {
+ 		action = "edit"
+ 	}
+ 	tool := []byte(`{"type":"image_generation","action":"","model":""}`)
+@@ -1872,7 +1872,7 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesOAuth(
+ 	var responsesBody []byte
+ 	var targetURL string
+ 	if direct {
+-		responsesBody, targetURL, err = buildOpenAIImagesOAuthPayload(parsed, upstreamModel)
++		responsesBody, targetURL, err = buildOpenAIImagesOAuthPayloadForContext(ctx, parsed, upstreamModel)
+ 	} else {
+ 		responsesBody, err = buildOpenAIImagesResponsesRequest(parsed, upstreamModel)
+ 		targetURL = chatgptCodexURL
+@@ -1928,7 +1928,12 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesOAuth(
+ 		respBody := s.readUpstreamErrorBody(resp)
+ 		_ = resp.Body.Close()
+ 		respBody = s.redactAgentIdentitySensitiveBody(upstreamCtx, account, respBody)
+-		if direct && !requiresCodexDirectImages(upstreamModel) && (resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusMethodNotAllowed) {
++		endpointUnavailable := resp.StatusCode == http.StatusMethodNotAllowed ||
++			(resp.StatusCode == http.StatusNotFound && !isOpenAICompatibleModelNotFoundBody(respBody))
++		if direct && parsed.IsEdits() && !isOpenAIImagesForceUnifiedGenerations(ctx) && endpointUnavailable {
++			return s.forwardOpenAIImagesOAuth(withOpenAIImagesForceUnifiedGenerations(ctx), c, account, parsed, channelMappedModel)
++		}
++		if direct && !requiresCodexDirectImages(upstreamModel) && endpointUnavailable {
+ 			return s.forwardOpenAIImagesOAuth(withOpenAIImagesForceResponses(ctx), c, account, parsed, channelMappedModel)
+ 		}
+ 		if !agentIdentityTaskRecoveryWasTried(ctx) && s.isAgentIdentityAccount(ctx, account) && isAgentIdentityTaskInvalidHTTPResponse(resp.StatusCode, respBody) {
+diff --git a/backend/internal/service/pricing_service.go b/backend/internal/service/pricing_service.go
+index c08db8ace..106904df1 100644
+--- a/backend/internal/service/pricing_service.go
++++ b/backend/internal/service/pricing_service.go
+@@ -1773,7 +1773,7 @@ func (s *PricingService) matchOpenAIModel(model string) *LiteLLMModelPricing {
+ 
+ 	// Remote price mirrors can lag new releases. Never bill GPT Image 2.5 / 2.6
+ 	// using the older image model's rates when its entry is absent.
+-	if model == "gpt-image-2.6-flare" || model == "gpt-image-2.6-sunburst" {
++	if isGPTImage26Model(model) {
+ 		return openAIGPTImage25FallbackPricing
+ 	}
+ 	for _, imageModel := range []string{"gpt-image-2.5-flare", "gpt-image-2.5-sunburst"} {

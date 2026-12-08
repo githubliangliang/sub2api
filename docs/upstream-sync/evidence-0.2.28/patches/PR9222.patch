@@ -1,0 +1,201 @@
+diff --git a/backend/internal/service/openai_capacity_shed_test.go b/backend/internal/service/openai_capacity_shed_test.go
+index ae060c02d..e6eca95b3 100644
+--- a/backend/internal/service/openai_capacity_shed_test.go
++++ b/backend/internal/service/openai_capacity_shed_test.go
+@@ -513,13 +513,92 @@ func TestOpenAIStreamProcessingFailureAfterOutputIsRecorded(t *testing.T) {
+ 			require.True(t, ok)
+ 			require.NotEmpty(t, events)
+ 			event := events[len(events)-1]
+-			require.Equal(t, "stream_failed", event.Kind)
++			require.Equal(t, "stream_failed_after_output", event.Kind)
+ 			require.Equal(t, "rid-processing-failure", event.UpstreamRequestID)
+ 			require.Contains(t, event.Message, "An error occurred while processing your request")
+ 		})
+ 	}
+ }
+ 
++// 真实降载序列里上游可能只推 event: error 就直接断流。该帧在 Codex 账号上会被
++// 抑制并在 EOF 合成 response.failed，在 API-key 账号上则原样转发；两种情况下
++// 都必须留下 stream_failed_after_output 运维记录，且保留原始错误体。
++func TestOpenAIStreamBareErrorAfterOutputIsRecorded(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++	stream := strings.Join([]string{
++		"event: response.created",
++		`data: {"type":"response.created","response":{"id":"resp_bare_capacity"}}`,
++		"",
++		"event: response.output_text.delta",
++		`data: {"type":"response.output_text.delta","delta":"partial"}`,
++		"",
++		"event: error",
++		`data: {"type":"error","error":{"type":"invalid_request_error","message":"Selected model is at capacity. Please try a different model."},"sequence_number":2}`,
++		"",
++	}, "\n")
++
++	tests := []struct {
++		name             string
++		passthrough      bool
++		accountType      string
++		wantsSynthesized bool
++	}{
++		{name: "native OAuth synthesizes terminal failure", accountType: AccountTypeOAuth, wantsSynthesized: true},
++		{name: "passthrough OAuth synthesizes terminal failure", passthrough: true, accountType: AccountTypeOAuth, wantsSynthesized: true},
++		// API-key accounts do not use the Codex terminal synthesis; the bare error
++		// frame is forwarded as-is and has to be recorded when it is seen.
++		{name: "native API key records forwarded error", accountType: AccountTypeAPIKey},
++	}
++
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			svc := &OpenAIGatewayService{cfg: &config.Config{Gateway: config.GatewayConfig{MaxLineSize: defaultMaxLineSize}}}
++			rec := httptest.NewRecorder()
++			c, _ := gin.CreateTestContext(rec)
++			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
++			resp := &http.Response{
++				StatusCode: http.StatusOK,
++				Body:       io.NopCloser(strings.NewReader(stream)),
++				Header:     http.Header{"X-Request-Id": []string{"rid-bare-capacity-after-output"}},
++			}
++			account := &Account{ID: 42, Platform: PlatformOpenAI, Type: tt.accountType, Name: "codex-account"}
++
++			var err error
++			if tt.passthrough {
++				_, err = svc.handleStreamingResponsePassthrough(c.Request.Context(), resp, c, account, time.Now(), "gpt-5.6-terra", "gpt-5.6-terra")
++			} else {
++				_, err = svc.handleStreamingResponse(c.Request.Context(), resp, c, account, time.Now(), "gpt-5.6-terra", "gpt-5.6-terra")
++			}
++
++			require.Error(t, err)
++			var failoverErr *UpstreamFailoverError
++			require.False(t, errors.As(err, &failoverErr), "post-output failures must not fail over")
++			body := rec.Body.String()
++			require.Contains(t, body, "partial")
++			if tt.wantsSynthesized {
++				require.NotContains(t, body, "event: error")
++				require.Equal(t, 1, strings.Count(body, "event: response.failed"))
++			} else {
++				require.Contains(t, body, "event: error")
++				require.NotContains(t, body, "event: response.failed")
++			}
++			require.Contains(t, body, "Selected model is at capacity")
++
++			rawEvents, ok := c.Get(OpsUpstreamErrorsKey)
++			require.True(t, ok)
++			events, ok := rawEvents.([]*OpsUpstreamErrorEvent)
++			require.True(t, ok)
++			require.Len(t, events, 1, "one post-output failure must produce exactly one ops record")
++			event := events[0]
++			require.Equal(t, "stream_failed_after_output", event.Kind)
++			require.Equal(t, "rid-bare-capacity-after-output", event.UpstreamRequestID)
++			require.Equal(t, int64(42), event.AccountID)
++			require.Equal(t, http.StatusBadGateway, event.UpstreamStatusCode)
++			require.Contains(t, event.Message, "Selected model is at capacity")
++		})
++	}
++}
++
+ // helper 单测：只有降载码被改写，其余错误码（尤其 rate_limit_exceeded，客户端
+ // 依赖其原码解析重试延时）必须原样保留。
+ func TestSanitizeOpenAICapacityShedErrorCodeForClient(t *testing.T) {
+diff --git a/backend/internal/service/openai_gateway_passthrough.go b/backend/internal/service/openai_gateway_passthrough.go
+index 649441e6d..c683c5f2e 100644
+--- a/backend/internal/service/openai_gateway_passthrough.go
++++ b/backend/internal/service/openai_gateway_passthrough.go
+@@ -1940,6 +1940,12 @@ func openAIStreamFailedEventRetryableOnSameAccount(account *Account, payload []b
+ 		isOpenAITransientProcessingError(http.StatusBadRequest, message, payload)
+ }
+ 
++// openAIStreamFailedAfterOutputKind is the ops upstream-error kind for failures
++// that arrive once semantic output has already been committed downstream. The
++// stream cannot be replayed at that point, so these events are diagnostics-only
++// and must stay distinguishable from pre-output failover attempts.
++const openAIStreamFailedAfterOutputKind = "stream_failed_after_output"
++
+ func (s *OpenAIGatewayService) recordOpenAIStreamUpstreamError(
+ 	c *gin.Context,
+ 	account *Account,
+@@ -2162,6 +2168,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
+ 	responseFailedPending := false
+ 	var bareErrorPayload []byte
+ 	bareErrorAccountSideEffectsPending := false
++	afterOutputFailureRecorded := false
+ 	// Passthrough leaves upstream events untouched; the tracker only learns the
+ 	// upstream created_at so a synthesized response.failed matches the stream.
+ 	var createdAtTracker responsesCreatedAtStamper
+@@ -2235,6 +2242,13 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
+ 		if bareErrorAccountSideEffectsPending {
+ 			s.handleOpenAIStreamTerminalAccountSideEffects(c, account, bareErrorPayload, failedMessage, resp.Header, mappedModel)
+ 			bareErrorAccountSideEffectsPending = false
++			if !afterOutputFailureRecorded {
++				// The bare error is the only failure signal when the upstream ends
++				// the stream without an authoritative response.failed. Record the
++				// original payload so the post-output failure stays queryable.
++				s.recordOpenAIStreamUpstreamError(c, account, true, upstreamRequestID, openAIStreamFailedAfterOutputKind, bareErrorPayload, failedMessage)
++				afterOutputFailureRecorded = true
++			}
+ 		}
+ 		if clientDisconnected || !writePendingLines() {
+ 			return
+@@ -2370,11 +2384,12 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
+ 					} else {
+ 						s.handleOpenAIStreamTerminalAccountSideEffects(c, account, dataBytes, failedMessage, resp.Header, mappedModel)
+ 						bareErrorAccountSideEffectsPending = false
+-					}
+-					if eventType == "response.failed" {
+-						// The stream cannot be replayed after semantic output. Preserve the
+-						// terminal event, while making the upstream failure queryable.
+-						s.recordOpenAIStreamUpstreamError(c, account, true, upstreamRequestID, "stream_failed", dataBytes, failedMessage)
++						if !afterOutputFailureRecorded {
++							// The stream cannot be replayed after semantic output. Preserve the
++							// terminal event, while making the upstream failure queryable.
++							s.recordOpenAIStreamUpstreamError(c, account, true, upstreamRequestID, openAIStreamFailedAfterOutputKind, dataBytes, failedMessage)
++							afterOutputFailureRecorded = true
++						}
+ 					}
+ 				}
+ 				if !outputStarted {
+diff --git a/backend/internal/service/openai_gateway_response_handling.go b/backend/internal/service/openai_gateway_response_handling.go
+index 7f02e85a7..d121ab0b7 100644
+--- a/backend/internal/service/openai_gateway_response_handling.go
++++ b/backend/internal/service/openai_gateway_response_handling.go
+@@ -262,6 +262,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
+ 	suppressCurrentEvent := false
+ 	var bareErrorPayload []byte
+ 	bareErrorAccountSideEffectsPending := false
++	afterOutputFailureRecorded := false
+ 	pendingSSEEventType := ""
+ 	eventInProgress := false
+ 	eventStartsClientOutput := false
+@@ -382,6 +383,13 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
+ 		if codexFailureTerminal && sawBareError && !sawResponseFailed && bareErrorAccountSideEffectsPending {
+ 			s.handleOpenAIStreamTerminalAccountSideEffects(c, account, bareErrorPayload, failedMessage, resp.Header, mappedModel)
+ 			bareErrorAccountSideEffectsPending = false
++			if !afterOutputFailureRecorded {
++				// The bare error is the only failure signal when the upstream ends
++				// the stream without an authoritative response.failed. Record the
++				// original payload so the post-output failure stays queryable.
++				s.recordOpenAIStreamUpstreamError(c, account, false, upstreamRequestID, openAIStreamFailedAfterOutputKind, bareErrorPayload, failedMessage)
++				afterOutputFailureRecorded = true
++			}
+ 		}
+ 		if codexFailureTerminal && sawBareError && !sawResponseFailed && !clientDisconnected {
+ 			applyAttemptResponseHeaders()
+@@ -613,12 +621,13 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
+ 					} else {
+ 						s.handleOpenAIStreamTerminalAccountSideEffects(c, account, dataBytes, failedMessage, resp.Header, mappedModel)
+ 						bareErrorAccountSideEffectsPending = false
+-					}
+-					if eventType == "response.failed" {
+-						// Once semantic output is committed, failover replay is unsafe. Keep
+-						// the terminal event on the existing stream, but retain the upstream
+-						// request ID and payload for operations diagnostics.
+-						s.recordOpenAIStreamUpstreamError(c, account, false, upstreamRequestID, "stream_failed", dataBytes, failedMessage)
++						if !afterOutputFailureRecorded {
++							// Once semantic output is committed, failover replay is unsafe. Keep
++							// the terminal event on the existing stream, but retain the upstream
++							// request ID and payload for operations diagnostics.
++							s.recordOpenAIStreamUpstreamError(c, account, false, upstreamRequestID, openAIStreamFailedAfterOutputKind, dataBytes, failedMessage)
++							afterOutputFailureRecorded = true
++						}
+ 					}
+ 				}
+ 				if !outputStarted {

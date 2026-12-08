@@ -1,0 +1,3803 @@
+diff --git a/backend/internal/handler/gateway_handler_gemini_responses_test.go b/backend/internal/handler/gateway_handler_gemini_responses_test.go
+new file mode 100644
+index 000000000..7820fab01
+--- /dev/null
++++ b/backend/internal/handler/gateway_handler_gemini_responses_test.go
+@@ -0,0 +1,151 @@
++//go:build unit
++
++package handler
++
++import (
++	"bytes"
++	"context"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"sync"
++	"testing"
++
++	"github.com/Wei-Shaw/sub2api/internal/config"
++	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
++	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
++	middleware "github.com/Wei-Shaw/sub2api/internal/server/middleware"
++	"github.com/Wei-Shaw/sub2api/internal/service"
++	"github.com/gin-gonic/gin"
++	"github.com/stretchr/testify/require"
++	"github.com/tidwall/gjson"
++)
++
++type geminiResponsesHandlerUpstreamStub struct {
++	mu      sync.Mutex
++	urls    []string
++	bodies  [][]byte
++	respond func(call int, req *http.Request, body []byte) *http.Response
++}
++
++func (u *geminiResponsesHandlerUpstreamStub) Do(req *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
++	body, _ := io.ReadAll(req.Body)
++	u.mu.Lock()
++	idx := len(u.bodies)
++	u.urls = append(u.urls, req.URL.String())
++	u.bodies = append(u.bodies, body)
++	u.mu.Unlock()
++	return u.respond(idx, req, body), nil
++}
++
++func (u *geminiResponsesHandlerUpstreamStub) DoWithTLS(req *http.Request, proxyURL string, accountID int64, concurrency int, _ *tlsfingerprint.Profile) (*http.Response, error) {
++	return u.Do(req, proxyURL, accountID, concurrency)
++}
++
++func TestGatewayHandlerResponses_RoutesGeminiGroupNativelyWithPreviousResponseID(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++
++	const (
++		groupID   = int64(9501)
++		accountID = int64(9511)
++	)
++	group := &service.Group{
++		ID:       groupID,
++		Hydrated: true,
++		Platform: service.PlatformGemini,
++		Status:   service.StatusActive,
++	}
++	account := &service.Account{
++		ID:            accountID,
++		Name:          "gemini-165",
++		Platform:      service.PlatformGemini,
++		Type:          service.AccountTypeAPIKey,
++		Status:        service.StatusActive,
++		Schedulable:   true,
++		Concurrency:   2,
++		AccountGroups: []service.AccountGroup{{AccountID: accountID, GroupID: groupID}},
++		Credentials: map[string]any{
++			"api_key":  "google-key",
++			"base_url": "https://generativelanguage.googleapis.com",
++		},
++	}
++
++	upstream := &geminiResponsesHandlerUpstreamStub{
++		respond: func(call int, _ *http.Request, _ []byte) *http.Response {
++			reply := "Remembered 777."
++			if call == 1 {
++				reply = "The number was 777."
++			}
++			return &http.Response{
++				StatusCode: http.StatusOK,
++				Header:     http.Header{"Content-Type": []string{"application/json"}},
++				Body:       io.NopCloser(strings.NewReader(`{"candidates":[{"content":{"role":"model","parts":[{"text":"` + reply + `"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":12,"candidatesTokenCount":5}}`)),
++			}
++		},
++	}
++
++	cfg := &config.Config{
++		RunMode: config.RunModeSimple,
++		Security: config.SecurityConfig{
++			URLAllowlist: config.URLAllowlistConfig{AllowInsecureHTTP: true},
++		},
++	}
++	schedulerCache := &groupScopedSchedulerCache{fakeSchedulerCache: &fakeSchedulerCache{accounts: []*service.Account{account}}}
++	groupRepo := &groupMapRepo{fakeGroupRepo: &fakeGroupRepo{}, groups: map[int64]*service.Group{groupID: group}}
++	snapshot := service.NewSchedulerSnapshotService(schedulerCache, nil, nil, nil, nil)
++	gatewayService := service.NewGatewayService(
++		nil, groupRepo, nil, nil, nil, nil, nil, nil, nil,
++		snapshot,
++		nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil,
++	)
++	geminiCompat := service.NewGeminiMessagesCompatService(nil, groupRepo, nil, snapshot, nil, nil, upstream, nil, cfg)
++	billingCacheService := service.NewBillingCacheService(nil, nil, nil, nil, nil, nil, cfg, nil)
++	t.Cleanup(billingCacheService.Stop)
++
++	h := &GatewayHandler{
++		gatewayService:           gatewayService,
++		geminiCompatService:      geminiCompat,
++		billingCacheService:      billingCacheService,
++		concurrencyHelper:        NewConcurrencyHelper(service.NewConcurrencyService(&fakeConcurrencyCache{}), SSEPingFormatClaude, 0),
++		maxAccountSwitches:       1,
++		maxAccountSwitchesGemini: 2,
++		cfg:                      cfg,
++	}
++
++	gid := groupID
++	apiKey := &service.APIKey{
++		ID: 9520, UserID: 9530, GroupID: &gid, Group: group, Status: service.StatusActive,
++		User: &service.User{ID: 9530, Concurrency: 10, Balance: 100},
++	}
++
++	postResponses := func(body string) *httptest.ResponseRecorder {
++		rec := httptest.NewRecorder()
++		c, _ := gin.CreateTestContext(rec)
++		ctx := context.WithValue(context.Background(), ctxkey.Group, group)
++		req := httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewBufferString(body)).WithContext(ctx)
++		req.Header.Set("Content-Type", "application/json")
++		c.Request = req
++		c.Set(string(middleware.ContextKeyAPIKey), apiKey)
++		c.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: 9530, Concurrency: 10})
++		h.Responses(c)
++		return rec
++	}
++
++	rec1 := postResponses(`{"model":"gemini-4-hydrogen","input":"Remember number 777","store":true}`)
++	require.Equal(t, http.StatusOK, rec1.Code, rec1.Body.String())
++	resp1ID := gjson.Get(rec1.Body.String(), "id").String()
++	require.NotEmpty(t, resp1ID)
++
++	rec2 := postResponses(`{"model":"gemini-4-hydrogen","previous_response_id":"` + resp1ID + `","input":"What was the number?"}`)
++	require.Equal(t, http.StatusOK, rec2.Code, rec2.Body.String())
++	require.Equal(t, "The number was 777.", gjson.Get(rec2.Body.String(), "output.0.content.0.text").String())
++
++	require.Len(t, upstream.urls, 2)
++	require.Contains(t, upstream.urls[0], "/v1beta/models/gemini-4-hydrogen:generateContent")
++	require.Contains(t, upstream.urls[1], "/v1beta/models/gemini-4-hydrogen:generateContent")
++	require.Len(t, gjson.GetBytes(upstream.bodies[1], "contents").Array(), 3)
++	require.Equal(t, "Remember number 777", gjson.GetBytes(upstream.bodies[1], "contents.0.parts.0.text").String())
++	require.Equal(t, "Remembered 777.", gjson.GetBytes(upstream.bodies[1], "contents.1.parts.0.text").String())
++	require.Equal(t, "What was the number?", gjson.GetBytes(upstream.bodies[1], "contents.2.parts.0.text").String())
++}
+diff --git a/backend/internal/handler/gateway_handler_responses.go b/backend/internal/handler/gateway_handler_responses.go
+index 52e95d353..b7daf9888 100644
+--- a/backend/internal/handler/gateway_handler_responses.go
++++ b/backend/internal/handler/gateway_handler_responses.go
+@@ -201,6 +201,13 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
+ 		APIKeyID:  apiKey.ID,
+ 	}
+ 	sessionHash := h.gatewayService.GenerateSessionHash(parsedReq)
++	groupPlatform := effectiveAPIKeyPlatform(c, apiKey)
++	selectionSessionHash := sessionHash
++	if groupPlatform == service.PlatformGemini && selectionSessionHash != "" {
++		selectionSessionHash = "gemini:" + selectionSessionHash
++	}
++	// 记录下游归属，供 Gemini Responses previous_response_id 租户隔离及池委派 OpenAI 续链复用。
++	service.SetOpenAIHTTPResponseOwner(c, subject.UserID, apiKey.ID)
+ 
+ 	// composite 账号池请求状态（B2：generic Responses 循环池化）。池激活判定与
+ 	// generic 调度器共用同一谓词（ctx 携带候选池且无 resolved 平台）；非池请求
+@@ -217,13 +224,14 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
+ 		if h.rejectCompositePoolCyberSessionBlocked(c, apiKey, body, reqModel, cyberBlockFormatResponses) {
+ 			return
+ 		}
+-		// 委派 OpenAI 网关链创建的响应须记录下游归属，后续续链经 OpenAI handler 校验租户。
+-		service.SetOpenAIHTTPResponseOwner(c, subject.UserID, apiKey.ID)
+ 	}
+ 	poolDenials := newCompositePoolPlatformDenials()
+ 
+ 	// 3. Account selection + failover loop
+ 	fs := NewFailoverState(h.maxAccountSwitches, false)
++	if groupPlatform == service.PlatformGemini {
++		fs = NewFailoverState(h.maxAccountSwitchesGemini, false)
++	}
+ 	var lastPolicyFailure compositePoolAttemptPolicyFailure
+ 	schedAPIKey := apiKey
+ 	schedChannelMapping := channelMapping
+@@ -242,7 +250,7 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
+ 				selectCtx = maskedCtx
+ 			}
+ 		}
+-		selection, err := h.gatewayService.SelectAccountWithLoadAwareness(selectCtx, schedAPIKey.GroupID, sessionHash, schedReqModel, fs.FailedAccountIDs, "", int64(0))
++		selection, err := h.gatewayService.SelectAccountWithLoadAwareness(selectCtx, schedAPIKey.GroupID, selectionSessionHash, schedReqModel, fs.FailedAccountIDs, "", int64(0))
+ 		if err != nil {
+ 			if failoverClientGone(c) {
+ 				reqLog.Info("gateway.responses.account_select_aborted_client_disconnected", zap.Error(err))
+@@ -301,7 +309,7 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
+ 			// 绝不允许把未校验的 previous_response_id 委派到共享 OpenAI 账号。
+ 			if strings.TrimSpace(gjson.GetBytes(body, "previous_response_id").String()) != "" {
+ 				releaseCompositePoolSelection(selection)
+-				h.gatewayService.ReleaseAccountSession(context.Background(), account, sessionHash)
++				h.gatewayService.ReleaseAccountSession(context.Background(), account, selectionSessionHash)
+ 				if streamStarted {
+ 					h.handleStreamingAwareError(c, http.StatusBadRequest, "invalid_request_error",
+ 						"previous_response_id is not supported for this composite model; resend the full conversation without previous_response_id", true)
+@@ -317,7 +325,7 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
+ 			if nextQuotaPlatform := service.QuotaPlatform(requestCtx, apiKey); nextQuotaPlatform != "" && nextQuotaPlatform != prevQuotaPlatform {
+ 				if quotaErr := compositePoolAttemptQuotaError(h.billingCacheService, requestCtx, apiKey, subscription, nextQuotaPlatform); quotaErr != nil {
+ 					releaseCompositePoolSelection(selection)
+-					h.gatewayService.ReleaseAccountSession(context.Background(), account, sessionHash)
++					h.gatewayService.ReleaseAccountSession(context.Background(), account, selectionSessionHash)
+ 					streamAwareWrite := func(cc *gin.Context, status int, code, message string) {
+ 						if streamStarted {
+ 							h.handleStreamingAwareError(cc, status, code, message, true)
+@@ -332,11 +340,11 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
+ 		}
+ 		setOpsSelectedAccount(c, account.ID, account.Platform)
+ 
+-		// Gemini 账号没有 Responses 转换链（generic 链只能发往 Anthropic 协议上游，会把
+-		// Google 凭据发错主机）：池请求整平台屏蔽 gemini 后重选，候选只剩 gemini 时终止。
+-		if compositeOrPoolDispatchActive(isPoolRequest, schedAPIKey) && account.Platform == service.PlatformGemini {
++		// 未配置 Gemini 兼容服务时，池请求整平台屏蔽 gemini 后重选，候选只剩 gemini 时终止，
++		// 避免 Gemini 凭据误入 generic Anthropic 链。
++		if compositeOrPoolDispatchActive(isPoolRequest, schedAPIKey) && account.Platform == service.PlatformGemini && h.geminiCompatService == nil {
+ 			releaseCompositePoolSelection(selection)
+-			h.gatewayService.ReleaseAccountSession(context.Background(), account, sessionHash)
++			h.gatewayService.ReleaseAccountSession(context.Background(), account, selectionSessionHash)
+ 			if isPoolRequest {
+ 				poolDenials.deny(account.Platform)
+ 				fs.FailedAccountIDs[account.ID] = struct{}{}
+@@ -370,7 +378,7 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
+ 			if attemptPolicy.Failure.denied() {
+ 				releaseCompositePoolSelection(selection)
+ 				// 选号链可能已为该账号注册会话槽：排除前释放（镜像 Messages 池分支）。
+-				h.gatewayService.ReleaseAccountSession(context.Background(), account, sessionHash)
++				h.gatewayService.ReleaseAccountSession(context.Background(), account, selectionSessionHash)
+ 				if attemptPolicy.Failure.deniesPlatform() {
+ 					poolDenials.deny(account.Platform)
+ 				}
+@@ -434,7 +442,7 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
+ 		account = latest
+ 		selection.Account = latest
+ 		if selection.ProfitGateActive() {
+-			if err := h.gatewayService.BindStickySessionAfterProfitAdmission(admissionCtx, apiKey.GroupID, sessionHash, account.ID); err != nil {
++			if err := h.gatewayService.BindStickySessionAfterProfitAdmission(admissionCtx, apiKey.GroupID, selectionSessionHash, account.ID); err != nil {
+ 				reqLog.Warn("gateway.responses.bind_sticky_session_after_profit_admission_failed", zap.Int64("account_id", account.ID), zap.Error(err))
+ 			}
+ 		}
+@@ -460,7 +468,7 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
+ 				if accountReleaseFunc != nil {
+ 					accountReleaseFunc()
+ 				}
+-				h.gatewayService.ReleaseAccountSession(context.Background(), account, sessionHash)
++				h.gatewayService.ReleaseAccountSession(context.Background(), account, selectionSessionHash)
+ 				streamAwareWrite := func(cc *gin.Context, status int, code, message string) {
+ 					if streamStarted {
+ 						h.handleStreamingAwareError(cc, status, code, message, true)
+@@ -487,7 +495,16 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
+ 		if isPoolRequest {
+ 			attemptCtx = compositePoolAttemptContext(attemptCtx, account)
+ 		}
+-		if shouldUseAntigravityCompat(account) {
++		if account.Platform == service.PlatformGemini {
++			if h.geminiCompatService == nil {
++				h.responsesErrorResponse(c, http.StatusBadGateway, "upstream_error", "Gemini compatibility service is not configured")
++				if accountReleaseFunc != nil {
++					accountReleaseFunc()
++				}
++				return
++			}
++			result, err = h.geminiCompatService.ForwardAsResponses(attemptCtx, c, account, forwardBody)
++		} else if shouldUseAntigravityCompat(account) {
+ 			if h.antigravityGatewayService == nil {
+ 				h.responsesErrorResponse(c, http.StatusBadGateway, "upstream_error", "Antigravity compatibility service is not configured")
+ 				if accountReleaseFunc != nil {
+@@ -615,7 +632,7 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
+ 			)
+ 			// The response is already committed, so the client retries; send that
+ 			// retry through scheduling again instead of back to this account.
+-			h.gatewayService.ReleaseStickySessionAfterCommittedNoContent(context.WithoutCancel(requestCtx), apiKey.GroupID, sessionHash, account.ID, err)
++			h.gatewayService.ReleaseStickySessionAfterCommittedNoContent(context.WithoutCancel(requestCtx), apiKey.GroupID, selectionSessionHash, account.ID, err)
+ 			// 委派链流中断与 OpenAI handler 同语义：上游已计量的部分 usage 照常入账（#5148）；
+ 			// failover 错误恒定 result=nil，不会重复计费。
+ 			if delegatedResult != nil {
+diff --git a/backend/internal/pkg/apicompat/anthropic_to_responses_response.go b/backend/internal/pkg/apicompat/anthropic_to_responses_response.go
+index 4f7c3ed3d..f3826ceb1 100644
+--- a/backend/internal/pkg/apicompat/anthropic_to_responses_response.go
++++ b/backend/internal/pkg/apicompat/anthropic_to_responses_response.go
+@@ -226,8 +226,10 @@ type AnthropicEventToResponsesState struct {
+ 
+ 	// Content of the currently open item, folded into Outputs when it closes.
+ 	CurrentContent             []ResponsesContentPart // message
+-	CurrentArgs                string                 // function_call
+-	CurrentSummary             string                 // reasoning
++	CurrentAnnotations         []ResponsesAnnotation  // current open output_text part
++	textPartOpen               bool
++	CurrentArgs                string // function_call
++	CurrentSummary             string // reasoning
+ 	CurrentThinking            AnthropicContentBlock
+ 	PreserveThinkingSignatures bool
+ 	textAccumBuffer            *strings.Builder
+@@ -316,6 +318,142 @@ func AnthropicEventToResponsesEvents(
+ 	}
+ }
+ 
++// AppendTextAnnotations attaches URL citations / annotations to the active or
++// most recent assistant message text part and emits response.output_text.annotation.added
++// events for streaming clients.
++func (state *AnthropicEventToResponsesState) AppendTextAnnotations(annotations []ResponsesAnnotation) []ResponsesStreamEvent {
++	if state == nil || len(annotations) == 0 {
++		return nil
++	}
++
++	var events []ResponsesStreamEvent
++	if state.CurrentItemType == "message" && state.textPartOpen {
++		baseIdx := len(state.CurrentAnnotations)
++		for i, ann := range annotations {
++			annCopy := ann
++			state.CurrentAnnotations = append(state.CurrentAnnotations, annCopy)
++			events = append(events, makeResponsesEvent(state, "response.output_text.annotation.added", &ResponsesStreamEvent{
++				OutputIndex:     state.OutputIndex,
++				ContentIndex:    state.ContentIndex,
++				ItemID:          state.CurrentItemID,
++				AnnotationIndex: baseIdx + i,
++				Annotation:      &annCopy,
++			}))
++		}
++		return events
++	}
++
++	if state.CurrentItemType == "message" {
++		for j := len(state.CurrentContent) - 1; j >= 0; j-- {
++			if state.CurrentContent[j].Type != "output_text" {
++				continue
++			}
++			baseIdx := len(state.CurrentContent[j].Annotations)
++			state.CurrentContent[j].Annotations = append(state.CurrentContent[j].Annotations, annotations...)
++			for i, ann := range annotations {
++				annCopy := ann
++				events = append(events, makeResponsesEvent(state, "response.output_text.annotation.added", &ResponsesStreamEvent{
++					OutputIndex:     state.OutputIndex,
++					ContentIndex:    j,
++					ItemID:          state.CurrentItemID,
++					AnnotationIndex: baseIdx + i,
++					Annotation:      &annCopy,
++				}))
++			}
++			return events
++		}
++	}
++
++	// Message item was already closed (e.g. a function_call followed text): attach
++	// to the last assistant message's last output_text part so response.completed
++	// carries the annotations, and still emit annotation.added events.
++	targetOutputIdx := -1
++	targetContentIdx := -1
++	targetItemID := ""
++	baseIdx := 0
++	for i := len(state.Outputs) - 1; i >= 0; i-- {
++		if state.Outputs[i].Type != "message" {
++			continue
++		}
++		for j := len(state.Outputs[i].Content) - 1; j >= 0; j-- {
++			if state.Outputs[i].Content[j].Type == "output_text" {
++				targetOutputIdx = i
++				targetContentIdx = j
++				targetItemID = state.Outputs[i].ID
++				baseIdx = len(state.Outputs[i].Content[j].Annotations)
++				state.Outputs[i].Content[j].Annotations = append(state.Outputs[i].Content[j].Annotations, annotations...)
++				break
++			}
++		}
++		if targetOutputIdx >= 0 {
++			break
++		}
++	}
++	if targetOutputIdx < 0 {
++		// No assistant output_text part was emitted; do not emit orphan
++		// output_text.annotation.added events referencing a nonexistent item.
++		return nil
++	}
++	for i, ann := range annotations {
++		annCopy := ann
++		events = append(events, makeResponsesEvent(state, "response.output_text.annotation.added", &ResponsesStreamEvent{
++			OutputIndex:     targetOutputIdx,
++			ContentIndex:    targetContentIdx,
++			ItemID:          targetItemID,
++			AnnotationIndex: baseIdx + i,
++			Annotation:      &annCopy,
++		}))
++	}
++	return events
++}
++
++// EmitWebSearchCall closes any currently open output item, emits the lifecycle
++// events for a completed web_search_call output item, and records it in Outputs.
++func (state *AnthropicEventToResponsesState) EmitWebSearchCall(item ResponsesOutput) []ResponsesStreamEvent {
++	if state == nil {
++		return nil
++	}
++	var events []ResponsesStreamEvent
++	events = append(events, closeCurrentResponsesItem(state)...)
++
++	if item.Type == "" {
++		item.Type = "web_search_call"
++	}
++	if item.ID == "" {
++		item.ID = generateItemID()
++	}
++	item.Status = "completed"
++	outputIdx := state.OutputIndex
++
++	inProgressItem := item
++	inProgressItem.Status = "in_progress"
++	events = append(events, makeResponsesEvent(state, "response.output_item.added", &ResponsesStreamEvent{
++		OutputIndex: outputIdx,
++		Item:        &inProgressItem,
++	}))
++	events = append(events, makeResponsesEvent(state, "response.web_search_call.in_progress", &ResponsesStreamEvent{
++		OutputIndex: outputIdx,
++		ItemID:      item.ID,
++	}))
++	events = append(events, makeResponsesEvent(state, "response.web_search_call.searching", &ResponsesStreamEvent{
++		OutputIndex: outputIdx,
++		ItemID:      item.ID,
++	}))
++	events = append(events, makeResponsesEvent(state, "response.web_search_call.completed", &ResponsesStreamEvent{
++		OutputIndex: outputIdx,
++		ItemID:      item.ID,
++	}))
++	doneItem := item
++	events = append(events, makeResponsesEvent(state, "response.output_item.done", &ResponsesStreamEvent{
++		OutputIndex: outputIdx,
++		Item:        &doneItem,
++	}))
++
++	state.Outputs = append(state.Outputs, item)
++	state.OutputIndex++
++	return events
++}
++
+ // FinalizeAnthropicResponsesStream emits synthetic termination events if the
+ // stream ended without a proper message_stop.
+ func FinalizeAnthropicResponsesStream(state *AnthropicEventToResponsesState) []ResponsesStreamEvent {
+@@ -447,6 +585,8 @@ func anthToResHandleContentBlockStart(evt *AnthropicStreamEvent, state *Anthropi
+ 		}))
+ 		state.TextAccum = ""
+ 		state.textAccumBuffer = nil
++		state.CurrentAnnotations = nil
++		state.textPartOpen = true
+ 
+ 	case "tool_use":
+ 		// Close previous item if any
+@@ -590,8 +730,16 @@ func anthToResHandleContentBlockStop(evt *AnthropicStreamEvent, state *Anthropic
+ 		text := state.TextAccum
+ 		state.TextAccum = ""
+ 		state.textAccumBuffer = nil
++		annotations := state.CurrentAnnotations
++		state.CurrentAnnotations = nil
++		state.textPartOpen = false
+ 		contentIndex := state.ContentIndex
+-		state.CurrentContent = append(state.CurrentContent, ResponsesContentPart{Type: "output_text", Text: text})
++		part := ResponsesContentPart{
++			Type:        "output_text",
++			Text:        text,
++			Annotations: annotations,
++		}
++		state.CurrentContent = append(state.CurrentContent, part)
+ 		// 关掉一个 part 就推进 content_index：上面那句注释说的「item 保持打开，
+ 		// 因为后面可能还有块」正是这里的触发条件。不推进的话，同一 item 里第二个
+ 		// text 块会再发一次 content_part.added(content_index=0)，与第一个 part 撞在
+@@ -610,7 +758,7 @@ func anthToResHandleContentBlockStop(evt *AnthropicStreamEvent, state *Anthropic
+ 				OutputIndex:  state.OutputIndex,
+ 				ContentIndex: contentIndex,
+ 				ItemID:       state.CurrentItemID,
+-				Part:         &ResponsesContentPart{Type: "output_text", Text: text},
++				Part:         &part,
+ 			}),
+ 		}
+ 	}
+@@ -719,6 +867,8 @@ func closeCurrentResponsesItem(state *AnthropicEventToResponsesState) []Response
+ 	state.CurrentCallID = ""
+ 	state.CurrentName = ""
+ 	state.CurrentContent = nil
++	state.CurrentAnnotations = nil
++	state.textPartOpen = false
+ 	state.CurrentArgs = ""
+ 	state.currentArgsBuffer = nil
+ 	state.PendingToolInput = ""
+diff --git a/backend/internal/pkg/apicompat/anthropic_to_responses_stream_test.go b/backend/internal/pkg/apicompat/anthropic_to_responses_stream_test.go
+index 2a2dfe285..c60948a1d 100644
+--- a/backend/internal/pkg/apicompat/anthropic_to_responses_stream_test.go
++++ b/backend/internal/pkg/apicompat/anthropic_to_responses_stream_test.go
+@@ -454,3 +454,61 @@ func TestAnthropicEventToResponses_ToolCallArgumentsDoneMatchesDeltas(t *testing
+ 			done, streamed)
+ 	}
+ }
++
++func TestAnthropicEventToResponses_AppendTextAnnotationsAfterTextBlockStop(t *testing.T) {
++	state := NewAnthropicEventToResponsesState()
++	state.Model = "gemini-4-hydrogen"
++
++	var events []ResponsesStreamEvent
++	feed := func(evt *AnthropicStreamEvent) {
++		events = append(events, AnthropicEventToResponsesEvents(evt, state)...)
++	}
++
++	idx := 0
++	feed(&AnthropicStreamEvent{Type: "message_start", Message: &AnthropicResponse{ID: "msg_ann_1"}})
++	feed(&AnthropicStreamEvent{Type: "content_block_start", Index: &idx, ContentBlock: &AnthropicContentBlock{Type: "text"}})
++	feed(&AnthropicStreamEvent{Type: "content_block_delta", Index: &idx, Delta: &AnthropicDelta{Type: "text_delta", Text: "Go 1.26"}})
++	feed(&AnthropicStreamEvent{Type: "content_block_stop", Index: &idx})
++
++	// Message item is still open, but the text part already closed (ContentIndex incremented to 1).
++	// AppendTextAnnotations must attach to CurrentContent[0] rather than emitting content_index=1.
++	annEvents := state.AppendTextAnnotations([]ResponsesAnnotation{{
++		Type:       "url_citation",
++		URL:        "https://go.dev/",
++		Title:      "Go",
++		StartIndex: 0,
++		EndIndex:   7,
++	}})
++	events = append(events, annEvents...)
++	feed(&AnthropicStreamEvent{Type: "message_stop"})
++
++	if len(annEvents) != 1 {
++		t.Fatalf("expected 1 annotation event, got %d", len(annEvents))
++	}
++	if annEvents[0].ContentIndex != 0 {
++		t.Fatalf("annotation.added content_index = %d, want 0", annEvents[0].ContentIndex)
++	}
++	if annEvents[0].OutputIndex != 0 {
++		t.Fatalf("annotation.added output_index = %d, want 0", annEvents[0].OutputIndex)
++	}
++	if len(state.CurrentAnnotations) != 0 {
++		t.Fatalf("CurrentAnnotations was not cleared on close: %+v", state.CurrentAnnotations)
++	}
++
++	var completed *ResponsesStreamEvent
++	for i := range events {
++		if events[i].Type == "response.completed" {
++			completed = &events[i]
++		}
++	}
++	if completed == nil || completed.Response == nil {
++		t.Fatalf("response.completed not emitted")
++	}
++	if len(completed.Response.Output) != 1 || len(completed.Response.Output[0].Content) != 1 {
++		t.Fatalf("unexpected output shape: %+v", completed.Response.Output)
++	}
++	anns := completed.Response.Output[0].Content[0].Annotations
++	if len(anns) != 1 || anns[0].URL != "https://go.dev/" {
++		t.Fatalf("completed output annotations = %+v, want https://go.dev/", anns)
++	}
++}
+diff --git a/backend/internal/pkg/apicompat/chatcompletions_to_responses.go b/backend/internal/pkg/apicompat/chatcompletions_to_responses.go
+index 4c1a4c871..9a38ea0fd 100644
+--- a/backend/internal/pkg/apicompat/chatcompletions_to_responses.go
++++ b/backend/internal/pkg/apicompat/chatcompletions_to_responses.go
+@@ -93,6 +93,9 @@ func ChatCompletionsToResponsesWithMinOutputTokens(req *ChatCompletionsRequest,
+ 	if len(req.Tools) > 0 || len(req.Functions) > 0 {
+ 		out.Tools = convertChatToolsToResponses(req.Tools, req.Functions)
+ 	}
++	if hasChatWebSearchOptions(req.WebSearchOptions) && !hasResponsesWebSearchTool(out.Tools) {
++		out.Tools = append(out.Tools, ResponsesTool{Type: "web_search"})
++	}
+ 
+ 	// tool_choice: strings and Responses-shaped objects pass through; a named
+ 	// Chat choice nests the name under "function" and must be flattened.
+@@ -527,8 +530,12 @@ func convertChatToolsToResponses(tools []ChatTool, functions []ChatFunction) []R
+ 			})
+ 			continue
+ 		}
+-		if toolType == "web_search" || toolType == "code_execution" {
+-			out = append(out, ResponsesTool{Type: toolType})
++		if strings.HasPrefix(toolType, "web_search") || toolType == "google_search" || toolType == "code_execution" {
++			if strings.HasPrefix(toolType, "web_search") || toolType == "google_search" {
++				out = append(out, ResponsesTool{Type: "web_search"})
++			} else {
++				out = append(out, ResponsesTool{Type: toolType})
++			}
+ 			continue
+ 		}
+ 		if t.Type != "function" || t.Function == nil {
+@@ -559,6 +566,21 @@ func convertChatToolsToResponses(tools []ChatTool, functions []ChatFunction) []R
+ 	return out
+ }
+ 
++func hasChatWebSearchOptions(raw json.RawMessage) bool {
++	trimmed := strings.TrimSpace(string(raw))
++	return len(trimmed) > 0 && trimmed != "null" && strings.HasPrefix(trimmed, "{")
++}
++
++func hasResponsesWebSearchTool(tools []ResponsesTool) bool {
++	for _, t := range tools {
++		toolType := strings.ToLower(strings.TrimSpace(t.Type))
++		if strings.HasPrefix(toolType, "web_search") || toolType == "google_search" {
++			return true
++		}
++	}
++	return false
++}
++
+ func defaultStrictFalse(src *bool) *bool {
+ 	if src == nil {
+ 		value := false
+diff --git a/backend/internal/pkg/apicompat/responses_stream_event_wire.go b/backend/internal/pkg/apicompat/responses_stream_event_wire.go
+index 79c8777a9..714fe915d 100644
+--- a/backend/internal/pkg/apicompat/responses_stream_event_wire.go
++++ b/backend/internal/pkg/apicompat/responses_stream_event_wire.go
+@@ -35,6 +35,23 @@ func (e ResponsesStreamEvent) MarshalJSON() ([]byte, error) {
+ 		}
+ 		return json.Marshal(m)
+ 
++	case "response.output_text.annotation.added":
++		m := e.wireBase()
++		e.putItemID(m)
++		m["output_index"] = e.OutputIndex
++		m["content_index"] = e.ContentIndex
++		m["annotation_index"] = e.AnnotationIndex
++		if e.Annotation != nil {
++			m["annotation"] = e.Annotation
++		}
++		return json.Marshal(m)
++
++	case "response.web_search_call.in_progress", "response.web_search_call.searching", "response.web_search_call.completed":
++		m := e.wireBase()
++		e.putItemID(m)
++		m["output_index"] = e.OutputIndex
++		return json.Marshal(m)
++
+ 	case "response.content_part.added", "response.content_part.done":
+ 		m := e.wireBase()
+ 		e.putItemID(m)
+@@ -129,13 +146,20 @@ func (e ResponsesStreamEvent) putItemID(m map[string]any) {
+ // carrying text/annotations/logprobs (matching cc-switch's push_text_delta).
+ func outputTextPartWire(part *ResponsesContentPart) map[string]any {
+ 	text := ""
++	annotations := []any{}
+ 	if part != nil {
+ 		text = part.Text
++		if len(part.Annotations) > 0 {
++			annotations = make([]any, len(part.Annotations))
++			for i, ann := range part.Annotations {
++				annotations[i] = ann
++			}
++		}
+ 	}
+ 	return map[string]any{
+ 		"type":        "output_text",
+ 		"text":        text,
+-		"annotations": []any{},
++		"annotations": annotations,
+ 		"logprobs":    []any{},
+ 	}
+ }
+@@ -201,6 +225,10 @@ func responsesItemWire(item *ResponsesOutput) map[string]any {
+ 		m["call_id"] = item.CallID
+ 		m["execution"] = "client"
+ 		m["arguments"] = toolSearchCallArgumentsJSON(item.Arguments)
++	case "web_search_call":
++		if item.Action != nil {
++			m["action"] = item.Action
++		}
+ 	}
+ 	return m
+ }
+diff --git a/backend/internal/pkg/apicompat/responses_to_anthropic_request.go b/backend/internal/pkg/apicompat/responses_to_anthropic_request.go
+index 3679d66a0..451f92038 100644
+--- a/backend/internal/pkg/apicompat/responses_to_anthropic_request.go
++++ b/backend/internal/pkg/apicompat/responses_to_anthropic_request.go
+@@ -747,19 +747,19 @@ func parseContentBlocks(raw json.RawMessage) []AnthropicContentBlock {
+ func convertResponsesToAnthropicTools(tools []ResponsesTool) []AnthropicTool {
+ 	var out []AnthropicTool
+ 	for _, t := range tools {
+-		switch t.Type {
+-		case "web_search", "google_search", "web_search_20250305":
++		switch {
++		case strings.HasPrefix(t.Type, "web_search"), t.Type == "google_search":
+ 			out = append(out, AnthropicTool{
+ 				Type: "web_search_20250305",
+ 				Name: "web_search",
+ 			})
+-		case "function":
++		case t.Type == "function":
+ 			out = append(out, AnthropicTool{
+ 				Name:        t.Name,
+ 				Description: t.Description,
+ 				InputSchema: normalizeAnthropicInputSchema(t.Parameters),
+ 			})
+-		case "custom":
++		case t.Type == "custom":
+ 			out = append(out, AnthropicTool{
+ 				Name:        t.Name,
+ 				Description: t.Description,
+diff --git a/backend/internal/pkg/apicompat/responses_to_chatcompletions.go b/backend/internal/pkg/apicompat/responses_to_chatcompletions.go
+index d62ba5d43..c77774a23 100644
+--- a/backend/internal/pkg/apicompat/responses_to_chatcompletions.go
++++ b/backend/internal/pkg/apicompat/responses_to_chatcompletions.go
+@@ -35,14 +35,26 @@ func ResponsesToChatCompletions(resp *ResponsesResponse, model string) *ChatComp
+ 	var refusalText string
+ 	var reasoningText string
+ 	var toolCalls []ChatToolCall
++	var annotations []ChatAnnotation
++	textRuneOffset := 0
+ 
+ 	for _, item := range resp.Output {
+ 		switch item.Type {
+ 		case "message":
+ 			for _, part := range item.Content {
+ 				switch {
+-				case part.Type == "output_text" && part.Text != "":
+-					contentText += part.Text
++				case part.Type == "output_text":
++					if len(part.Annotations) > 0 {
++						for _, ann := range part.Annotations {
++							if chatAnn, ok := responsesAnnotationToChat(ann, textRuneOffset); ok {
++								annotations = append(annotations, chatAnn)
++							}
++						}
++					}
++					if part.Text != "" {
++						contentText += part.Text
++						textRuneOffset += len([]rune(part.Text))
++					}
+ 				case part.Type == "refusal" && part.Refusal != "":
+ 					refusalText += part.Refusal
+ 				}
+@@ -79,6 +91,9 @@ func ResponsesToChatCompletions(resp *ResponsesResponse, model string) *ChatComp
+ 	if len(toolCalls) > 0 {
+ 		msg.ToolCalls = toolCalls
+ 	}
++	if len(annotations) > 0 {
++		msg.Annotations = annotations
++	}
+ 	if contentText != "" {
+ 		raw, _ := json.Marshal(contentText)
+ 		msg.Content = raw
+@@ -168,6 +183,8 @@ func ResponsesEventToChatChunks(evt *ResponsesStreamEvent, state *ResponsesEvent
+ 		return resToChatHandleCreated(evt, state)
+ 	case "response.output_text.delta":
+ 		return resToChatHandleTextDelta(evt, state)
++	case "response.output_text.annotation.added":
++		return resToChatHandleTextAnnotationAdded(evt, state)
+ 	case "response.refusal.delta":
+ 		return resToChatHandleRefusalDelta(evt, state)
+ 	case "response.output_item.added":
+@@ -269,6 +286,40 @@ func resToChatHandleTextDelta(evt *ResponsesStreamEvent, state *ResponsesEventTo
+ 	return []ChatCompletionsChunk{makeChatDeltaChunk(state, ChatDelta{Content: &content})}
+ }
+ 
++func resToChatHandleTextAnnotationAdded(evt *ResponsesStreamEvent, state *ResponsesEventToChatState) []ChatCompletionsChunk {
++	if evt == nil || evt.Annotation == nil {
++		return nil
++	}
++	chatAnn, ok := responsesAnnotationToChat(*evt.Annotation, 0)
++	if !ok {
++		return nil
++	}
++	return []ChatCompletionsChunk{makeChatDeltaChunk(state, ChatDelta{
++		Annotations: []ChatAnnotation{chatAnn},
++	})}
++}
++
++func responsesAnnotationToChat(ann ResponsesAnnotation, runeOffset int) (ChatAnnotation, bool) {
++	if ann.Type != "url_citation" || strings.TrimSpace(ann.URL) == "" {
++		return ChatAnnotation{}, false
++	}
++	startIdx := ann.StartIndex
++	endIdx := ann.EndIndex
++	if runeOffset > 0 && (startIdx > 0 || endIdx > 0) {
++		startIdx += runeOffset
++		endIdx += runeOffset
++	}
++	return ChatAnnotation{
++		Type: "url_citation",
++		URLCitation: &ChatURLCitation{
++			URL:        ann.URL,
++			Title:      ann.Title,
++			StartIndex: startIdx,
++			EndIndex:   endIdx,
++		},
++	}, true
++}
++
+ func resToChatHandleRefusalDelta(evt *ResponsesStreamEvent, state *ResponsesEventToChatState) []ChatCompletionsChunk {
+ 	if evt.Delta == "" {
+ 		return nil
+diff --git a/backend/internal/pkg/apicompat/types.go b/backend/internal/pkg/apicompat/types.go
+index 4b72e9fdd..e43bd409c 100644
+--- a/backend/internal/pkg/apicompat/types.go
++++ b/backend/internal/pkg/apicompat/types.go
+@@ -432,13 +432,24 @@ func (i *ResponsesInputItem) UnmarshalJSON(data []byte) error {
+ 	return nil
+ }
+ 
++// ResponsesAnnotation describes an inline annotation (such as a URL citation)
++// attached to an output_text content part in the Responses API.
++type ResponsesAnnotation struct {
++	Type       string `json:"type"` // "url_citation"
++	URL        string `json:"url,omitempty"`
++	Title      string `json:"title,omitempty"`
++	StartIndex int    `json:"start_index"`
++	EndIndex   int    `json:"end_index"`
++}
++
+ // ResponsesContentPart is a typed content part in a Responses message.
+ type ResponsesContentPart struct {
+-	PromptCacheBreakpoint json.RawMessage `json:"prompt_cache_breakpoint,omitempty"`
+-	Type                  string          `json:"type"` // "input_text" | "output_text" | "refusal" | "input_image" | "input_file"
+-	Text                  string          `json:"text,omitempty"`
+-	Refusal               string          `json:"refusal,omitempty"`   // type=refusal
+-	ImageURL              string          `json:"image_url,omitempty"` // data URI for input_image
++	PromptCacheBreakpoint json.RawMessage       `json:"prompt_cache_breakpoint,omitempty"`
++	Type                  string                `json:"type"` // "input_text" | "output_text" | "refusal" | "input_image" | "input_file"
++	Text                  string                `json:"text,omitempty"`
++	Refusal               string                `json:"refusal,omitempty"`   // type=refusal
++	ImageURL              string                `json:"image_url,omitempty"` // data URI for input_image
++	Annotations           []ResponsesAnnotation `json:"annotations,omitempty"`
+ 
+ 	// input_file fields.
+ 	Filename string `json:"filename,omitempty"`
+@@ -621,8 +632,9 @@ func (o *ResponsesOutput) UnmarshalJSON(data []byte) error {
+ 
+ // WebSearchAction describes the search action in a web_search_call output item.
+ type WebSearchAction struct {
+-	Type  string `json:"type,omitempty"`  // "search"
+-	Query string `json:"query,omitempty"` // primary search query
++	Type    string   `json:"type,omitempty"`    // "search"
++	Query   string   `json:"query,omitempty"`   // primary search query
++	Queries []string `json:"queries,omitempty"` // all search queries executed
+ 	// URL and Sources stay raw: a strictly typed value of an unexpected shape
+ 	// would fail decoding the whole terminal event that carries this call.
+ 	URL     json.RawMessage `json:"url,omitempty"` // open_page / find_in_page target
+@@ -776,6 +788,10 @@ type ResponsesStreamEvent struct {
+ 	// response.reasoning_summary_part.added / done
+ 	Part *ResponsesContentPart `json:"part,omitempty"`
+ 
++	// response.output_text.annotation.added
++	AnnotationIndex int                  `json:"annotation_index,omitempty"`
++	Annotation      *ResponsesAnnotation `json:"annotation,omitempty"`
++
+ 	// error event fields
+ 	Code  string `json:"code,omitempty"`
+ 	Param string `json:"param,omitempty"`
+@@ -810,6 +826,7 @@ type ChatCompletionsRequest struct {
+ 	ServiceTier         string             `json:"service_tier,omitempty"`
+ 	Stop                json.RawMessage    `json:"stop,omitempty"` // string or []string
+ 	ResponseFormat      json.RawMessage    `json:"response_format,omitempty"`
++	WebSearchOptions    json.RawMessage    `json:"web_search_options,omitempty"`
+ 
+ 	// Legacy function calling (deprecated but still supported)
+ 	Functions    []ChatFunction  `json:"functions,omitempty"`
+@@ -821,16 +838,31 @@ type ChatStreamOptions struct {
+ 	IncludeUsage bool `json:"include_usage,omitempty"`
+ }
+ 
++// ChatAnnotation describes an inline citation annotation in Chat Completions responses.
++type ChatAnnotation struct {
++	Type        string           `json:"type"` // "url_citation"
++	URLCitation *ChatURLCitation `json:"url_citation,omitempty"`
++}
++
++// ChatURLCitation holds the URL citation payload of a ChatAnnotation.
++type ChatURLCitation struct {
++	URL        string `json:"url"`
++	Title      string `json:"title,omitempty"`
++	StartIndex int    `json:"start_index"`
++	EndIndex   int    `json:"end_index"`
++}
++
+ // ChatMessage is a single message in the Chat Completions conversation.
+ type ChatMessage struct {
+-	Role             string          `json:"role"` // "system" | "user" | "assistant" | "tool" | "function"
+-	Content          json.RawMessage `json:"content,omitempty"`
+-	Refusal          string          `json:"refusal,omitempty"`
+-	ReasoningContent string          `json:"reasoning_content,omitempty"`
+-	Reasoning        string          `json:"reasoning,omitempty"`
+-	Name             string          `json:"name,omitempty"`
+-	ToolCalls        []ChatToolCall  `json:"tool_calls,omitempty"`
+-	ToolCallID       string          `json:"tool_call_id,omitempty"`
++	Role             string           `json:"role"` // "system" | "user" | "assistant" | "tool" | "function"
++	Content          json.RawMessage  `json:"content,omitempty"`
++	Refusal          string           `json:"refusal,omitempty"`
++	ReasoningContent string           `json:"reasoning_content,omitempty"`
++	Reasoning        string           `json:"reasoning,omitempty"`
++	Name             string           `json:"name,omitempty"`
++	ToolCalls        []ChatToolCall   `json:"tool_calls,omitempty"`
++	ToolCallID       string           `json:"tool_call_id,omitempty"`
++	Annotations      []ChatAnnotation `json:"annotations,omitempty"`
+ 
+ 	// Legacy function calling
+ 	FunctionCall *ChatFunctionCall `json:"function_call,omitempty"`
+@@ -1006,12 +1038,13 @@ type ChatChunkChoice struct {
+ 
+ // ChatDelta carries incremental content in a streaming chunk.
+ type ChatDelta struct {
+-	Role             string         `json:"role,omitempty"`
+-	Content          *string        `json:"content,omitempty"` // pointer: omit when not present, null vs "" matters
+-	Refusal          *string        `json:"refusal,omitempty"`
+-	ReasoningContent *string        `json:"reasoning_content,omitempty"`
+-	Reasoning        *string        `json:"reasoning,omitempty"`
+-	ToolCalls        []ChatToolCall `json:"tool_calls,omitempty"`
++	Role             string           `json:"role,omitempty"`
++	Content          *string          `json:"content,omitempty"` // pointer: omit when not present, null vs "" matters
++	Refusal          *string          `json:"refusal,omitempty"`
++	ReasoningContent *string          `json:"reasoning_content,omitempty"`
++	Reasoning        *string          `json:"reasoning,omitempty"`
++	ToolCalls        []ChatToolCall   `json:"tool_calls,omitempty"`
++	Annotations      []ChatAnnotation `json:"annotations,omitempty"`
+ }
+ 
+ func (m ChatMessage) reasoningText() string {
+diff --git a/backend/internal/repository/gateway_cache.go b/backend/internal/repository/gateway_cache.go
+index 42652e41a..41d73a5f4 100644
+--- a/backend/internal/repository/gateway_cache.go
++++ b/backend/internal/repository/gateway_cache.go
+@@ -274,6 +274,44 @@ func (c *gatewayCache) ReleaseGrokVideoBilled(ctx context.Context, key string) e
+ // Compile-time assertion: gatewayCache must implement CyberSessionBlockStore.
+ var _ service.CyberSessionBlockStore = (*gatewayCache)(nil)
+ var _ service.LiveCallStore = (*gatewayCache)(nil)
++var _ service.GeminiResponsesStateCache = (*gatewayCache)(nil)
++
++const (
++	geminiResponsesStatePrefix     = "gemini_responses_state:"
++	geminiResponsesStateDefaultTTL = 24 * time.Hour
++)
++
++func (c *gatewayCache) SetGeminiResponsesState(ctx context.Context, responseID string, payload []byte, ttl time.Duration) error {
++	if c == nil || c.rdb == nil {
++		return errors.New("gateway cache unavailable")
++	}
++	responseID = strings.TrimSpace(responseID)
++	if responseID == "" || len(payload) == 0 {
++		return nil
++	}
++	if ttl <= 0 {
++		ttl = geminiResponsesStateDefaultTTL
++	}
++	return c.rdb.Set(ctx, geminiResponsesStatePrefix+responseID, payload, ttl).Err()
++}
++
++func (c *gatewayCache) GetGeminiResponsesState(ctx context.Context, responseID string) ([]byte, error) {
++	if c == nil || c.rdb == nil {
++		return nil, errors.New("gateway cache unavailable")
++	}
++	responseID = strings.TrimSpace(responseID)
++	if responseID == "" {
++		return nil, service.ErrGeminiResponsesStateNotFound
++	}
++	val, err := c.rdb.Get(ctx, geminiResponsesStatePrefix+responseID).Bytes()
++	if err != nil {
++		if errors.Is(err, redis.Nil) {
++			return nil, service.ErrGeminiResponsesStateNotFound
++		}
++		return nil, err
++	}
++	return val, nil
++}
+ 
+ const reasoningContentPrefix = "reasoning_content:"
+ 
+diff --git a/backend/internal/repository/gateway_cache_gemini_responses_test.go b/backend/internal/repository/gateway_cache_gemini_responses_test.go
+new file mode 100644
+index 000000000..6e549c09c
+--- /dev/null
++++ b/backend/internal/repository/gateway_cache_gemini_responses_test.go
+@@ -0,0 +1,43 @@
++package repository
++
++import (
++	"context"
++	"testing"
++	"time"
++
++	"github.com/Wei-Shaw/sub2api/internal/service"
++	"github.com/alicebob/miniredis/v2"
++	"github.com/redis/go-redis/v9"
++	"github.com/stretchr/testify/require"
++)
++
++func TestGatewayCacheGeminiResponsesState(t *testing.T) {
++	mr := miniredis.RunT(t)
++	client := redis.NewClient(&redis.Options{Addr: mr.Addr()})
++	t.Cleanup(func() { _ = client.Close() })
++
++	cache, ok := NewGatewayCache(client).(service.GeminiResponsesStateCache)
++	require.True(t, ok, "gatewayCache must implement GeminiResponsesStateCache")
++	ctx := context.Background()
++
++	_, err := cache.GetGeminiResponsesState(ctx, "resp_missing")
++	require.ErrorIs(t, err, service.ErrGeminiResponsesStateNotFound)
++
++	payload := []byte(`{"user_id":7,"api_key_id":11,"items":[{"type":"message","role":"user","content":"hi"}]}`)
++	require.NoError(t, cache.SetGeminiResponsesState(ctx, "msg_01abc", payload, time.Minute))
++
++	got, err := cache.GetGeminiResponsesState(ctx, "msg_01abc")
++	require.NoError(t, err)
++	require.Equal(t, payload, got)
++
++	require.NoError(t, cache.SetGeminiResponsesState(ctx, "msg_01ttl", payload, 0))
++	ttl := mr.TTL(geminiResponsesStatePrefix + "msg_01ttl")
++	require.Greater(t, ttl, 23*time.Hour)
++	require.LessOrEqual(t, ttl, geminiResponsesStateDefaultTTL)
++
++	// Empty responseID or payload is a safe no-op.
++	require.NoError(t, cache.SetGeminiResponsesState(ctx, "", payload, time.Minute))
++	require.NoError(t, cache.SetGeminiResponsesState(ctx, "msg_01empty", nil, time.Minute))
++	_, err = cache.GetGeminiResponsesState(ctx, "msg_01empty")
++	require.ErrorIs(t, err, service.ErrGeminiResponsesStateNotFound)
++}
+diff --git a/backend/internal/service/gemini_5md_fixes_test.go b/backend/internal/service/gemini_5md_fixes_test.go
+new file mode 100644
+index 000000000..17d463194
+--- /dev/null
++++ b/backend/internal/service/gemini_5md_fixes_test.go
+@@ -0,0 +1,978 @@
++package service
++
++import (
++	"bytes"
++	"context"
++	"encoding/json"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/Wei-Shaw/sub2api/internal/config"
++	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
++	"github.com/gin-gonic/gin"
++	"github.com/stretchr/testify/require"
++	"github.com/tidwall/gjson"
++)
++
++type gemini5MDFixUpstreamStub struct {
++	mu           sync.Mutex
++	capturedURLs []string
++	capturedBody [][]byte
++	respond      func(callIdx int, req *http.Request, body []byte) *http.Response
++}
++
++func (u *gemini5MDFixUpstreamStub) Do(req *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
++	body, _ := io.ReadAll(req.Body)
++	u.mu.Lock()
++	callIdx := len(u.capturedBody)
++	u.capturedURLs = append(u.capturedURLs, req.URL.String())
++	u.capturedBody = append(u.capturedBody, body)
++	u.mu.Unlock()
++	return u.respond(callIdx, req, body), nil
++}
++
++func (u *gemini5MDFixUpstreamStub) DoWithTLS(req *http.Request, proxyURL string, accountID int64, concurrency int, _ *tlsfingerprint.Profile) (*http.Response, error) {
++	return u.Do(req, proxyURL, accountID, concurrency)
++}
++
++type geminiResponsesStateMemoryCache struct {
++	mu         sync.Mutex
++	entries    map[string][]byte
++	setCalls   int
++	getCalls   int
++	setCtxErrs []error
++}
++
++func (c *geminiResponsesStateMemoryCache) GetSessionAccountID(context.Context, int64, string) (int64, error) {
++	return 0, ErrStickySessionNotFound
++}
++func (c *geminiResponsesStateMemoryCache) SetSessionAccountID(context.Context, int64, string, int64, time.Duration) error {
++	return nil
++}
++func (c *geminiResponsesStateMemoryCache) RefreshSessionTTL(context.Context, int64, string, time.Duration) error {
++	return nil
++}
++func (c *geminiResponsesStateMemoryCache) DeleteSessionAccountID(context.Context, int64, string) error {
++	return nil
++}
++func (c *geminiResponsesStateMemoryCache) SetGrokVideoPendingBilling(context.Context, string, []byte, time.Duration) error {
++	return nil
++}
++func (c *geminiResponsesStateMemoryCache) GetGrokVideoPendingBilling(context.Context, string) ([]byte, error) {
++	return nil, nil
++}
++func (c *geminiResponsesStateMemoryCache) ClaimGrokVideoBilled(context.Context, string, time.Duration) (bool, error) {
++	return true, nil
++}
++func (c *geminiResponsesStateMemoryCache) ReleaseGrokVideoBilled(context.Context, string) error {
++	return nil
++}
++func (c *geminiResponsesStateMemoryCache) SetReasoningContent(context.Context, string, string, time.Duration) error {
++	return nil
++}
++func (c *geminiResponsesStateMemoryCache) GetReasoningContent(context.Context, string) (string, error) {
++	return "", ErrReasoningContentNotFound
++}
++func (c *geminiResponsesStateMemoryCache) SetGeminiResponsesState(ctx context.Context, responseID string, payload []byte, _ time.Duration) error {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	c.setCalls++
++	c.setCtxErrs = append(c.setCtxErrs, ctx.Err())
++	if c.entries == nil {
++		c.entries = make(map[string][]byte)
++	}
++	c.entries[responseID] = append([]byte(nil), payload...)
++	return nil
++}
++func (c *geminiResponsesStateMemoryCache) GetGeminiResponsesState(_ context.Context, responseID string) ([]byte, error) {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	c.getCalls++
++	v, ok := c.entries[responseID]
++	if !ok {
++		return nil, ErrGeminiResponsesStateNotFound
++	}
++	return append([]byte(nil), v...), nil
++}
++
++func newGemini5MDTestService(upstream HTTPUpstream, cache GatewayCache) *GeminiMessagesCompatService {
++	cfg := &config.Config{
++		Security: config.SecurityConfig{
++			URLAllowlist: config.URLAllowlistConfig{AllowInsecureHTTP: true},
++		},
++	}
++	return NewGeminiMessagesCompatService(nil, nil, cache, nil, nil, nil, upstream, nil, cfg)
++}
++
++func newGemini5MDTestAccount() *Account {
++	return &Account{
++		ID:       165,
++		Name:     "gemini-apikey-165",
++		Platform: PlatformGemini,
++		Type:     AccountTypeAPIKey,
++		Status:   StatusActive,
++		Credentials: map[string]any{
++			"api_key":  "test-gemini-key",
++			"base_url": "https://generativelanguage.googleapis.com",
++		},
++	}
++}
++
++func TestGeminiToolResultPDF_FinalTurnSiblingInlineData(t *testing.T) {
++	// Matches Claude Code Read tool without pages (traffic/0070.request.json).
++	claudeBody := `{
++		"model": "gemini-4-hydrogen",
++		"max_tokens": 1024,
++		"messages": [
++			{"role": "user", "content": [{"type": "text", "text": "Read /work/sample.pdf"}]},
++			{"role": "assistant", "content": [
++				{"type": "tool_use", "id": "toolu_pdf_1", "name": "Read", "input": {"file_path": "/work/sample.pdf"}}
++			]},
++			{"role": "user", "content": [
++				{"type": "tool_result", "tool_use_id": "toolu_pdf_1", "content": [
++					{"type": "text", "text": "PDF file read: /work/sample.pdf (589 bytes)"},
++					{"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": "JVBERi0xLjQK"}}
++				]}
++			]}
++		]
++	}`
++
++	for _, model := range []string{"gemini-4-hydrogen", "gemini-3.1-pro", "gemini-2.5-flash"} {
++		t.Run(model, func(t *testing.T) {
++			out, err := convertClaudeMessagesToGeminiGenerateContent([]byte(claudeBody), model)
++			require.NoError(t, err)
++
++			contents := gjson.GetBytes(out, "contents").Array()
++			require.Len(t, contents, 4, "final tool_result with trailing PDF splits into functionResponse user turn + PDF inlineData user turn")
++
++			frTurn := contents[2]
++			require.Equal(t, "user", frTurn.Get("role").String())
++			require.Len(t, frTurn.Get("parts").Array(), 1)
++			require.Equal(t, "Read", frTurn.Get("parts.0.functionResponse.name").String())
++			require.Equal(t, "PDF file read: /work/sample.pdf (589 bytes)", frTurn.Get("parts.0.functionResponse.response.content").String())
++			require.False(t, frTurn.Get("parts.0.functionResponse.parts").Exists(), "application/pdf must never be placed in functionResponse.parts")
++
++			pdfTurn := contents[3]
++			require.Equal(t, "user", pdfTurn.Get("role").String())
++			require.Len(t, pdfTurn.Get("parts").Array(), 1)
++			require.Equal(t, "application/pdf", pdfTurn.Get("parts.0.inlineData.mimeType").String())
++			require.Equal(t, "JVBERi0xLjQK", pdfTurn.Get("parts.0.inlineData.data").String())
++		})
++	}
++}
++
++func TestGeminiToolResultMixedImageAndPDF_Gemini4(t *testing.T) {
++	claudeBody := `{
++		"model": "gemini-4-hydrogen",
++		"max_tokens": 1024,
++		"messages": [
++			{"role": "assistant", "content": [
++				{"type": "tool_use", "id": "toolu_mix", "name": "Read", "input": {"file_path": "/work/bundle"}}
++			]},
++			{"role": "user", "content": [
++				{"type": "tool_result", "tool_use_id": "toolu_mix", "content": [
++					{"type": "text", "text": "Read image and PDF"},
++					{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="}},
++					{"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": "JVBERi0xLjQK"}}
++				]}
++			]},
++			{"role": "assistant", "content": [{"type": "text", "text": "Done."}]},
++			{"role": "user", "content": "Thanks"}
++		]
++	}`
++
++	out, err := convertClaudeMessagesToGeminiGenerateContent([]byte(claudeBody), "gemini-4-hydrogen")
++	require.NoError(t, err)
++
++	userTurnParts := gjson.GetBytes(out, "contents.1.parts").Array()
++	require.Len(t, userTurnParts, 2)
++	// image/png stays inside functionResponse.parts on Gemini 4.
++	require.Len(t, userTurnParts[0].Get("functionResponse.parts").Array(), 1)
++	require.Equal(t, "image/png", userTurnParts[0].Get("functionResponse.parts.0.inlineData.mimeType").String())
++	// application/pdf stays as sibling inlineData part after functionResponse.
++	require.Equal(t, "application/pdf", userTurnParts[1].Get("inlineData.mimeType").String())
++	require.Equal(t, "JVBERi0xLjQK", userTurnParts[1].Get("inlineData.data").String())
++}
++
++func TestGeminiToolResultPDFOnlyWithoutTextAndTextDocument(t *testing.T) {
++	claudeBody := `{
++		"model": "gemini-4-hydrogen",
++		"max_tokens": 1024,
++		"messages": [
++			{"role": "assistant", "content": [
++				{"type": "tool_use", "id": "t1", "name": "Read", "input": {}},
++				{"type": "tool_use", "id": "t2", "name": "Read", "input": {}}
++			]},
++			{"role": "user", "content": [
++				{"type": "tool_result", "tool_use_id": "t1", "content": [
++					{"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": "JVBERi0="}}
++				]},
++				{"type": "tool_result", "tool_use_id": "t2", "content": [
++					{"type": "document", "source": {"type": "text", "media_type": "text/plain", "data": "Plain text doc"}}
++				]}
++			]}
++		]
++	}`
++
++	out, err := convertClaudeMessagesToGeminiGenerateContent([]byte(claudeBody), "gemini-4-hydrogen")
++	require.NoError(t, err)
++
++	contents := gjson.GetBytes(out, "contents").Array()
++	require.Len(t, contents, 3)
++	require.Equal(t, "[document attached below]", contents[1].Get("parts.0.functionResponse.response.content").String())
++	require.Equal(t, "Plain text doc", contents[1].Get("parts.1.functionResponse.response.content").String())
++	require.Equal(t, "application/pdf", contents[2].Get("parts.0.inlineData.mimeType").String())
++}
++
++func TestGeminiForwardAsResponses_PreviousResponseID_NonStreamingAndStreaming(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++
++	for _, stream := range []bool{false, true} {
++		name := "non_stream"
++		if stream {
++			name = "stream"
++		}
++		t.Run(name, func(t *testing.T) {
++			cache := &geminiResponsesStateMemoryCache{}
++			upstream := &gemini5MDFixUpstreamStub{
++				respond: func(callIdx int, _ *http.Request, _ []byte) *http.Response {
++					var reply string
++					switch callIdx {
++					case 0:
++						reply = "Understood, I remembered HYDROGEN-42."
++					case 1:
++						reply = "The secret code is HYDROGEN-42."
++					default:
++						reply = "Confirmed again: HYDROGEN-42."
++					}
++					if stream {
++						sse := "data: " + `{"candidates":[{"content":{"role":"model","parts":[{"text":` + geminiTestMustJSON(t, reply) + `}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":50,"cachedContentTokenCount":20,"candidatesTokenCount":12}}` + "\n\n"
++						return &http.Response{
++							StatusCode: http.StatusOK,
++							Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
++							Body:       io.NopCloser(strings.NewReader(sse)),
++						}
++					}
++					body := `{"candidates":[{"content":{"role":"model","parts":[{"text":` + geminiTestMustJSON(t, reply) + `}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":50,"cachedContentTokenCount":20,"candidatesTokenCount":12}}`
++					return &http.Response{
++						StatusCode: http.StatusOK,
++						Header:     http.Header{"Content-Type": []string{"application/json"}},
++						Body:       io.NopCloser(strings.NewReader(body)),
++					}
++				},
++			}
++
++			svc := newGemini5MDTestService(upstream, cache)
++			account := newGemini5MDTestAccount()
++
++			sendTurn := func(payload map[string]any) (int, string) {
++				raw, err := json.Marshal(payload)
++				require.NoError(t, err)
++				rec := httptest.NewRecorder()
++				c, _ := gin.CreateTestContext(rec)
++				c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(raw))
++				SetOpenAIHTTPResponseOwner(c, 101, 202)
++				_, err = svc.ForwardAsResponses(context.Background(), c, account, raw)
++				require.NoError(t, err)
++				return rec.Code, rec.Body.String()
++			}
++
++			extractRespID := func(body string) string {
++				if !stream {
++					return gjson.Get(body, "id").String()
++				}
++				for _, line := range strings.Split(body, "\n") {
++					if strings.HasPrefix(line, "data: ") {
++						data := strings.TrimPrefix(line, "data: ")
++						if gjson.Get(data, "type").String() == "response.completed" {
++							return gjson.Get(data, "response.id").String()
++						}
++					}
++				}
++				return ""
++			}
++
++			// Turn 1: store: true
++			code1, resp1 := sendTurn(map[string]any{
++				"model":  "gemini-4-hydrogen",
++				"input":  "Remember secret code: HYDROGEN-42",
++				"store":  true,
++				"stream": stream,
++			})
++			require.Equal(t, http.StatusOK, code1)
++			resp1ID := extractRespID(resp1)
++			require.NotEmpty(t, resp1ID)
++
++			// Verify cached token accounting in Turn 1 response.
++			if !stream {
++				require.Equal(t, int64(50), gjson.Get(resp1, "usage.input_tokens").Int())
++				require.Equal(t, int64(20), gjson.Get(resp1, "usage.input_tokens_details.cached_tokens").Int())
++			}
++
++			// Turn 2: previous_response_id + budget 4096 (matches responses_previous_response_id_budget4096)
++			code2, resp2 := sendTurn(map[string]any{
++				"model":                "gemini-4-hydrogen",
++				"previous_response_id": resp1ID,
++				"input":                "What was the secret code?",
++				"max_output_tokens":    4096,
++				"reasoning":            map[string]any{"effort": "medium"},
++				"store":                true,
++				"stream":               stream,
++			})
++			require.Equal(t, http.StatusOK, code2)
++			resp2ID := extractRespID(resp2)
++			require.NotEmpty(t, resp2ID)
++
++			// Turn 3: transitive continuation from Turn 2
++			code3, _ := sendTurn(map[string]any{
++				"model":                "gemini-4-hydrogen",
++				"previous_response_id": resp2ID,
++				"input":                "Repeat it once more.",
++				"stream":               stream,
++			})
++			require.Equal(t, http.StatusOK, code3)
++
++			// Inspect upstream /v1beta payloads.
++			require.Len(t, upstream.capturedBody, 3)
++			require.Contains(t, upstream.capturedURLs[0], "/v1beta/models/gemini-4-hydrogen:")
++
++			turn2Contents := gjson.GetBytes(upstream.capturedBody[1], "contents").Array()
++			require.Len(t, turn2Contents, 3)
++			require.Equal(t, "user", turn2Contents[0].Get("role").String())
++			require.Equal(t, "Remember secret code: HYDROGEN-42", turn2Contents[0].Get("parts.0.text").String())
++			require.Equal(t, "model", turn2Contents[1].Get("role").String())
++			require.Equal(t, "Understood, I remembered HYDROGEN-42.", turn2Contents[1].Get("parts.0.text").String())
++			require.Equal(t, "user", turn2Contents[2].Get("role").String())
++			require.Equal(t, "What was the secret code?", turn2Contents[2].Get("parts.0.text").String())
++
++			turn3Contents := gjson.GetBytes(upstream.capturedBody[2], "contents").Array()
++			require.Len(t, turn3Contents, 5)
++			require.Equal(t, "The secret code is HYDROGEN-42.", turn3Contents[3].Get("parts.0.text").String())
++			require.Equal(t, "Repeat it once more.", turn3Contents[4].Get("parts.0.text").String())
++		})
++	}
++}
++
++func TestGeminiForwardAsResponses_PreviousResponseID_ToolCallAndIsolation(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++
++	cache := &geminiResponsesStateMemoryCache{}
++	upstream := &gemini5MDFixUpstreamStub{
++		respond: func(callIdx int, _ *http.Request, _ []byte) *http.Response {
++			if callIdx == 0 {
++				body := `{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"get_weather","args":{"city":"Tokyo"}}}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":5}}`
++				return &http.Response{
++					StatusCode: http.StatusOK,
++					Header:     http.Header{"Content-Type": []string{"application/json"}},
++					Body:       io.NopCloser(strings.NewReader(body)),
++				}
++			}
++			body := `{"candidates":[{"content":{"role":"model","parts":[{"text":"It is 22C in Tokyo."}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":20,"candidatesTokenCount":8}}`
++			return &http.Response{
++				StatusCode: http.StatusOK,
++				Header:     http.Header{"Content-Type": []string{"application/json"}},
++				Body:       io.NopCloser(strings.NewReader(body)),
++			}
++		},
++	}
++
++	svc := newGemini5MDTestService(upstream, cache)
++	account := newGemini5MDTestAccount()
++
++	// Turn 1: triggers function_call (user 10, key 100)
++	req1 := `{"model":"gemini-4-hydrogen","input":"Weather in Tokyo?","tools":[{"type":"function","name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}],"store":true}`
++	rec1 := httptest.NewRecorder()
++	c1, _ := gin.CreateTestContext(rec1)
++	c1.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(req1))
++	SetOpenAIHTTPResponseOwner(c1, 10, 100)
++	_, err := svc.ForwardAsResponses(context.Background(), c1, account, []byte(req1))
++	require.NoError(t, err)
++	require.Equal(t, http.StatusOK, rec1.Code)
++	resp1ID := gjson.Get(rec1.Body.String(), "id").String()
++	callID := gjson.Get(rec1.Body.String(), "output.0.call_id").String()
++	require.NotEmpty(t, resp1ID)
++	require.NotEmpty(t, callID)
++
++	// Cross-tenant attempt (user 99) must be rejected with 400 previous_response_not_found.
++	reqBadTenant := `{"model":"gemini-4-hydrogen","previous_response_id":` + geminiTestMustJSON(t, resp1ID) + `,"input":"steal context"}`
++	recBad := httptest.NewRecorder()
++	cBad, _ := gin.CreateTestContext(recBad)
++	cBad.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(reqBadTenant))
++	SetOpenAIHTTPResponseOwner(cBad, 99, 999)
++	_, err = svc.ForwardAsResponses(context.Background(), cBad, account, []byte(reqBadTenant))
++	require.Error(t, err)
++	require.Equal(t, http.StatusBadRequest, recBad.Code)
++	require.Equal(t, "previous_response_not_found", gjson.Get(recBad.Body.String(), "error.code").String())
++
++	// Same user (user 10, key 101) continues with function_call_output.
++	req2 := `{"model":"gemini-4-hydrogen","previous_response_id":` + geminiTestMustJSON(t, resp1ID) + `,"input":[{"type":"function_call_output","call_id":` + geminiTestMustJSON(t, callID) + `,"output":"{\"temp\":22}"}]}`
++	rec2 := httptest.NewRecorder()
++	c2, _ := gin.CreateTestContext(rec2)
++	c2.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(req2))
++	SetOpenAIHTTPResponseOwner(c2, 10, 101)
++	_, err = svc.ForwardAsResponses(context.Background(), c2, account, []byte(req2))
++	require.NoError(t, err)
++	require.Equal(t, http.StatusOK, rec2.Code)
++
++	require.Len(t, upstream.capturedBody, 2)
++	turn2Contents := gjson.GetBytes(upstream.capturedBody[1], "contents").Array()
++	require.Len(t, turn2Contents, 3)
++	require.Equal(t, "get_weather", turn2Contents[1].Get("parts.0.functionCall.name").String())
++	require.Equal(t, "get_weather", turn2Contents[2].Get("parts.0.functionResponse.name").String())
++	require.Equal(t, `{"temp":22}`, turn2Contents[2].Get("parts.0.functionResponse.response.content").String())
++}
++
++func TestGeminiForwardAsResponses_StoreFalseDoesNotPersistAndTextFormat(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++
++	cache := &geminiResponsesStateMemoryCache{}
++	upstream := &gemini5MDFixUpstreamStub{
++		respond: func(_ int, _ *http.Request, _ []byte) *http.Response {
++			return &http.Response{
++				StatusCode: http.StatusOK,
++				Header:     http.Header{"Content-Type": []string{"application/json"}},
++				Body:       io.NopCloser(strings.NewReader(`{"candidates":[{"content":{"role":"model","parts":[{"text":"{\"ok\":true}"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":4}}`)),
++			}
++		},
++	}
++	svc := newGemini5MDTestService(upstream, cache)
++	account := newGemini5MDTestAccount()
++
++	req1 := `{"model":"gemini-4-hydrogen","input":"return json","store":false,"text":{"format":{"type":"json_schema","name":"result","schema":{"type":"object","properties":{"ok":{"type":"boolean"}}}}}}`
++	rec1 := httptest.NewRecorder()
++	c1, _ := gin.CreateTestContext(rec1)
++	c1.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(req1))
++	_, err := svc.ForwardAsResponses(context.Background(), c1, account, []byte(req1))
++	require.NoError(t, err)
++	require.Equal(t, http.StatusOK, rec1.Code)
++	resp1ID := gjson.Get(rec1.Body.String(), "id").String()
++
++	// Verify text.format json_schema propagated to Gemini generationConfig.
++	require.Equal(t, "application/json", gjson.GetBytes(upstream.capturedBody[0], "generationConfig.responseMimeType").String())
++	require.Equal(t, "boolean", gjson.GetBytes(upstream.capturedBody[0], "generationConfig.responseJsonSchema.properties.ok.type").String())
++
++	// Turn 2 referencing store=false response must fail with previous_response_not_found.
++	req2 := `{"model":"gemini-4-hydrogen","previous_response_id":` + geminiTestMustJSON(t, resp1ID) + `,"input":"next"}`
++	rec2 := httptest.NewRecorder()
++	c2, _ := gin.CreateTestContext(rec2)
++	c2.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(req2))
++	_, err = svc.ForwardAsResponses(context.Background(), c2, account, []byte(req2))
++	require.Error(t, err)
++	require.Equal(t, http.StatusBadRequest, rec2.Code)
++	require.Equal(t, "previous_response_not_found", gjson.Get(rec2.Body.String(), "error.code").String())
++}
++
++func TestGeminiGroundingMetadata_AllThreeCompatEndpoints(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++
++	groundingJSON := `{
++		"candidates": [{
++			"content": {"role": "model", "parts": [{"text": "Go 1.26 was released in 2026."}]},
++			"finishReason": "STOP",
++			"groundingMetadata": {
++				"webSearchQueries": ["Go 1.26 release date", "golang 1.26"],
++				"groundingChunks": [
++					{"web": {"uri": "https://go.dev/doc/devel/release", "title": "Go Release History"}},
++					{"web": {"uri": "https://go.dev/blog/go1.26", "title": "Go 1.26 Blog"}}
++				],
++				"groundingSupports": [
++					{
++						"segment": {"startIndex": 0, "endIndex": 29, "text": "Go 1.26 was released in 2026."},
++						"groundingChunkIndices": [0, 1]
++					}
++				]
++			}
++		}],
++		"usageMetadata": {"promptTokenCount": 40, "cachedContentTokenCount": 10, "candidatesTokenCount": 9}
++	}`
++
++	groundingSSE := strings.Join([]string{
++		`data: {"candidates":[{"content":{"role":"model","parts":[{"text":"Go 1.26 was "}]}}]}`,
++		`data: {"candidates":[{"content":{"role":"model","parts":[{"text":"released in 2026."}]},"finishReason":"STOP","groundingMetadata":{"webSearchQueries":["Go 1.26 release date"],"groundingChunks":[{"web":{"uri":"https://go.dev/doc/devel/release","title":"Go Release History"}}],"groundingSupports":[{"segment":{"startIndex":0,"endIndex":29,"text":"Go 1.26 was released in 2026."},"groundingChunkIndices":[0]}]}}],"usageMetadata":{"promptTokenCount":40,"cachedContentTokenCount":10,"candidatesTokenCount":9}}`,
++		"",
++	}, "\n\n")
++
++	t.Run("messages_non_stream", func(t *testing.T) {
++		upstream := &gemini5MDFixUpstreamStub{
++			respond: func(_ int, _ *http.Request, _ []byte) *http.Response {
++				return &http.Response{
++					StatusCode: http.StatusOK,
++					Header:     http.Header{"Content-Type": []string{"application/json"}},
++					Body:       io.NopCloser(strings.NewReader(groundingJSON)),
++				}
++			},
++		}
++		svc := newGemini5MDTestService(upstream, nil)
++		rec := httptest.NewRecorder()
++		c, _ := gin.CreateTestContext(rec)
++		body := `{"model":"gemini-4-hydrogen","max_tokens":1024,"tools":[{"type":"web_search_20250305","name":"web_search"}],"messages":[{"role":"user","content":"When was Go 1.26 released?"}]}`
++		c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body))
++
++		_, err := svc.Forward(context.Background(), c, newGemini5MDTestAccount(), []byte(body))
++		require.NoError(t, err)
++		require.Equal(t, http.StatusOK, rec.Code)
++
++		respBody := rec.Body.String()
++		content := gjson.Get(respBody, "content").Array()
++		// 2 queries -> 2 pairs of (server_tool_use + web_search_tool_result) + 1 text block = 5 blocks.
++		require.Len(t, content, 5)
++		require.Equal(t, "server_tool_use", content[0].Get("type").String())
++		require.Equal(t, "web_search", content[0].Get("name").String())
++		require.Equal(t, "Go 1.26 release date", content[0].Get("input.query").String())
++		require.Equal(t, "web_search_tool_result", content[1].Get("type").String())
++		require.Equal(t, content[0].Get("id").String(), content[1].Get("tool_use_id").String())
++		require.Len(t, content[1].Get("content").Array(), 2)
++		require.Equal(t, "https://go.dev/doc/devel/release", content[1].Get("content.0.url").String())
++		require.Equal(t, "Go Release History", content[1].Get("content.0.title").String())
++
++		textBlock := content[4]
++		require.Equal(t, "text", textBlock.Get("type").String())
++		require.Equal(t, "Go 1.26 was released in 2026.", textBlock.Get("text").String())
++		require.Len(t, textBlock.Get("citations").Array(), 2)
++		require.Equal(t, "web_search_result_location", textBlock.Get("citations.0.type").String())
++		require.Equal(t, "https://go.dev/doc/devel/release", textBlock.Get("citations.0.url").String())
++		require.Equal(t, "Go 1.26 was released in 2026.", textBlock.Get("citations.0.cited_text").String())
++		require.Equal(t, int64(10), gjson.Get(respBody, "usage.cache_read_input_tokens").Int())
++	})
++
++	t.Run("messages_stream", func(t *testing.T) {
++		upstream := &gemini5MDFixUpstreamStub{
++			respond: func(_ int, _ *http.Request, _ []byte) *http.Response {
++				return &http.Response{
++					StatusCode: http.StatusOK,
++					Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
++					Body:       io.NopCloser(strings.NewReader(groundingSSE)),
++				}
++			},
++		}
++		svc := newGemini5MDTestService(upstream, nil)
++		rec := httptest.NewRecorder()
++		c, _ := gin.CreateTestContext(rec)
++		body := `{"model":"gemini-4-hydrogen","max_tokens":1024,"stream":true,"tools":[{"type":"web_search_20250305","name":"web_search"}],"messages":[{"role":"user","content":"When was Go 1.26 released?"}]}`
++		c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body))
++
++		_, err := svc.Forward(context.Background(), c, newGemini5MDTestAccount(), []byte(body))
++		require.NoError(t, err)
++		require.Equal(t, http.StatusOK, rec.Code)
++
++		sseOut := rec.Body.String()
++		require.Contains(t, sseOut, `"type":"citations_delta"`)
++		require.Contains(t, sseOut, `"https://go.dev/doc/devel/release"`)
++		require.Contains(t, sseOut, `"type":"server_tool_use"`)
++		require.Contains(t, sseOut, `"type":"web_search_tool_result"`)
++		require.Contains(t, sseOut, `"cache_read_input_tokens":10`)
++	})
++
++	t.Run("responses_non_stream", func(t *testing.T) {
++		upstream := &gemini5MDFixUpstreamStub{
++			respond: func(_ int, _ *http.Request, _ []byte) *http.Response {
++				return &http.Response{
++					StatusCode: http.StatusOK,
++					Header:     http.Header{"Content-Type": []string{"application/json"}},
++					Body:       io.NopCloser(strings.NewReader(groundingJSON)),
++				}
++			},
++		}
++		svc := newGemini5MDTestService(upstream, nil)
++		rec := httptest.NewRecorder()
++		c, _ := gin.CreateTestContext(rec)
++		body := `{"model":"gemini-4-hydrogen","tools":[{"type":"web_search_preview"}],"input":"When was Go 1.26 released?"}`
++		c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(body))
++
++		_, err := svc.ForwardAsResponses(context.Background(), c, newGemini5MDTestAccount(), []byte(body))
++		require.NoError(t, err)
++		require.Equal(t, http.StatusOK, rec.Code)
++		// Verify google_search tool was sent to AI Studio /v1beta.
++		require.True(t, gjson.GetBytes(upstream.capturedBody[0], "tools.0.google_search").Exists())
++
++		respBody := rec.Body.String()
++		output := gjson.Get(respBody, "output").Array()
++		require.Len(t, output, 2)
++		require.Equal(t, "web_search_call", output[0].Get("type").String())
++		require.Equal(t, "completed", output[0].Get("status").String())
++		require.Equal(t, "search", output[0].Get("action.type").String())
++		require.Equal(t, "Go 1.26 release date", output[0].Get("action.query").String())
++		require.Len(t, output[0].Get("action.queries").Array(), 2)
++		require.Len(t, output[0].Get("action.sources").Array(), 2)
++		require.Equal(t, "https://go.dev/doc/devel/release", output[0].Get("action.sources.0.url").String())
++
++		require.Equal(t, "message", output[1].Get("type").String())
++		anns := output[1].Get("content.0.annotations").Array()
++		require.Len(t, anns, 2)
++		require.Equal(t, "url_citation", anns[0].Get("type").String())
++		require.Equal(t, "https://go.dev/doc/devel/release", anns[0].Get("url").String())
++		require.Equal(t, "Go Release History", anns[0].Get("title").String())
++		require.Equal(t, int64(29), anns[0].Get("end_index").Int())
++	})
++
++	t.Run("responses_stream", func(t *testing.T) {
++		upstream := &gemini5MDFixUpstreamStub{
++			respond: func(_ int, _ *http.Request, _ []byte) *http.Response {
++				return &http.Response{
++					StatusCode: http.StatusOK,
++					Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
++					Body:       io.NopCloser(strings.NewReader(groundingSSE)),
++				}
++			},
++		}
++		svc := newGemini5MDTestService(upstream, nil)
++		rec := httptest.NewRecorder()
++		c, _ := gin.CreateTestContext(rec)
++		body := `{"model":"gemini-4-hydrogen","stream":true,"tools":[{"type":"web_search"}],"input":"When was Go 1.26 released?"}`
++		c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(body))
++
++		_, err := svc.ForwardAsResponses(context.Background(), c, newGemini5MDTestAccount(), []byte(body))
++		require.NoError(t, err)
++		require.Equal(t, http.StatusOK, rec.Code)
++
++		sseOut := rec.Body.String()
++		require.Contains(t, sseOut, "event: response.output_text.annotation.added")
++		require.Contains(t, sseOut, "event: response.web_search_call.completed")
++		require.Contains(t, sseOut, `"type":"web_search_call"`)
++		require.Contains(t, sseOut, `"type":"url_citation"`)
++		require.Contains(t, sseOut, `"https://go.dev/doc/devel/release"`)
++
++		var completedData string
++		for _, line := range strings.Split(sseOut, "\n") {
++			if strings.HasPrefix(line, "data: ") {
++				d := strings.TrimPrefix(line, "data: ")
++				if gjson.Get(d, "type").String() == "response.completed" {
++					completedData = d
++				}
++			}
++		}
++		require.NotEmpty(t, completedData)
++		require.Len(t, gjson.Get(completedData, "response.output").Array(), 2)
++		require.Equal(t, "url_citation", gjson.Get(completedData, "response.output.0.content.0.annotations.0.type").String())
++		require.Equal(t, "web_search_call", gjson.Get(completedData, "response.output.1.type").String())
++		require.Equal(t, "Go 1.26 release date", gjson.Get(completedData, "response.output.1.action.query").String())
++		require.Equal(t, "https://go.dev/doc/devel/release", gjson.Get(completedData, "response.output.1.action.sources.0.url").String())
++	})
++
++	t.Run("chat_completions_non_stream", func(t *testing.T) {
++		upstream := &gemini5MDFixUpstreamStub{
++			respond: func(_ int, _ *http.Request, _ []byte) *http.Response {
++				return &http.Response{
++					StatusCode: http.StatusOK,
++					Header:     http.Header{"Content-Type": []string{"application/json"}},
++					Body:       io.NopCloser(strings.NewReader(groundingJSON)),
++				}
++			},
++		}
++		svc := newGemini5MDTestService(upstream, nil)
++		rec := httptest.NewRecorder()
++		c, _ := gin.CreateTestContext(rec)
++		body := `{"model":"gemini-4-hydrogen","web_search_options":{},"messages":[{"role":"user","content":"When was Go 1.26 released?"}]}`
++		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
++
++		_, err := svc.ForwardAsChatCompletions(context.Background(), c, newGemini5MDTestAccount(), []byte(body))
++		require.NoError(t, err)
++		require.Equal(t, http.StatusOK, rec.Code)
++		// Verify web_search_options promoted to Gemini google_search tool.
++		require.True(t, gjson.GetBytes(upstream.capturedBody[0], "tools.0.google_search").Exists())
++
++		respBody := rec.Body.String()
++		anns := gjson.Get(respBody, "choices.0.message.annotations").Array()
++		require.Len(t, anns, 2)
++		require.Equal(t, "url_citation", anns[0].Get("type").String())
++		require.Equal(t, "https://go.dev/doc/devel/release", anns[0].Get("url_citation.url").String())
++		require.Equal(t, "Go Release History", anns[0].Get("url_citation.title").String())
++		require.Equal(t, int64(29), anns[0].Get("url_citation.end_index").Int())
++		require.Equal(t, int64(10), gjson.Get(respBody, "usage.prompt_tokens_details.cached_tokens").Int())
++	})
++
++	t.Run("chat_completions_stream", func(t *testing.T) {
++		upstream := &gemini5MDFixUpstreamStub{
++			respond: func(_ int, _ *http.Request, _ []byte) *http.Response {
++				return &http.Response{
++					StatusCode: http.StatusOK,
++					Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
++					Body:       io.NopCloser(strings.NewReader(groundingSSE)),
++				}
++			},
++		}
++		svc := newGemini5MDTestService(upstream, nil)
++		rec := httptest.NewRecorder()
++		c, _ := gin.CreateTestContext(rec)
++		body := `{"model":"gemini-4-hydrogen","stream":true,"tools":[{"type":"web_search"}],"messages":[{"role":"user","content":"When was Go 1.26 released?"}]}`
++		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
++
++		_, err := svc.ForwardAsChatCompletions(context.Background(), c, newGemini5MDTestAccount(), []byte(body))
++		require.NoError(t, err)
++		require.Equal(t, http.StatusOK, rec.Code)
++
++		sseOut := rec.Body.String()
++		require.Contains(t, sseOut, `"annotations":[{"type":"url_citation"`)
++		require.Contains(t, sseOut, `"https://go.dev/doc/devel/release"`)
++		require.Contains(t, sseOut, "data: [DONE]")
++	})
++}
++
++func TestCollectGeminiSSE_PreservesGroundingMetadataOnFinalMetadataOnlyChunk(t *testing.T) {
++	sse := strings.Join([]string{
++		`data: {"candidates":[{"content":{"role":"model","parts":[{"text":"Hello world"}]}}]}`,
++		`data: {"candidates":[{"finishReason":"STOP","groundingMetadata":{"webSearchQueries":["hello"],"groundingChunks":[{"web":{"uri":"https://example.com","title":"Example"}}]}}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":3}}`,
++		"",
++	}, "\n\n")
++
++	collected, usage, err := collectGeminiSSE(nil, strings.NewReader(sse), false)
++	require.NoError(t, err)
++	require.Equal(t, 10, usage.InputTokens)
++	require.Equal(t, 3, usage.OutputTokens)
++
++	info := extractGeminiGroundingMetadata(collected)
++	require.NotNil(t, info)
++	require.Equal(t, []string{"hello"}, info.Queries)
++	require.Len(t, info.Sources, 1)
++	require.Equal(t, "https://example.com", info.Sources[0].URL)
++}
++
++type geminiEOFTriggerReader struct {
++	r         io.Reader
++	onEOF     func()
++	triggered bool
++}
++
++func (r *geminiEOFTriggerReader) Read(p []byte) (int, error) {
++	n, err := r.r.Read(p)
++	if err == io.EOF && !r.triggered {
++		r.triggered = true
++		if r.onEOF != nil {
++			r.onEOF()
++		}
++	}
++	return n, err
++}
++
++type geminiTerminalWriteObserverRecorder struct {
++	*httptest.ResponseRecorder
++	onTerminalWrite func(chunk string)
++}
++
++func (w *geminiTerminalWriteObserverRecorder) Write(p []byte) (int, error) {
++	chunk := string(p)
++	if strings.Contains(chunk, "event: response.completed") && w.onTerminalWrite != nil {
++		w.onTerminalWrite(chunk)
++	}
++	return w.ResponseRecorder.Write(p)
++}
++
++func TestGeminiForwardAsResponses_StreamPersistsStateBeforeTerminalWriteAndDetachesCancel(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++
++	cache := &geminiResponsesStateMemoryCache{}
++	reqCtx, cancel := context.WithCancel(context.Background())
++	defer cancel()
++
++	sse := "data: " + `{"candidates":[{"content":{"role":"model","parts":[{"text":"Saved before flush."}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":4}}` + "\n\n"
++	upstream := &gemini5MDFixUpstreamStub{
++		respond: func(_ int, _ *http.Request, _ []byte) *http.Response {
++			return &http.Response{
++				StatusCode: http.StatusOK,
++				Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
++				Body: io.NopCloser(&geminiEOFTriggerReader{
++					r: strings.NewReader(sse),
++					onEOF: func() {
++						// Simulate the client canceling the request context right as the
++						// stream reaches completion.
++						cancel()
++					},
++				}),
++			}
++		},
++	}
++
++	svc := newGemini5MDTestService(upstream, cache)
++	account := newGemini5MDTestAccount()
++
++	var statePresentBeforeTerminalWrite bool
++	var capturedRespID string
++	baseRec := httptest.NewRecorder()
++	obsRec := &geminiTerminalWriteObserverRecorder{
++		ResponseRecorder: baseRec,
++		onTerminalWrite: func(chunk string) {
++			for _, line := range strings.Split(chunk, "\n") {
++				if strings.HasPrefix(line, "data: ") {
++					id := gjson.Get(strings.TrimPrefix(line, "data: "), "response.id").String()
++					if id != "" {
++						capturedRespID = id
++						cache.mu.Lock()
++						_, statePresentBeforeTerminalWrite = cache.entries[id]
++						cache.mu.Unlock()
++					}
++				}
++			}
++		},
++	}
++
++	c, _ := gin.CreateTestContext(obsRec)
++	body := `{"model":"gemini-4-hydrogen","input":"hello","stream":true,"store":true}`
++	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(body)).WithContext(reqCtx)
++	SetOpenAIHTTPResponseOwner(c, 501, 601)
++
++	_, err := svc.ForwardAsResponses(reqCtx, c, account, []byte(body))
++	require.NoError(t, err)
++	require.Equal(t, http.StatusOK, baseRec.Code)
++	require.NotEmpty(t, capturedRespID)
++	require.True(t, statePresentBeforeTerminalWrite, "previous_response_id state must be persisted before response.completed is written to client")
++
++	cache.mu.Lock()
++	defer cache.mu.Unlock()
++	require.Equal(t, 1, cache.setCalls, "state must be persisted exactly once")
++	require.Len(t, cache.setCtxErrs, 1)
++	require.NoError(t, cache.setCtxErrs[0], "cache write context must detach from canceled request context")
++}
++
++func TestGeminiForwardAsResponses_PreviousResponseID_PreservesNamespaceAndToolSearchCall(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++
++	t.Run("namespace_tool_roundtrip", func(t *testing.T) {
++		cache := &geminiResponsesStateMemoryCache{}
++		var flattenedName string
++		upstream := &gemini5MDFixUpstreamStub{
++			respond: func(callIdx int, _ *http.Request, body []byte) *http.Response {
++				if callIdx == 0 {
++					flattenedName = gjson.GetBytes(body, "tools.0.functionDeclarations.0.name").String()
++					reply := `{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":` + geminiTestMustJSON(t, flattenedName) + `,"args":{"host":"db.local"}}}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":12,"candidatesTokenCount":6}}`
++					return &http.Response{
++						StatusCode: http.StatusOK,
++						Header:     http.Header{"Content-Type": []string{"application/json"}},
++						Body:       io.NopCloser(strings.NewReader(reply)),
++					}
++				}
++				return &http.Response{
++					StatusCode: http.StatusOK,
++					Header:     http.Header{"Content-Type": []string{"application/json"}},
++					Body:       io.NopCloser(strings.NewReader(`{"candidates":[{"content":{"role":"model","parts":[{"text":"Host db.local is healthy."}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":20,"candidatesTokenCount":7}}`)),
++				}
++			},
++		}
++
++		svc := newGemini5MDTestService(upstream, cache)
++		account := newGemini5MDTestAccount()
++		toolsJSON := `[{"type":"namespace","name":"mcp_ops","description":"ops","tools":[{"type":"function","name":"ping","description":"ping host","parameters":{"type":"object","properties":{"host":{"type":"string"}}}}]}]`
++
++		req1 := `{"model":"gemini-4-hydrogen","input":"Ping db.local","tools":` + toolsJSON + `,"store":true}`
++		rec1 := httptest.NewRecorder()
++		c1, _ := gin.CreateTestContext(rec1)
++		c1.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(req1))
++		SetOpenAIHTTPResponseOwner(c1, 70, 700)
++		_, err := svc.ForwardAsResponses(context.Background(), c1, account, []byte(req1))
++		require.NoError(t, err)
++		require.Equal(t, http.StatusOK, rec1.Code)
++		require.NotEmpty(t, flattenedName)
++
++		resp1ID := gjson.Get(rec1.Body.String(), "id").String()
++		callID := gjson.Get(rec1.Body.String(), "output.0.call_id").String()
++		require.Equal(t, "mcp_ops", gjson.Get(rec1.Body.String(), "output.0.namespace").String())
++		require.Equal(t, "ping", gjson.Get(rec1.Body.String(), "output.0.name").String())
++
++		req2 := `{"model":"gemini-4-hydrogen","previous_response_id":` + geminiTestMustJSON(t, resp1ID) + `,"tools":` + toolsJSON + `,"input":[{"type":"function_call_output","call_id":` + geminiTestMustJSON(t, callID) + `,"output":"{\"ok\":true}"}]}`
++		rec2 := httptest.NewRecorder()
++		c2, _ := gin.CreateTestContext(rec2)
++		c2.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(req2))
++		SetOpenAIHTTPResponseOwner(c2, 70, 700)
++		_, err = svc.ForwardAsResponses(context.Background(), c2, account, []byte(req2))
++		require.NoError(t, err)
++		require.Equal(t, http.StatusOK, rec2.Code)
++
++		require.Len(t, upstream.capturedBody, 2)
++		turn2Contents := gjson.GetBytes(upstream.capturedBody[1], "contents").Array()
++		require.Len(t, turn2Contents, 3)
++		require.Equal(t, flattenedName, turn2Contents[1].Get("parts.0.functionCall.name").String(), "replayed namespaced function_call must be flattened to match tool declaration")
++		require.Equal(t, flattenedName, turn2Contents[2].Get("parts.0.functionResponse.name").String())
++	})
++
++	t.Run("tool_search_call_roundtrip", func(t *testing.T) {
++		cache := &geminiResponsesStateMemoryCache{}
++		var proxyToolName string
++		upstream := &gemini5MDFixUpstreamStub{
++			respond: func(callIdx int, _ *http.Request, body []byte) *http.Response {
++				if callIdx == 0 {
++					proxyToolName = gjson.GetBytes(body, "tools.0.functionDeclarations.0.name").String()
++					reply := `{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":` + geminiTestMustJSON(t, proxyToolName) + `,"args":{"query":"weather"}}}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":12,"candidatesTokenCount":6}}`
++					return &http.Response{
++						StatusCode: http.StatusOK,
++						Header:     http.Header{"Content-Type": []string{"application/json"}},
++						Body:       io.NopCloser(strings.NewReader(reply)),
++					}
++				}
++				return &http.Response{
++					StatusCode: http.StatusOK,
++					Header:     http.Header{"Content-Type": []string{"application/json"}},
++					Body:       io.NopCloser(strings.NewReader(`{"candidates":[{"content":{"role":"model","parts":[{"text":"Loaded weather tool."}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":20,"candidatesTokenCount":5}}`)),
++				}
++			},
++		}
++
++		svc := newGemini5MDTestService(upstream, cache)
++		account := newGemini5MDTestAccount()
++		toolsJSON := `[{"type":"tool_search"}]`
++
++		req1 := `{"model":"gemini-4-hydrogen","input":"Find weather tools","tools":` + toolsJSON + `,"store":true}`
++		rec1 := httptest.NewRecorder()
++		c1, _ := gin.CreateTestContext(rec1)
++		c1.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(req1))
++		SetOpenAIHTTPResponseOwner(c1, 71, 701)
++		_, err := svc.ForwardAsResponses(context.Background(), c1, account, []byte(req1))
++		require.NoError(t, err)
++		require.Equal(t, http.StatusOK, rec1.Code)
++		require.NotEmpty(t, proxyToolName)
++
++		resp1ID := gjson.Get(rec1.Body.String(), "id").String()
++		callID := gjson.Get(rec1.Body.String(), "output.0.call_id").String()
++		require.Equal(t, "tool_search_call", gjson.Get(rec1.Body.String(), "output.0.type").String())
++		require.NotEmpty(t, callID)
++
++		req2 := `{"model":"gemini-4-hydrogen","previous_response_id":` + geminiTestMustJSON(t, resp1ID) + `,"tools":` + toolsJSON + `,"input":[{"type":"tool_search_output","call_id":` + geminiTestMustJSON(t, callID) + `,"status":"completed","tools":[]}]}`
++		rec2 := httptest.NewRecorder()
++		c2, _ := gin.CreateTestContext(rec2)
++		c2.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(req2))
++		SetOpenAIHTTPResponseOwner(c2, 71, 701)
++		_, err = svc.ForwardAsResponses(context.Background(), c2, account, []byte(req2))
++		require.NoError(t, err)
++		require.Equal(t, http.StatusOK, rec2.Code)
++
++		require.Len(t, upstream.capturedBody, 2)
++		turn2Contents := gjson.GetBytes(upstream.capturedBody[1], "contents").Array()
++		require.Len(t, turn2Contents, 3)
++		require.Equal(t, proxyToolName, turn2Contents[1].Get("parts.0.functionCall.name").String(), "replayed tool_search_call must be preserved and lowered to proxy functionCall")
++		require.Equal(t, proxyToolName, turn2Contents[2].Get("parts.0.functionResponse.name").String())
++	})
++}
++
++func TestGeminiForwardAsResponses_OversizedPreviousResponseIDRejectedWithoutCacheLookup(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++
++	cache := &geminiResponsesStateMemoryCache{}
++	svc := newGemini5MDTestService(&gemini5MDFixUpstreamStub{}, cache)
++	account := newGemini5MDTestAccount()
++
++	oversizedID := strings.Repeat("a", geminiResponsesStateMaxIDBytes+1)
++	req := `{"model":"gemini-4-hydrogen","previous_response_id":` + geminiTestMustJSON(t, oversizedID) + `,"input":"hi"}`
++	rec := httptest.NewRecorder()
++	c, _ := gin.CreateTestContext(rec)
++	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(req))
++	SetOpenAIHTTPResponseOwner(c, 80, 800)
++
++	_, err := svc.ForwardAsResponses(context.Background(), c, account, []byte(req))
++	require.Error(t, err)
++	require.Equal(t, http.StatusBadRequest, rec.Code)
++	require.Equal(t, "previous_response_not_found", gjson.Get(rec.Body.String(), "error.code").String())
++
++	cache.mu.Lock()
++	defer cache.mu.Unlock()
++	require.Equal(t, 0, cache.getCalls, "oversized previous_response_id must not query backing cache")
++}
++
++func geminiTestMustJSON(t *testing.T, v any) string {
++	t.Helper()
++	b, err := json.Marshal(v)
++	require.NoError(t, err)
++	return string(b)
++}
+diff --git a/backend/internal/service/gemini_chat_completions_compat_service.go b/backend/internal/service/gemini_chat_completions_compat_service.go
+index 8a64bcaef..4bf4a7c31 100644
+--- a/backend/internal/service/gemini_chat_completions_compat_service.go
++++ b/backend/internal/service/gemini_chat_completions_compat_service.go
+@@ -16,6 +16,7 @@ import (
+ 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
+ 	"github.com/Wei-Shaw/sub2api/internal/util/responseheaders"
+ 	"github.com/gin-gonic/gin"
++	"github.com/tidwall/gjson"
+ 	"github.com/tidwall/sjson"
+ )
+ 
+@@ -67,29 +68,39 @@ func (s *GeminiMessagesCompatService) ForwardAsChatCompletions(
+ 		return nil, fmt.Errorf("marshal chat completions compat request: %w", err)
+ 	}
+ 
+-	return s.forwardClaudeBodyAsChatCompletions(ctx, c, account, claudeBody, ccReq.ResponseFormat, originalModel, clientStream, includeUsage, startTime)
++	return s.forwardClaudeBodyAsOpenAI(ctx, c, account, claudeBody, originalModel, clientStream, startTime, geminiOpenAIForwardOptions{
++		protocol:       geminiOpenAIProtocolChatCompletions,
++		responseFormat: ccReq.ResponseFormat,
++		includeUsage:   includeUsage,
++	})
+ }
+ 
+-func (s *GeminiMessagesCompatService) forwardClaudeBodyAsChatCompletions(
++func (s *GeminiMessagesCompatService) writeGeminiOpenAIError(c *gin.Context, protocol geminiOpenAIProtocol, status int, errType, message string) error {
++	if protocol == geminiOpenAIProtocolResponses {
++		return s.writeGeminiResponsesError(c, status, errType, errType, "", message)
++	}
++	return s.writeChatCompletionsError(c, status, errType, message)
++}
++
++func (s *GeminiMessagesCompatService) forwardClaudeBodyAsOpenAI(
+ 	ctx context.Context,
+ 	c *gin.Context,
+ 	account *Account,
+ 	claudeBody []byte,
+-	responseFormat json.RawMessage,
+ 	originalModel string,
+ 	clientStream bool,
+-	includeUsage bool,
+ 	startTime time.Time,
++	opts geminiOpenAIForwardOptions,
+ ) (*ForwardResult, error) {
+ 	var req struct {
+ 		Model  string `json:"model"`
+ 		Stream bool   `json:"stream"`
+ 	}
+ 	if err := json.Unmarshal(claudeBody, &req); err != nil {
+-		return nil, s.writeChatCompletionsError(c, http.StatusBadRequest, "invalid_request_error", "Failed to parse request body")
++		return nil, s.writeGeminiOpenAIError(c, opts.protocol, http.StatusBadRequest, "invalid_request_error", "Failed to parse request body")
+ 	}
+ 	if strings.TrimSpace(req.Model) == "" {
+-		return nil, s.writeChatCompletionsError(c, http.StatusBadRequest, "invalid_request_error", "model is required")
++		return nil, s.writeGeminiOpenAIError(c, opts.protocol, http.StatusBadRequest, "invalid_request_error", "model is required")
+ 	}
+ 
+ 	mappedModel := req.Model
+@@ -99,14 +110,14 @@ func (s *GeminiMessagesCompatService) forwardClaudeBodyAsChatCompletions(
+ 
+ 	geminiReq, err := convertClaudeMessagesToGeminiGenerateContent(claudeBody, mappedModel)
+ 	if err != nil {
+-		return nil, s.writeChatCompletionsError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
++		return nil, s.writeGeminiOpenAIError(c, opts.protocol, http.StatusBadRequest, "invalid_request_error", err.Error())
+ 	}
+ 	if geminiImageGenerationDenied(c, geminiReq, originalModel, req.Model, mappedModel) {
+-		return nil, s.writeChatCompletionsError(c, http.StatusBadRequest, "invalid_request_error", ImageGenerationPermissionMessage())
++		return nil, s.writeGeminiOpenAIError(c, opts.protocol, http.StatusBadRequest, "invalid_request_error", ImageGenerationPermissionMessage())
+ 	}
+ 	geminiReq = ensureGeminiFunctionCallThoughtSignatures(geminiReq)
+ 	geminiReq = applyGeminiCompatThinkingConfig(geminiReq, claudeBody, mappedModel, clientStream)
+-	geminiReq = applyGeminiChatResponseFormat(geminiReq, responseFormat, mappedModel)
++	geminiReq = applyGeminiChatResponseFormat(geminiReq, opts.responseFormat, mappedModel)
+ 
+ 	proxyURL := ""
+ 	if account.ProxyID != nil && account.Proxy != nil {
+@@ -139,7 +150,7 @@ func (s *GeminiMessagesCompatService) forwardClaudeBodyAsChatCompletions(
+ 			if failoverErr := s.handleVertexServiceAccountNotFound(ctx, c, account, err); failoverErr != nil {
+ 				return nil, failoverErr
+ 			}
+-			return nil, s.writeChatCompletionsError(c, http.StatusBadGateway, "upstream_error", err.Error())
++			return nil, s.writeGeminiOpenAIError(c, opts.protocol, http.StatusBadGateway, "upstream_error", err.Error())
+ 		}
+ 		requestIDHeader = idHeader
+ 
+@@ -248,10 +259,10 @@ func (s *GeminiMessagesCompatService) forwardClaudeBodyAsChatCompletions(
+ 
+ 		if policy == ErrorPolicySkipped && account.IsCustomErrorCodesEnabled() {
+ 			return nil, s.writeGeminiCustomCodeSkippedError(c, account, resp.StatusCode, requestID, evBody, func() {
+-				_ = s.writeChatCompletionsError(c, http.StatusInternalServerError, "api_error", geminiCustomCodeSkippedClientMessage)
++				_ = s.writeGeminiOpenAIError(c, opts.protocol, http.StatusInternalServerError, "api_error", geminiCustomCodeSkippedClientMessage)
+ 			})
+ 		}
+-		return nil, s.writeGeminiChatCompletionsMappedError(c, account, resp.StatusCode, requestID, evBody)
++		return nil, s.writeGeminiOpenAIMappedError(c, opts.protocol, account, resp.StatusCode, requestID, evBody)
+ 	}
+ 
+ 	var usage *ClaudeUsage
+@@ -259,7 +270,7 @@ func (s *GeminiMessagesCompatService) forwardClaudeBodyAsChatCompletions(
+ 	clientDisconnect := false
+ 	streamFinished := false
+ 	if clientStream {
+-		streamRes, err := s.handleChatCompletionsStreamingResponseFromGemini(c, resp, startTime, originalModel, account.Type == AccountTypeOAuth, includeUsage)
++		streamRes, err := s.handleOpenAIStreamingResponseFromGemini(ctx, c, resp, startTime, originalModel, account.Type == AccountTypeOAuth, opts)
+ 		if err != nil {
+ 			return nil, err
+ 		}
+@@ -270,17 +281,23 @@ func (s *GeminiMessagesCompatService) forwardClaudeBodyAsChatCompletions(
+ 	} else if useUpstreamStream {
+ 		collected, usageObj, err := collectGeminiSSE(s.cfg, resp.Body, account.Type == AccountTypeOAuth)
+ 		if err != nil {
+-			return nil, s.writeChatCompletionsError(c, http.StatusBadGateway, "upstream_error", "Failed to read upstream stream")
++			return nil, s.writeGeminiOpenAIError(c, opts.protocol, http.StatusBadGateway, "upstream_error", "Failed to read upstream stream")
+ 		}
+ 		collectedBytes, _ := json.Marshal(collected)
+-		chatResp, usageObj2, err := geminiResponseToChatCompletions(collected, originalModel, collectedBytes, usageObj)
++		responsesResp, usageObj2, err := geminiResponseToResponses(collected, originalModel, collectedBytes, usageObj)
+ 		if err != nil {
+-			return nil, s.writeChatCompletionsError(c, http.StatusBadGateway, "upstream_error", "Failed to parse upstream response")
++			return nil, s.writeGeminiOpenAIError(c, opts.protocol, http.StatusBadGateway, "upstream_error", "Failed to parse upstream response")
++		}
++		if opts.protocol == geminiOpenAIProtocolResponses {
++			if err := s.writeGeminiResponsesJSON(ctx, c, responsesResp, opts); err != nil {
++				return nil, err
++			}
++		} else {
++			c.JSON(http.StatusOK, apicompat.ResponsesToChatCompletions(responsesResp, originalModel))
+ 		}
+-		c.JSON(http.StatusOK, chatResp)
+ 		usage = usageObj2
+ 	} else {
+-		usageResp, err := s.handleChatCompletionsNonStreamingResponseFromGemini(c, resp, originalModel, account.Type == AccountTypeOAuth)
++		usageResp, err := s.handleOpenAINonStreamingResponseFromGemini(ctx, c, resp, originalModel, account.Type == AccountTypeOAuth, opts)
+ 		if err != nil {
+ 			return nil, err
+ 		}
+@@ -465,11 +482,13 @@ func (s *GeminiMessagesCompatService) buildGeminiChatCompletionsUpstreamRequestF
+ 	}
+ }
+ 
+-func (s *GeminiMessagesCompatService) handleChatCompletionsNonStreamingResponseFromGemini(
++func (s *GeminiMessagesCompatService) handleOpenAINonStreamingResponseFromGemini(
++	ctx context.Context,
+ 	c *gin.Context,
+ 	resp *http.Response,
+ 	originalModel string,
+ 	isOAuth bool,
++	opts geminiOpenAIForwardOptions,
+ ) (*ClaudeUsage, error) {
+ 	respBody, err := ReadUpstreamResponseBody(resp.Body, s.cfg, c, openAITooLargeError)
+ 	if err != nil {
+@@ -483,15 +502,23 @@ func (s *GeminiMessagesCompatService) handleChatCompletionsNonStreamingResponseF
+ 
+ 	var geminiResp map[string]any
+ 	if err := json.Unmarshal(respBody, &geminiResp); err != nil {
+-		return nil, s.writeChatCompletionsError(c, http.StatusBadGateway, "upstream_error", "Failed to parse upstream response")
++		return nil, s.writeGeminiOpenAIError(c, opts.protocol, http.StatusBadGateway, "upstream_error", "Failed to parse upstream response")
+ 	}
+ 
+-	chatResp, usage, err := geminiResponseToChatCompletions(geminiResp, originalModel, respBody, nil)
++	responsesResp, usage, err := geminiResponseToResponses(geminiResp, originalModel, respBody, nil)
+ 	if err != nil {
+-		return nil, s.writeChatCompletionsError(c, http.StatusBadGateway, "upstream_error", "Failed to parse upstream response")
++		return nil, s.writeGeminiOpenAIError(c, opts.protocol, http.StatusBadGateway, "upstream_error", "Failed to parse upstream response")
+ 	}
+ 
+ 	responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
++	if opts.protocol == geminiOpenAIProtocolResponses {
++		if err := s.writeGeminiResponsesJSON(ctx, c, responsesResp, opts); err != nil {
++			return nil, err
++		}
++		return usage, nil
++	}
++
++	chatResp := apicompat.ResponsesToChatCompletions(responsesResp, originalModel)
+ 	c.JSON(http.StatusOK, chatResp)
+ 	return usage, nil
+ }
+@@ -502,25 +529,10 @@ func geminiResponseToChatCompletions(
+ 	rawData []byte,
+ 	usageOverride *ClaudeUsage,
+ ) (*apicompat.ChatCompletionsResponse, *ClaudeUsage, error) {
+-	claudeRespMap, usage := convertGeminiToClaudeMessage(geminiResp, originalModel, rawData, true)
+-	if usageOverride != nil && (usageOverride.InputTokens > 0 || usageOverride.OutputTokens > 0 || usageOverride.CacheReadInputTokens > 0) {
+-		usage = usageOverride
+-		if usageMap, ok := claudeRespMap["usage"].(map[string]any); ok {
+-			usageMap["input_tokens"] = usage.InputTokens
+-			usageMap["output_tokens"] = usage.OutputTokens
+-			usageMap["cache_read_input_tokens"] = usage.CacheReadInputTokens
+-		}
+-	}
+-
+-	claudeBytes, err := json.Marshal(claudeRespMap)
++	responsesResp, usage, err := geminiResponseToResponses(geminiResp, originalModel, rawData, usageOverride)
+ 	if err != nil {
+ 		return nil, nil, err
+ 	}
+-	var anthropicResp apicompat.AnthropicResponse
+-	if err := json.Unmarshal(claudeBytes, &anthropicResp); err != nil {
+-		return nil, nil, err
+-	}
+-	responsesResp := apicompat.AnthropicToResponsesResponse(&anthropicResp)
+ 	return apicompat.ResponsesToChatCompletions(responsesResp, originalModel), usage, nil
+ }
+ 
+@@ -531,6 +543,25 @@ func (s *GeminiMessagesCompatService) handleChatCompletionsStreamingResponseFrom
+ 	originalModel string,
+ 	isOAuth bool,
+ 	includeUsage bool,
++) (*geminiStreamResult, error) {
++	ctx := context.Background()
++	if c != nil && c.Request != nil {
++		ctx = c.Request.Context()
++	}
++	return s.handleOpenAIStreamingResponseFromGemini(ctx, c, resp, startTime, originalModel, isOAuth, geminiOpenAIForwardOptions{
++		protocol:     geminiOpenAIProtocolChatCompletions,
++		includeUsage: includeUsage,
++	})
++}
++
++func (s *GeminiMessagesCompatService) handleOpenAIStreamingResponseFromGemini(
++	ctx context.Context,
++	c *gin.Context,
++	resp *http.Response,
++	startTime time.Time,
++	originalModel string,
++	isOAuth bool,
++	opts geminiOpenAIForwardOptions,
+ ) (*geminiStreamResult, error) {
+ 	if s.responseHeaderFilter != nil {
+ 		responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
+@@ -548,15 +579,23 @@ func (s *GeminiMessagesCompatService) handleChatCompletionsStreamingResponseFrom
+ 
+ 	anthState := apicompat.NewAnthropicEventToResponsesState()
+ 	anthState.Model = originalModel
+-	ccState := apicompat.NewResponsesEventToChatState()
+-	ccState.Model = originalModel
+-	ccState.IncludeUsage = includeUsage
++	var ccState *apicompat.ResponsesEventToChatState
++	var clientToolRestorer *apicompat.ResponsesClientToolStreamRestorer
++	if opts.protocol == geminiOpenAIProtocolChatCompletions {
++		ccState = apicompat.NewResponsesEventToChatState()
++		ccState.Model = originalModel
++		ccState.IncludeUsage = opts.includeUsage
++	} else {
++		clientToolRestorer = apicompat.NewResponsesClientToolStreamRestorer(opts.clientToolMapping)
++	}
+ 
+ 	var usage ClaudeUsage
+ 	var firstTokenMs *int
+ 	firstChunk := true
+ 	finishReason := ""
+ 	clientDisconnect := false
++	var finalResponse *apicompat.ResponsesResponse
++	stateSaved := false
+ 	streamResult := func() *geminiStreamResult {
+ 		return &geminiStreamResult{usage: &usage, firstTokenMs: firstTokenMs, clientDisconnect: clientDisconnect, finished: finishReason != ""}
+ 	}
+@@ -573,9 +612,40 @@ func (s *GeminiMessagesCompatService) handleChatCompletionsStreamingResponseFrom
+ 		return false
+ 	}
+ 
+-	emitAnthropicEvent := func(evt *apicompat.AnthropicStreamEvent) bool {
+-		responsesEvents := apicompat.AnthropicEventToResponsesEvents(evt, anthState)
++	emitResponsesEvents := func(responsesEvents []apicompat.ResponsesStreamEvent) bool {
+ 		for _, resEvt := range responsesEvents {
++			if opts.protocol == geminiOpenAIProtocolResponses {
++				payload, err := json.Marshal(resEvt)
++				if err != nil {
++					continue
++				}
++				payloads, _, err := clientToolRestorer.RestoreEvent(payload)
++				if err != nil {
++					continue
++				}
++				for _, restored := range payloads {
++					eventType := gjson.GetBytes(restored, "type").String()
++					if eventType == "response.completed" || eventType == "response.incomplete" {
++						if respRaw := gjson.GetBytes(restored, "response"); respRaw.Exists() {
++							var parsed apicompat.ResponsesResponse
++							if json.Unmarshal([]byte(respRaw.Raw), &parsed) == nil {
++								finalResponse = &parsed
++							}
++						}
++						// Persist previous_response_id state before flushing the terminal event
++						// so immediate follow-up turns never race ahead of the cache write.
++						if opts.storeResponseState && !stateSaved && finalResponse != nil {
++							s.saveGeminiResponsesState(ctx, c, finalResponse.ID, opts.resolvedInputItems, finalResponse.Output)
++							stateSaved = true
++						}
++					}
++					if _, err := fmt.Fprintf(c.Writer, "event: %s\ndata: %s\n\n", eventType, restored); err != nil {
++						clientDisconnect = true
++						return true
++					}
++				}
++				continue
++			}
+ 			chunks := apicompat.ResponsesEventToChatChunks(&resEvt, ccState)
+ 			for _, chunk := range chunks {
+ 				if disconnected := writeChatChunk(chunk); disconnected {
+@@ -587,6 +657,10 @@ func (s *GeminiMessagesCompatService) handleChatCompletionsStreamingResponseFrom
+ 		return false
+ 	}
+ 
++	emitAnthropicEvent := func(evt *apicompat.AnthropicStreamEvent) bool {
++		return emitResponsesEvents(apicompat.AnthropicEventToResponsesEvents(evt, anthState))
++	}
++
+ 	messageID := generateAnthropicMsgID()
+ 	if emitAnthropicEvent(&apicompat.AnthropicStreamEvent{
+ 		Type: "message_start",
+@@ -613,6 +687,7 @@ func (s *GeminiMessagesCompatService) handleChatCompletionsStreamingResponseFrom
+ 	openToolName := ""
+ 	var toolBoundary geminiToolCallBoundary
+ 	var seenToolJSON geminiTextDelta
++	var grounding geminiGroundingAccumulator
+ 
+ 	closeOpenBlock := func() bool {
+ 		if openBlockIndex < 0 {
+@@ -660,6 +735,7 @@ func (s *GeminiMessagesCompatService) handleChatCompletionsStreamingResponseFrom
+ 						if fr := extractGeminiFinishReason(geminiResp); fr != "" {
+ 							finishReason = fr
+ 						}
++						grounding.Observe(geminiResp)
+ 						if u := extractGeminiUsage(rawBytes); u != nil {
+ 							usage = *u
+ 						}
+@@ -807,6 +883,15 @@ func (s *GeminiMessagesCompatService) handleChatCompletionsStreamingResponseFrom
+ 		}
+ 	}
+ 
++	groundingInfo := grounding.Build()
++	if groundingInfo != nil {
++		if annotations := geminiGroundingToResponsesAnnotations(groundingInfo, seenText.seen.String()); len(annotations) > 0 {
++			if emitResponsesEvents(anthState.AppendTextAnnotations(annotations)) {
++				return streamResult(), nil
++			}
++		}
++	}
++
+ 	if closeOpenBlock() {
+ 		return streamResult(), nil
+ 	}
+@@ -814,6 +899,14 @@ func (s *GeminiMessagesCompatService) handleChatCompletionsStreamingResponseFrom
+ 		return streamResult(), nil
+ 	}
+ 
++	if groundingInfo != nil {
++		for _, wsItem := range geminiGroundingToResponsesWebSearchItems(groundingInfo) {
++			if emitResponsesEvents(anthState.EmitWebSearchCall(wsItem)) {
++				return streamResult(), nil
++			}
++		}
++	}
++
+ 	stopReason := mapGeminiFinishReasonToClaudeStopReason(finishReason)
+ 	if sawToolUse {
+ 		stopReason = "tool_use"
+@@ -838,28 +931,27 @@ func (s *GeminiMessagesCompatService) handleChatCompletionsStreamingResponseFrom
+ 		return streamResult(), nil
+ 	}
+ 
+-	for _, resEvt := range apicompat.FinalizeAnthropicResponsesStream(anthState) {
+-		chunks := apicompat.ResponsesEventToChatChunks(&resEvt, ccState)
+-		for _, chunk := range chunks {
++	if emitResponsesEvents(apicompat.FinalizeAnthropicResponsesStream(anthState)) {
++		return streamResult(), nil
++	}
++	if opts.protocol == geminiOpenAIProtocolChatCompletions {
++		for _, chunk := range apicompat.FinalizeResponsesChatStream(ccState) {
+ 			if disconnected := writeChatChunk(chunk); disconnected {
+ 				return streamResult(), nil
+ 			}
+ 		}
++		_, _ = io.WriteString(c.Writer, "data: [DONE]\n\n")
++		flusher.Flush()
++	} else if opts.storeResponseState && !stateSaved && !clientDisconnect && finalResponse != nil {
++		s.saveGeminiResponsesState(ctx, c, finalResponse.ID, opts.resolvedInputItems, finalResponse.Output)
+ 	}
+-	for _, chunk := range apicompat.FinalizeResponsesChatStream(ccState) {
+-		if disconnected := writeChatChunk(chunk); disconnected {
+-			return streamResult(), nil
+-		}
+-	}
+-
+-	_, _ = io.WriteString(c.Writer, "data: [DONE]\n\n")
+-	flusher.Flush()
+ 
+ 	return streamResult(), nil
+ }
+ 
+-func (s *GeminiMessagesCompatService) writeGeminiChatCompletionsMappedError(
++func (s *GeminiMessagesCompatService) writeGeminiOpenAIMappedError(
+ 	c *gin.Context,
++	protocol geminiOpenAIProtocol,
+ 	account *Account,
+ 	upstreamStatus int,
+ 	upstreamRequestID string,
+@@ -890,7 +982,7 @@ func (s *GeminiMessagesCompatService) writeGeminiChatCompletionsMappedError(
+ 		"upstream_error",
+ 		"Upstream request failed",
+ 	); matched {
+-		return s.writeChatCompletionsError(c, status, errType, errMsg)
++		return s.writeGeminiOpenAIError(c, protocol, status, errType, errMsg)
+ 	}
+ 
+ 	statusCode := http.StatusBadGateway
+@@ -953,7 +1045,7 @@ func (s *GeminiMessagesCompatService) writeGeminiChatCompletionsMappedError(
+ 	if upstreamMsg != "" && errMsg == "Upstream request failed" {
+ 		errMsg = upstreamMsg
+ 	}
+-	return s.writeChatCompletionsError(c, statusCode, errType, errMsg)
++	return s.writeGeminiOpenAIError(c, protocol, statusCode, errType, errMsg)
+ }
+ 
+ func (s *GeminiMessagesCompatService) writeChatCompletionsError(c *gin.Context, status int, errType, message string) error {
+diff --git a/backend/internal/service/gemini_compat_response_format.go b/backend/internal/service/gemini_compat_response_format.go
+index 457067d87..015535a11 100644
+--- a/backend/internal/service/gemini_compat_response_format.go
++++ b/backend/internal/service/gemini_compat_response_format.go
+@@ -27,6 +27,9 @@ func applyGeminiChatResponseFormat(geminiReq []byte, responseFormat json.RawMess
+ 	case "json_object":
+ 	case "json_schema":
+ 		schema = format.Get("json_schema.schema")
++		if !schema.IsObject() {
++			schema = format.Get("schema")
++		}
+ 	default:
+ 		return geminiReq
+ 	}
+diff --git a/backend/internal/service/gemini_grounding.go b/backend/internal/service/gemini_grounding.go
+new file mode 100644
+index 000000000..c28fcfbd9
+--- /dev/null
++++ b/backend/internal/service/gemini_grounding.go
+@@ -0,0 +1,421 @@
++package service
++
++import (
++	"encoding/json"
++	"strings"
++	"unicode/utf8"
++
++	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
++)
++
++type geminiGroundingSource struct {
++	URL   string
++	Title string
++}
++
++type geminiGroundingCitation struct {
++	URL        string
++	Title      string
++	CitedText  string
++	StartIndex int
++	EndIndex   int
++}
++
++type geminiGroundingInfo struct {
++	Queries   []string
++	Sources   []geminiGroundingSource
++	Citations []geminiGroundingCitation
++}
++
++type geminiGroundingAccumulator struct {
++	raw map[string]any
++}
++
++func (a *geminiGroundingAccumulator) Observe(geminiResp map[string]any) {
++	if a == nil {
++		return
++	}
++	gm := extractRawGeminiGroundingMetadata(geminiResp)
++	if len(gm) == 0 {
++		return
++	}
++	a.raw = mergeRawGeminiGroundingMetadata(a.raw, gm)
++}
++
++func (a *geminiGroundingAccumulator) Raw() map[string]any {
++	if a == nil {
++		return nil
++	}
++	return a.raw
++}
++
++func (a *geminiGroundingAccumulator) Build() *geminiGroundingInfo {
++	if a == nil || len(a.raw) == 0 {
++		return nil
++	}
++	return parseGeminiGroundingMetadata(a.raw)
++}
++
++func extractRawGeminiGroundingMetadata(geminiResp map[string]any) map[string]any {
++	if len(geminiResp) == 0 {
++		return nil
++	}
++	candidates, ok := geminiResp["candidates"].([]any)
++	if !ok || len(candidates) == 0 {
++		return nil
++	}
++	cand, ok := candidates[0].(map[string]any)
++	if !ok {
++		return nil
++	}
++	gm, ok := cand["groundingMetadata"].(map[string]any)
++	if !ok || len(gm) == 0 {
++		return nil
++	}
++	return gm
++}
++
++func extractGeminiGroundingMetadata(geminiResp map[string]any) *geminiGroundingInfo {
++	return parseGeminiGroundingMetadata(extractRawGeminiGroundingMetadata(geminiResp))
++}
++
++func mergeRawGeminiGroundingMetadata(dst, src map[string]any) map[string]any {
++	if len(src) == 0 {
++		return dst
++	}
++	if dst == nil {
++		dst = make(map[string]any, len(src))
++	}
++	if srcQueries, ok := src["webSearchQueries"].([]any); ok && len(srcQueries) > 0 {
++		seen := make(map[string]struct{})
++		var merged []any
++		if existing, ok := dst["webSearchQueries"].([]any); ok {
++			for _, item := range existing {
++				if q, ok := item.(string); ok {
++					trimmed := strings.TrimSpace(q)
++					if trimmed != "" {
++						if _, dup := seen[trimmed]; !dup {
++							seen[trimmed] = struct{}{}
++							merged = append(merged, trimmed)
++						}
++					}
++				}
++			}
++		}
++		for _, item := range srcQueries {
++			if q, ok := item.(string); ok {
++				trimmed := strings.TrimSpace(q)
++				if trimmed != "" {
++					if _, dup := seen[trimmed]; !dup {
++						seen[trimmed] = struct{}{}
++						merged = append(merged, trimmed)
++					}
++				}
++			}
++		}
++		if len(merged) > 0 {
++			dst["webSearchQueries"] = merged
++		}
++	}
++	if chunks, ok := src["groundingChunks"].([]any); ok && len(chunks) > 0 {
++		existing, _ := dst["groundingChunks"].([]any)
++		if len(chunks) >= len(existing) {
++			dst["groundingChunks"] = chunks
++		}
++	}
++	if supports, ok := src["groundingSupports"].([]any); ok && len(supports) > 0 {
++		existing, _ := dst["groundingSupports"].([]any)
++		if len(supports) >= len(existing) {
++			dst["groundingSupports"] = supports
++		}
++	}
++	return dst
++}
++
++func attachGeminiGroundingMetadata(response map[string]any, rawGrounding map[string]any) map[string]any {
++	if len(rawGrounding) == 0 {
++		return response
++	}
++	if response == nil {
++		response = map[string]any{}
++	}
++	candidates, ok := response["candidates"].([]any)
++	if !ok || len(candidates) == 0 {
++		candidates = []any{map[string]any{}}
++		response["candidates"] = candidates
++	}
++	cand, ok := candidates[0].(map[string]any)
++	if !ok {
++		cand = map[string]any{}
++		candidates[0] = cand
++	}
++	existing, _ := cand["groundingMetadata"].(map[string]any)
++	cand["groundingMetadata"] = mergeRawGeminiGroundingMetadata(existing, rawGrounding)
++	return response
++}
++
++func parseGeminiGroundingMetadata(gm map[string]any) *geminiGroundingInfo {
++	if len(gm) == 0 {
++		return nil
++	}
++
++	info := &geminiGroundingInfo{}
++
++	// 1. Queries
++	if rawQueries, ok := gm["webSearchQueries"].([]any); ok {
++		seenQueries := make(map[string]struct{}, len(rawQueries))
++		for _, item := range rawQueries {
++			q, _ := item.(string)
++			q = strings.TrimSpace(q)
++			if q == "" {
++				continue
++			}
++			if _, dup := seenQueries[q]; dup {
++				continue
++			}
++			seenQueries[q] = struct{}{}
++			info.Queries = append(info.Queries, q)
++		}
++	}
++
++	// 2. Chunks (keep original index map for groundingSupports references)
++	chunkByIdx := make(map[int]geminiGroundingSource)
++	if rawChunks, ok := gm["groundingChunks"].([]any); ok {
++		seenURLs := make(map[string]struct{}, len(rawChunks))
++		for idx, item := range rawChunks {
++			cm, ok := item.(map[string]any)
++			if !ok {
++				continue
++			}
++			web, ok := cm["web"].(map[string]any)
++			if !ok {
++				continue
++			}
++			uri, _ := web["uri"].(string)
++			uri = strings.TrimSpace(uri)
++			if uri == "" {
++				continue
++			}
++			title, _ := web["title"].(string)
++			title = strings.TrimSpace(title)
++			if title == "" {
++				title = uri
++			}
++			src := geminiGroundingSource{URL: uri, Title: title}
++			chunkByIdx[idx] = src
++			if _, dup := seenURLs[uri]; dup {
++				continue
++			}
++			seenURLs[uri] = struct{}{}
++			info.Sources = append(info.Sources, src)
++		}
++	}
++
++	// 3. Supports -> citations
++	if rawSupports, ok := gm["groundingSupports"].([]any); ok && len(chunkByIdx) > 0 {
++		type citationKey struct {
++			url   string
++			start int
++			end   int
++			text  string
++		}
++		seenCitations := make(map[citationKey]struct{})
++		for _, item := range rawSupports {
++			sm, ok := item.(map[string]any)
++			if !ok {
++				continue
++			}
++			indices, ok := sm["groundingChunkIndices"].([]any)
++			if !ok || len(indices) == 0 {
++				continue
++			}
++			var segText string
++			var startIdx, endIdx int
++			if seg, ok := sm["segment"].(map[string]any); ok {
++				segText, _ = seg["text"].(string)
++				if v, ok := asInt(seg["startIndex"]); ok && v > 0 {
++					startIdx = v
++				}
++				if v, ok := asInt(seg["endIndex"]); ok && v > 0 {
++					endIdx = v
++				}
++			}
++			for _, rawIdx := range indices {
++				chunkIdx, ok := asInt(rawIdx)
++				if !ok {
++					continue
++				}
++				src, exists := chunkByIdx[chunkIdx]
++				if !exists {
++					continue
++				}
++				key := citationKey{url: src.URL, start: startIdx, end: endIdx, text: segText}
++				if _, dup := seenCitations[key]; dup {
++					continue
++				}
++				seenCitations[key] = struct{}{}
++				info.Citations = append(info.Citations, geminiGroundingCitation{
++					URL:        src.URL,
++					Title:      src.Title,
++					CitedText:  segText,
++					StartIndex: startIdx,
++					EndIndex:   endIdx,
++				})
++			}
++		}
++	}
++
++	if len(info.Queries) == 0 && len(info.Sources) == 0 {
++		return nil
++	}
++	return info
++}
++
++func (info *geminiGroundingInfo) effectiveCitations() []geminiGroundingCitation {
++	if info == nil {
++		return nil
++	}
++	if len(info.Citations) > 0 {
++		return info.Citations
++	}
++	if len(info.Sources) == 0 {
++		return nil
++	}
++	out := make([]geminiGroundingCitation, 0, len(info.Sources))
++	for _, src := range info.Sources {
++		out = append(out, geminiGroundingCitation{
++			URL:   src.URL,
++			Title: src.Title,
++		})
++	}
++	return out
++}
++
++func geminiGroundingToAnthropicBlocks(info *geminiGroundingInfo) []map[string]any {
++	if info == nil || (len(info.Queries) == 0 && len(info.Sources) == 0) {
++		return nil
++	}
++	results := make([]map[string]any, 0, len(info.Sources))
++	for _, src := range info.Sources {
++		results = append(results, map[string]any{
++			"type":  "web_search_result",
++			"url":   src.URL,
++			"title": src.Title,
++		})
++	}
++
++	queries := info.Queries
++	if len(queries) == 0 {
++		queries = []string{""}
++	}
++
++	blocks := make([]map[string]any, 0, len(queries)*2)
++	for i, q := range queries {
++		toolUseID := "srvtoolu_" + randomHex(8)
++		blocks = append(blocks, map[string]any{
++			"type":  "server_tool_use",
++			"id":    toolUseID,
++			"name":  "web_search",
++			"input": map[string]any{"query": q},
++		})
++		blockResults := []map[string]any{}
++		if i == 0 {
++			blockResults = results
++		}
++		blocks = append(blocks, map[string]any{
++			"type":        "web_search_tool_result",
++			"tool_use_id": toolUseID,
++			"content":     blockResults,
++		})
++	}
++	return blocks
++}
++
++func geminiGroundingToAnthropicCitations(info *geminiGroundingInfo) []map[string]any {
++	citations := info.effectiveCitations()
++	if len(citations) == 0 {
++		return nil
++	}
++	out := make([]map[string]any, 0, len(citations))
++	for _, c := range citations {
++		item := map[string]any{
++			"type":       "web_search_result_location",
++			"url":        c.URL,
++			"title":      c.Title,
++			"cited_text": c.CitedText,
++		}
++		out = append(out, item)
++	}
++	return out
++}
++
++type geminiResponsesWebSearchSource struct {
++	Type  string `json:"type"`
++	URL   string `json:"url"`
++	Title string `json:"title,omitempty"`
++}
++
++func geminiGroundingToResponsesWebSearchItems(info *geminiGroundingInfo) []apicompat.ResponsesOutput {
++	if info == nil || (len(info.Queries) == 0 && len(info.Sources) == 0) {
++		return nil
++	}
++	action := &apicompat.WebSearchAction{
++		Type: "search",
++	}
++	if len(info.Queries) > 0 {
++		action.Query = info.Queries[0]
++		action.Queries = append([]string(nil), info.Queries...)
++	}
++	if len(info.Sources) > 0 {
++		sources := make([]geminiResponsesWebSearchSource, 0, len(info.Sources))
++		for _, src := range info.Sources {
++			sources = append(sources, geminiResponsesWebSearchSource{
++				Type:  "url",
++				URL:   src.URL,
++				Title: src.Title,
++			})
++		}
++		if rawSources, err := json.Marshal(sources); err == nil {
++			action.Sources = rawSources
++		}
++	}
++	return []apicompat.ResponsesOutput{{
++		Type:   "web_search_call",
++		ID:     "ws_" + randomHex(8),
++		Status: "completed",
++		Action: action,
++	}}
++}
++
++func geminiGroundingToResponsesAnnotations(info *geminiGroundingInfo, fullText string) []apicompat.ResponsesAnnotation {
++	citations := info.effectiveCitations()
++	if len(citations) == 0 {
++		return nil
++	}
++	out := make([]apicompat.ResponsesAnnotation, 0, len(citations))
++	for _, c := range citations {
++		startIdx := geminiByteOffsetToRuneOffset(fullText, c.StartIndex)
++		endIdx := geminiByteOffsetToRuneOffset(fullText, c.EndIndex)
++		if endIdx < startIdx {
++			endIdx = startIdx
++		}
++		out = append(out, apicompat.ResponsesAnnotation{
++			Type:       "url_citation",
++			URL:        c.URL,
++			Title:      c.Title,
++			StartIndex: startIdx,
++			EndIndex:   endIdx,
++		})
++	}
++	return out
++}
++
++func geminiByteOffsetToRuneOffset(text string, byteOffset int) int {
++	if byteOffset <= 0 || text == "" {
++		return 0
++	}
++	if byteOffset >= len(text) {
++		return utf8.RuneCountInString(text)
++	}
++	return utf8.RuneCountInString(text[:byteOffset])
++}
+diff --git a/backend/internal/service/gemini_messages_compat_service.go b/backend/internal/service/gemini_messages_compat_service.go
+index 8e096f16f..cc82d0d8b 100644
+--- a/backend/internal/service/gemini_messages_compat_service.go
++++ b/backend/internal/service/gemini_messages_compat_service.go
+@@ -81,6 +81,7 @@ type GeminiMessagesCompatService struct {
+ 	antigravityGatewayService *AntigravityGatewayService
+ 	cfg                       *config.Config
+ 	responseHeaderFilter      *responseheaders.CompiledHeaderFilter
++	localResponsesState       geminiResponsesLocalStateStore
+ }
+ 
+ func (s *GeminiMessagesCompatService) readUpstreamErrorBody(resp *http.Response) []byte {
+@@ -2296,6 +2297,7 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
+ 	openToolName := ""
+ 	var toolBoundary geminiToolCallBoundary
+ 	var seenToolJSON geminiTextDelta
++	var grounding geminiGroundingAccumulator
+ 
+ 	reader := newBoundedSSELineReader(resp.Body, s.cfg)
+ 	for {
+@@ -2346,6 +2348,7 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
+ 		if fr := extractGeminiFinishReason(geminiResp); fr != "" {
+ 			finishReason = fr
+ 		}
++		grounding.Observe(geminiResp)
+ 
+ 		parts := extractGeminiParts(geminiResp)
+ 		for _, part := range parts {
+@@ -2532,6 +2535,20 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
+ 		}
+ 	}
+ 
++	groundingInfo := grounding.Build()
++	if groundingInfo != nil && openBlockType == "text" && openBlockIndex >= 0 {
++		for _, citation := range geminiGroundingToAnthropicCitations(groundingInfo) {
++			writeSSE(c.Writer, "content_block_delta", map[string]any{
++				"type":  "content_block_delta",
++				"index": openBlockIndex,
++				"delta": map[string]any{
++					"type":     "citations_delta",
++					"citation": citation,
++				},
++			})
++		}
++	}
++
+ 	if openBlockIndex >= 0 {
+ 		writeSSE(c.Writer, "content_block_stop", map[string]any{
+ 			"type":  "content_block_stop",
+@@ -2544,6 +2561,21 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
+ 			"index": openToolIndex,
+ 		})
+ 	}
++	if groundingInfo != nil {
++		for _, block := range geminiGroundingToAnthropicBlocks(groundingInfo) {
++			idx := nextBlockIndex
++			nextBlockIndex++
++			writeSSE(c.Writer, "content_block_start", map[string]any{
++				"type":          "content_block_start",
++				"index":         idx,
++				"content_block": block,
++			})
++			writeSSE(c.Writer, "content_block_stop", map[string]any{
++				"type":  "content_block_stop",
++				"index": idx,
++			})
++		}
++	}
+ 
+ 	stopReason := mapGeminiFinishReasonToClaudeStopReason(finishReason)
+ 	if sawToolUse {
+@@ -2553,9 +2585,12 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
+ 	usageObj := map[string]any{
+ 		"output_tokens": usage.OutputTokens,
+ 	}
+-	if usage.InputTokens > 0 {
++	if usage.InputTokens > 0 || usage.CacheReadInputTokens > 0 {
+ 		usageObj["input_tokens"] = usage.InputTokens
+ 	}
++	if usage.CacheReadInputTokens > 0 {
++		usageObj["cache_read_input_tokens"] = usage.CacheReadInputTokens
++	}
+ 	writeSSE(c.Writer, "message_delta", map[string]any{
+ 		"type": "message_delta",
+ 		"delta": map[string]any{
+@@ -2651,6 +2686,7 @@ func collectGeminiSSEObserved(cfg *config.Config, body io.Reader, isOAuth bool,
+ 	var last map[string]any
+ 	var lastWithParts map[string]any
+ 	var collectedTextParts []string // Collect all text parts for aggregation
++	var grounding geminiGroundingAccumulator
+ 	usage := &ClaudeUsage{}
+ 	stats := geminiSSECollectStats{fallback: &geminiSSEFallbackBody{}}
+ 
+@@ -2667,7 +2703,7 @@ func collectGeminiSSEObserved(cfg *config.Config, body io.Reader, isOAuth bool,
+ 				switch payload {
+ 				case "", "[DONE]":
+ 					if payload == "[DONE]" {
+-						return mergeCollectedTextParts(pickGeminiCollectResult(last, lastWithParts), collectedTextParts), usage, stats, nil
++						return attachGeminiGroundingMetadata(mergeCollectedTextParts(pickGeminiCollectResult(last, lastWithParts), collectedTextParts), grounding.Raw()), usage, stats, nil
+ 					}
+ 				default:
+ 					var parsed map[string]any
+@@ -2690,6 +2726,7 @@ func collectGeminiSSEObserved(cfg *config.Config, body io.Reader, isOAuth bool,
+ 					}
+ 					if parsed != nil {
+ 						last = parsed
++						grounding.Observe(parsed)
+ 						if u := extractGeminiUsage(rawBytes); u != nil {
+ 							usage = u
+ 						}
+@@ -2715,7 +2752,7 @@ func collectGeminiSSEObserved(cfg *config.Config, body io.Reader, isOAuth bool,
+ 		}
+ 	}
+ 
+-	return mergeCollectedTextParts(pickGeminiCollectResult(last, lastWithParts), collectedTextParts), usage, stats, nil
++	return attachGeminiGroundingMetadata(mergeCollectedTextParts(pickGeminiCollectResult(last, lastWithParts), collectedTextParts), grounding.Raw()), usage, stats, nil
+ }
+ 
+ func pickGeminiCollectResult(last map[string]any, lastWithParts map[string]any) map[string]any {
+@@ -3134,11 +3171,43 @@ func convertGeminiToClaudeMessage(geminiResp map[string]any, originalModel strin
+ 		}
+ 	}
+ 
++	if groundingInfo := extractGeminiGroundingMetadata(geminiResp); groundingInfo != nil {
++		if citations := geminiGroundingToAnthropicCitations(groundingInfo); len(citations) > 0 {
++			for _, block := range contentBlocks {
++				bm, ok := block.(map[string]any)
++				if !ok || bm["type"] != "text" {
++					continue
++				}
++				if text, _ := bm["text"].(string); strings.HasPrefix(text, "![image](data:") {
++					continue
++				}
++				bm["citations"] = citations
++				break
++			}
++		}
++		if searchBlocks := geminiGroundingToAnthropicBlocks(groundingInfo); len(searchBlocks) > 0 {
++			prefixed := make([]any, 0, len(searchBlocks)+len(contentBlocks))
++			for _, sb := range searchBlocks {
++				prefixed = append(prefixed, sb)
++			}
++			prefixed = append(prefixed, contentBlocks...)
++			contentBlocks = prefixed
++		}
++	}
++
+ 	stopReason := mapGeminiFinishReasonToClaudeStopReason(extractGeminiFinishReason(geminiResp))
+ 	if sawToolUse {
+ 		stopReason = "tool_use"
+ 	}
+ 
++	usageMap := map[string]any{
++		"input_tokens":  usage.InputTokens,
++		"output_tokens": usage.OutputTokens,
++	}
++	if usage.CacheReadInputTokens > 0 {
++		usageMap["cache_read_input_tokens"] = usage.CacheReadInputTokens
++	}
++
+ 	resp := map[string]any{
+ 		"id":            generateAnthropicMsgID(),
+ 		"type":          "message",
+@@ -3147,10 +3216,7 @@ func convertGeminiToClaudeMessage(geminiResp map[string]any, originalModel strin
+ 		"content":       contentBlocks,
+ 		"stop_reason":   stopReason,
+ 		"stop_sequence": nil,
+-		"usage": map[string]any{
+-			"input_tokens":  usage.InputTokens,
+-			"output_tokens": usage.OutputTokens,
+-		},
++		"usage":         usageMap,
+ 	}
+ 
+ 	return resp, usage
+@@ -3748,8 +3814,29 @@ func convertClaudeMessagesToGeminiContents(messages any, toolUseIDToName map[str
+ 					}
+ 					text := extractClaudeContentText(bm["content"])
+ 					media := extractClaudeToolResultMediaParts(bm["content"])
+-					if text == "" && len(media) > 0 && !multimodalToolResults {
+-						text = "[image attached below]"
++					var inlineResponseParts []any
++					var trailingMediaParts []any
++					hasNonImageTrailing := false
++					for _, mediaPart := range media {
++						// Google /v1beta functionResponse.parts[] only permits image/*;
++						// non-image documents (e.g. application/pdf) must be sent as sibling
++						// inlineData parts in the user turn so both official /v1beta and
++						// compatible upstreams accept them without 400 Unsupported MIME type.
++						if multimodalToolResults && isGeminiFunctionResponseInlineMediaPart(mediaPart) {
++							inlineResponseParts = append(inlineResponseParts, mediaPart)
++						} else {
++							trailingMediaParts = append(trailingMediaParts, mediaPart)
++							if !isGeminiFunctionResponseInlineMediaPart(mediaPart) {
++								hasNonImageTrailing = true
++							}
++						}
++					}
++					if text == "" && len(trailingMediaParts) > 0 {
++						if hasNonImageTrailing {
++							text = "[document attached below]"
++						} else {
++							text = "[image attached below]"
++						}
+ 					}
+ 					result := map[string]any{"content": text}
+ 					if isError, _ := bm["is_error"].(bool); isError {
+@@ -3759,11 +3846,10 @@ func convertClaudeMessagesToGeminiContents(messages any, toolUseIDToName map[str
+ 						"name":     name,
+ 						"response": result,
+ 					}
+-					if multimodalToolResults && len(media) > 0 {
+-						response["parts"] = media
+-					} else {
+-						toolImageParts = append(toolImageParts, media...)
++					if len(inlineResponseParts) > 0 {
++						response["parts"] = inlineResponseParts
+ 					}
++					toolImageParts = append(toolImageParts, trailingMediaParts...)
+ 					resultPositions = append(resultPositions, len(parts))
+ 					resultIDs = append(resultIDs, toolUseID)
+ 					parts = append(parts, map[string]any{"functionResponse": response})
+@@ -3855,10 +3941,22 @@ func extractClaudeContentText(v any) string {
+ 			if !ok {
+ 				continue
+ 			}
+-			if pm["type"] == "text" {
++			switch pm["type"] {
++			case "text":
+ 				if text, ok := pm["text"].(string); ok {
+ 					_, _ = sb.WriteString(text)
+ 				}
++			case "document":
++				if source, ok := pm["source"].(map[string]any); ok {
++					if sourceType, _ := source["type"].(string); sourceType == "text" {
++						if data, ok := source["data"].(string); ok && data != "" {
++							if sb.Len() > 0 {
++								_, _ = sb.WriteString("\n")
++							}
++							_, _ = sb.WriteString(data)
++						}
++					}
++				}
+ 			}
+ 		}
+ 		return sb.String()
+@@ -3965,6 +4063,22 @@ func claudeDocumentToGeminiPart(block map[string]any) map[string]any {
+ 	}
+ }
+ 
++// isGeminiFunctionResponseInlineMediaPart 报告 media part 是否适合放入 functionResponse.parts[]。
++// Google 官方 /v1beta 的 functionResponse.parts[] 仅支持 image/*；application/pdf 等非图片文档
++// 放进去会被官方报 400 Unsupported MIME type，必须作为 user turn 同级 inlineData part 传递。
++func isGeminiFunctionResponseInlineMediaPart(part any) bool {
++	pm, ok := part.(map[string]any)
++	if !ok {
++		return false
++	}
++	inlineData, ok := pm["inlineData"].(map[string]any)
++	if !ok {
++		return false
++	}
++	mimeType, _ := inlineData["mimeType"].(string)
++	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(mimeType)), "image/")
++}
++
+ // extractClaudeToolResultMediaParts 取出 tool_result 里的图片与 base64 文档，按出现顺序。
+ func extractClaudeToolResultMediaParts(v any) []any {
+ 	arr, ok := v.([]any)
+diff --git a/backend/internal/service/gemini_messages_history_test.go b/backend/internal/service/gemini_messages_history_test.go
+index 3f3aec6da..bbe39a35a 100644
+--- a/backend/internal/service/gemini_messages_history_test.go
++++ b/backend/internal/service/gemini_messages_history_test.go
+@@ -87,13 +87,15 @@ func TestConvertClaudeMessagesToGeminiContents_ReplaysCapturedHistory(t *testing
+ 			},
+ 		},
+ 		{
+-			name: "a PDF result keeps its text and travels in functionResponse.parts",
++			name: "a PDF result keeps its text and travels as a sibling inlineData part (not inside functionResponse.parts)",
+ 			check: func(t *testing.T) {
+-				pdf := contents[4].Get("parts.1.functionResponse")
++				pdfTurn := contents[4].Get("parts").Array()
++				require.Len(t, pdfTurn, 3)
++				pdf := pdfTurn[1].Get("functionResponse")
+ 				require.Equal(t, "PDF file read: /work/probe.pdf (589 bytes)", pdf.Get("response.content").String())
+-				require.Equal(t, "application/pdf", pdf.Get("parts.0.inlineData.mimeType").String())
+-				require.Equal(t, "JVBERi0xLjQK", pdf.Get("parts.0.inlineData.data").String())
+-				require.Len(t, contents[4].Get("parts").Array(), 2, "no trailing media part on multimodal models")
++				require.False(t, pdf.Get("parts").Exists(), "application/pdf must not be placed inside functionResponse.parts on /v1beta")
++				require.Equal(t, "application/pdf", pdfTurn[2].Get("inlineData.mimeType").String())
++				require.Equal(t, "JVBERi0xLjQK", pdfTurn[2].Get("inlineData.data").String())
+ 			},
+ 		},
+ 		{
+diff --git a/backend/internal/service/gemini_responses_compat_service.go b/backend/internal/service/gemini_responses_compat_service.go
+new file mode 100644
+index 000000000..d8ea872b8
+--- /dev/null
++++ b/backend/internal/service/gemini_responses_compat_service.go
+@@ -0,0 +1,223 @@
++package service
++
++import (
++	"context"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"net/http"
++	"strings"
++	"time"
++
++	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
++	"github.com/gin-gonic/gin"
++)
++
++type geminiOpenAIProtocol int
++
++const (
++	geminiOpenAIProtocolChatCompletions geminiOpenAIProtocol = iota
++	geminiOpenAIProtocolResponses
++)
++
++type geminiOpenAIForwardOptions struct {
++	protocol           geminiOpenAIProtocol
++	responseFormat     json.RawMessage
++	includeUsage       bool
++	clientToolMapping  apicompat.ResponsesClientToolMapping
++	storeResponseState bool
++	resolvedInputItems []json.RawMessage
++}
++
++// ForwardAsResponses serves OpenAI Responses API clients through Gemini native
++// accounts (/v1beta generateContent / streamGenerateContent, Code Assist OAuth,
++// or Vertex AI). When store is enabled (default true), it caches conversation
++// state by response ID so subsequent turns with previous_response_id replay
++// history against stateless Gemini upstreams.
++func (s *GeminiMessagesCompatService) ForwardAsResponses(
++	ctx context.Context,
++	c *gin.Context,
++	account *Account,
++	body []byte,
++) (*ForwardResult, error) {
++	startTime := time.Now()
++
++	normalizedBody, normalized, err := normalizeOpenAIResponsesLegacyIngressWithConfig(s.cfg, body)
++	if err != nil {
++		return nil, s.writeGeminiResponsesError(c, http.StatusBadRequest, "invalid_request_error", "", "", err.Error())
++	}
++	if normalized {
++		body = normalizedBody
++	}
++
++	resolvedBody, resolvedInputItems, shouldStore, prevID, err := s.resolveGeminiResponsesPreviousHistory(ctx, c, body)
++	if err != nil {
++		if errors.Is(err, ErrGeminiResponsesStateNotFound) {
++			return nil, s.writeGeminiResponsesError(
++				c,
++				http.StatusBadRequest,
++				"invalid_request_error",
++				"previous_response_not_found",
++				"previous_response_id",
++				fmt.Sprintf("Previous response with id %q not found.", prevID),
++			)
++		}
++		if prevID != "" {
++			return nil, s.writeGeminiResponsesError(c, http.StatusServiceUnavailable, "api_error", "server_error", "", "Failed to load previous response state")
++		}
++		return nil, s.writeGeminiResponsesError(c, http.StatusBadRequest, "invalid_request_error", "", "", err.Error())
++	}
++
++	adaptedBody, clientToolMapping, err := adaptResponsesClientToolsForAnthropic(resolvedBody)
++	if err != nil {
++		return nil, s.writeGeminiResponsesError(c, http.StatusBadRequest, "invalid_request_error", "", "", err.Error())
++	}
++
++	var responsesReq apicompat.ResponsesRequest
++	if err := json.Unmarshal(adaptedBody, &responsesReq); err != nil {
++		return nil, s.writeGeminiResponsesError(c, http.StatusBadRequest, "invalid_request_error", "", "", "Failed to parse request body")
++	}
++	if strings.TrimSpace(responsesReq.Model) == "" {
++		return nil, s.writeGeminiResponsesError(c, http.StatusBadRequest, "invalid_request_error", "", "model", "model is required")
++	}
++
++	originalModel := responsesReq.Model
++	clientStream := responsesReq.Stream
++
++	anthropicReq, err := apicompat.ResponsesToAnthropicRequest(&responsesReq)
++	if err != nil {
++		return nil, s.writeGeminiResponsesError(c, http.StatusBadRequest, "invalid_request_error", "", "", err.Error())
++	}
++	anthropicReq.Stream = clientStream
++
++	claudeBody, err := json.Marshal(anthropicReq)
++	if err != nil {
++		return nil, fmt.Errorf("marshal responses compat request: %w", err)
++	}
++
++	var responseFormat json.RawMessage
++	if responsesReq.Text != nil && len(responsesReq.Text.Format) > 0 {
++		responseFormat = responsesReq.Text.Format
++	}
++
++	return s.forwardClaudeBodyAsOpenAI(ctx, c, account, claudeBody, originalModel, clientStream, startTime, geminiOpenAIForwardOptions{
++		protocol:           geminiOpenAIProtocolResponses,
++		responseFormat:     responseFormat,
++		clientToolMapping:  clientToolMapping,
++		storeResponseState: shouldStore,
++		resolvedInputItems: resolvedInputItems,
++	})
++}
++
++func geminiResponseToResponses(
++	geminiResp map[string]any,
++	originalModel string,
++	rawData []byte,
++	usageOverride *ClaudeUsage,
++) (*apicompat.ResponsesResponse, *ClaudeUsage, error) {
++	claudeRespMap, usage := convertGeminiToClaudeMessage(geminiResp, originalModel, rawData, true)
++	if usageOverride != nil && (usageOverride.InputTokens > 0 || usageOverride.OutputTokens > 0 || usageOverride.CacheReadInputTokens > 0) {
++		usage = usageOverride
++		if usageMap, ok := claudeRespMap["usage"].(map[string]any); ok {
++			usageMap["input_tokens"] = usage.InputTokens
++			usageMap["output_tokens"] = usage.OutputTokens
++			if usage.CacheReadInputTokens > 0 {
++				usageMap["cache_read_input_tokens"] = usage.CacheReadInputTokens
++			}
++		}
++	}
++
++	claudeBytes, err := json.Marshal(claudeRespMap)
++	if err != nil {
++		return nil, nil, err
++	}
++	var anthropicResp apicompat.AnthropicResponse
++	if err := json.Unmarshal(claudeBytes, &anthropicResp); err != nil {
++		return nil, nil, err
++	}
++	responsesResp := apicompat.AnthropicToResponsesResponse(&anthropicResp)
++
++	if groundingInfo := extractGeminiGroundingMetadata(geminiResp); groundingInfo != nil {
++		var fullText strings.Builder
++		for _, item := range responsesResp.Output {
++			if item.Type != "message" {
++				continue
++			}
++			for _, part := range item.Content {
++				if part.Type == "output_text" && !strings.HasPrefix(part.Text, "![image](data:") {
++					_, _ = fullText.WriteString(part.Text)
++				}
++			}
++		}
++		if annotations := geminiGroundingToResponsesAnnotations(groundingInfo, fullText.String()); len(annotations) > 0 {
++			attached := false
++			for i := range responsesResp.Output {
++				if responsesResp.Output[i].Type != "message" {
++					continue
++				}
++				for j := range responsesResp.Output[i].Content {
++					part := &responsesResp.Output[i].Content[j]
++					if part.Type == "output_text" && !strings.HasPrefix(part.Text, "![image](data:") {
++						part.Annotations = annotations
++						attached = true
++						break
++					}
++				}
++				if attached {
++					break
++				}
++			}
++		}
++		if wsItems := geminiGroundingToResponsesWebSearchItems(groundingInfo); len(wsItems) > 0 {
++			responsesResp.Output = append(wsItems, responsesResp.Output...)
++		}
++	}
++
++	return responsesResp, usage, nil
++}
++
++func (s *GeminiMessagesCompatService) writeGeminiResponsesJSON(
++	ctx context.Context,
++	c *gin.Context,
++	responsesResp *apicompat.ResponsesResponse,
++	opts geminiOpenAIForwardOptions,
++) error {
++	respBytes, err := json.Marshal(responsesResp)
++	if err != nil {
++		return s.writeGeminiResponsesError(c, http.StatusBadGateway, "upstream_error", "upstream_error", "", "Failed to marshal response")
++	}
++	if restored, changed, restoreErr := apicompat.RestoreResponsesClientToolPayload(respBytes, opts.clientToolMapping); restoreErr == nil && changed {
++		respBytes = restored
++		if opts.storeResponseState {
++			var restoredResp apicompat.ResponsesResponse
++			if json.Unmarshal(respBytes, &restoredResp) == nil {
++				responsesResp = &restoredResp
++			}
++		}
++	}
++	if opts.storeResponseState && responsesResp != nil {
++		s.saveGeminiResponsesState(ctx, c, responsesResp.ID, opts.resolvedInputItems, responsesResp.Output)
++	}
++	c.Data(http.StatusOK, "application/json", respBytes)
++	return nil
++}
++
++func (s *GeminiMessagesCompatService) writeGeminiResponsesError(c *gin.Context, status int, errType, code, param, message string) error {
++	MarkResponseCommitted(c)
++	errBody := gin.H{
++		"type":    errType,
++		"message": message,
++	}
++	if code != "" {
++		errBody["code"] = code
++	} else if errType != "" {
++		errBody["code"] = errType
++	}
++	if param != "" {
++		errBody["param"] = param
++	}
++	c.JSON(status, gin.H{
++		"error": errBody,
++	})
++	return fmt.Errorf("%s", message)
++}
+diff --git a/backend/internal/service/gemini_responses_state.go b/backend/internal/service/gemini_responses_state.go
+new file mode 100644
+index 000000000..13e9477ae
+--- /dev/null
++++ b/backend/internal/service/gemini_responses_state.go
+@@ -0,0 +1,416 @@
++package service
++
++import (
++	"bytes"
++	"context"
++	"encoding/json"
++	"errors"
++	"strings"
++	"sync"
++	"time"
++
++	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
++	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
++	"github.com/gin-gonic/gin"
++	"github.com/tidwall/gjson"
++	"github.com/tidwall/sjson"
++	"go.uber.org/zap"
++)
++
++const (
++	geminiResponsesStateDefaultTTL      = 24 * time.Hour
++	geminiResponsesStateWriteTimeout    = 5 * time.Second
++	geminiResponsesStateMaxPayloadBytes = 4 * 1024 * 1024 // 4 MiB
++	geminiResponsesStateMaxIDBytes      = 256
++	geminiResponsesLocalCacheMaxEntries = 256
++)
++
++// ErrGeminiResponsesStateNotFound indicates no stored Responses state exists for
++// the given previous_response_id (or it belongs to another tenant).
++var ErrGeminiResponsesStateNotFound = errors.New("gemini responses state not found")
++
++// GeminiResponsesStateCache is an optional GatewayCache capability backed by Redis
++// in production. It persists conversation state across stateless Gemini /v1beta
++// turns so /v1/responses requests with previous_response_id can replay history.
++type GeminiResponsesStateCache interface {
++	SetGeminiResponsesState(ctx context.Context, responseID string, payload []byte, ttl time.Duration) error
++	GetGeminiResponsesState(ctx context.Context, responseID string) ([]byte, error)
++}
++
++type geminiResponsesStoredState struct {
++	UserID   int64             `json:"user_id,omitempty"`
++	APIKeyID int64             `json:"api_key_id,omitempty"`
++	Items    []json.RawMessage `json:"items"`
++}
++
++type geminiResponsesLocalStateEntry struct {
++	payload   []byte
++	expiresAt time.Time
++}
++
++type geminiResponsesLocalStateStore struct {
++	mu      sync.Mutex
++	entries map[string]geminiResponsesLocalStateEntry
++}
++
++func (s *geminiResponsesLocalStateStore) Set(responseID string, payload []byte, ttl time.Duration) {
++	if s == nil || responseID == "" || len(payload) == 0 {
++		return
++	}
++	if ttl <= 0 {
++		ttl = geminiResponsesStateDefaultTTL
++	}
++	now := time.Now()
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	if s.entries == nil {
++		s.entries = make(map[string]geminiResponsesLocalStateEntry)
++	}
++	if len(s.entries) >= geminiResponsesLocalCacheMaxEntries {
++		// Evict expired entries first, then oldest entry if still full.
++		var oldestKey string
++		var oldestExp time.Time
++		for k, entry := range s.entries {
++			if !now.Before(entry.expiresAt) {
++				delete(s.entries, k)
++				continue
++			}
++			if oldestKey == "" || entry.expiresAt.Before(oldestExp) {
++				oldestKey = k
++				oldestExp = entry.expiresAt
++			}
++		}
++		if len(s.entries) >= geminiResponsesLocalCacheMaxEntries && oldestKey != "" {
++			delete(s.entries, oldestKey)
++		}
++	}
++	s.entries[responseID] = geminiResponsesLocalStateEntry{
++		payload:   append([]byte(nil), payload...),
++		expiresAt: now.Add(ttl),
++	}
++}
++
++func (s *geminiResponsesLocalStateStore) Get(responseID string) ([]byte, bool) {
++	if s == nil || responseID == "" {
++		return nil, false
++	}
++	now := time.Now()
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	entry, ok := s.entries[responseID]
++	if !ok {
++		return nil, false
++	}
++	if !now.Before(entry.expiresAt) {
++		delete(s.entries, responseID)
++		return nil, false
++	}
++	return append([]byte(nil), entry.payload...), true
++}
++
++func geminiResponsesOwnerFromContext(c *gin.Context) openAIHTTPResponseOwner {
++	if c == nil {
++		return openAIHTTPResponseOwner{}
++	}
++	if raw, ok := c.Get(openAIHTTPResponseOwnerContextKey); ok {
++		if owner, ok := raw.(openAIHTTPResponseOwner); ok && (owner.userID > 0 || owner.apiKeyID > 0) {
++			return owner
++		}
++	}
++	if raw, ok := c.Get("api_key"); ok {
++		if key, ok := raw.(*APIKey); ok && key != nil {
++			return openAIHTTPResponseOwner{userID: key.UserID, apiKeyID: key.ID}
++		}
++	}
++	return openAIHTTPResponseOwner{}
++}
++
++func geminiResponsesOwnerAuthorized(stored geminiResponsesStoredState, caller openAIHTTPResponseOwner) bool {
++	if stored.UserID > 0 {
++		return caller.userID == stored.UserID
++	}
++	if stored.APIKeyID > 0 {
++		return caller.apiKeyID == stored.APIKeyID
++	}
++	return true
++}
++
++func (s *GeminiMessagesCompatService) loadGeminiResponsesState(
++	ctx context.Context,
++	c *gin.Context,
++	responseID string,
++) (*geminiResponsesStoredState, error) {
++	responseID = strings.TrimSpace(responseID)
++	if responseID == "" || len(responseID) > geminiResponsesStateMaxIDBytes {
++		return nil, ErrGeminiResponsesStateNotFound
++	}
++
++	var payload []byte
++	if stateCache, ok := s.cache.(GeminiResponsesStateCache); ok && stateCache != nil {
++		var err error
++		payload, err = stateCache.GetGeminiResponsesState(ctx, responseID)
++		if err != nil {
++			if errors.Is(err, ErrGeminiResponsesStateNotFound) {
++				return nil, ErrGeminiResponsesStateNotFound
++			}
++			logger.L().Warn("gemini_responses: failed to read state cache",
++				zap.String("response_id", responseID),
++				zap.Error(err),
++			)
++			return nil, err
++		}
++	} else {
++		var found bool
++		payload, found = s.localResponsesState.Get(responseID)
++		if !found {
++			return nil, ErrGeminiResponsesStateNotFound
++		}
++	}
++
++	if len(payload) == 0 {
++		return nil, ErrGeminiResponsesStateNotFound
++	}
++
++	var stored geminiResponsesStoredState
++	if err := json.Unmarshal(payload, &stored); err != nil {
++		return nil, ErrGeminiResponsesStateNotFound
++	}
++
++	caller := geminiResponsesOwnerFromContext(c)
++	if !geminiResponsesOwnerAuthorized(stored, caller) {
++		return nil, ErrGeminiResponsesStateNotFound
++	}
++	return &stored, nil
++}
++
++func (s *GeminiMessagesCompatService) saveGeminiResponsesState(
++	ctx context.Context,
++	c *gin.Context,
++	responseID string,
++	resolvedInputItems []json.RawMessage,
++	outputs []apicompat.ResponsesOutput,
++) {
++	responseID = strings.TrimSpace(responseID)
++	if responseID == "" || len(responseID) > geminiResponsesStateMaxIDBytes {
++		return
++	}
++
++	outputItems := responsesOutputToInputItems(outputs)
++	combined := make([]json.RawMessage, 0, len(resolvedInputItems)+len(outputItems))
++	combined = append(combined, resolvedInputItems...)
++	combined = append(combined, outputItems...)
++	if len(combined) == 0 {
++		return
++	}
++
++	owner := geminiResponsesOwnerFromContext(c)
++	payload, err := json.Marshal(geminiResponsesStoredState{
++		UserID:   owner.userID,
++		APIKeyID: owner.apiKeyID,
++		Items:    combined,
++	})
++	if err != nil {
++		return
++	}
++	if len(payload) > geminiResponsesStateMaxPayloadBytes {
++		logger.L().Debug("gemini_responses: skipping state cache write because payload exceeds limit",
++			zap.String("response_id", responseID),
++			zap.Int("payload_bytes", len(payload)),
++		)
++		return
++	}
++
++	if stateCache, ok := s.cache.(GeminiResponsesStateCache); ok && stateCache != nil {
++		// Detach from request cancellation so clients closing the connection right
++		// after receiving response.completed do not abort Redis persistence.
++		writeBaseCtx := context.Background()
++		if ctx != nil {
++			writeBaseCtx = context.WithoutCancel(ctx)
++		}
++		writeCtx, cancel := context.WithTimeout(writeBaseCtx, geminiResponsesStateWriteTimeout)
++		defer cancel()
++		if err := stateCache.SetGeminiResponsesState(writeCtx, responseID, payload, geminiResponsesStateDefaultTTL); err != nil {
++			logger.L().Warn("gemini_responses: failed to write state cache",
++				zap.String("response_id", responseID),
++				zap.Error(err),
++			)
++		}
++		return
++	}
++	s.localResponsesState.Set(responseID, payload, geminiResponsesStateDefaultTTL)
++}
++
++func (s *GeminiMessagesCompatService) resolveGeminiResponsesPreviousHistory(
++	ctx context.Context,
++	c *gin.Context,
++	body []byte,
++) (rewrittenBody []byte, resolvedInputItems []json.RawMessage, shouldStore bool, prevID string, err error) {
++	shouldStore = true
++	if storeVal := gjson.GetBytes(body, "store"); storeVal.Exists() && storeVal.Type == gjson.False {
++		shouldStore = false
++	}
++
++	var currentInputRaw json.RawMessage
++	if inputVal := gjson.GetBytes(body, "input"); inputVal.Exists() {
++		currentInputRaw = json.RawMessage(inputVal.Raw)
++	}
++	currentItems, err := normalizeResponsesInputToItems(currentInputRaw)
++	if err != nil {
++		return nil, nil, shouldStore, "", err
++	}
++
++	prevID = strings.TrimSpace(gjson.GetBytes(body, "previous_response_id").String())
++	if prevID == "" {
++		return body, currentItems, shouldStore, "", nil
++	}
++
++	stored, err := s.loadGeminiResponsesState(ctx, c, prevID)
++	if err != nil {
++		return nil, nil, shouldStore, prevID, err
++	}
++
++	combined := make([]json.RawMessage, 0, len(stored.Items)+len(currentItems))
++	combined = append(combined, stored.Items...)
++	combined = append(combined, currentItems...)
++
++	combinedJSON, err := json.Marshal(combined)
++	if err != nil {
++		return nil, nil, shouldStore, prevID, err
++	}
++
++	updated, err := sjson.SetRawBytes(body, "input", combinedJSON)
++	if err != nil {
++		return nil, nil, shouldStore, prevID, err
++	}
++	updated, err = sjson.DeleteBytes(updated, "previous_response_id")
++	if err != nil {
++		return nil, nil, shouldStore, prevID, err
++	}
++
++	return updated, combined, shouldStore, prevID, nil
++}
++
++func normalizeResponsesInputToItems(inputRaw json.RawMessage) ([]json.RawMessage, error) {
++	trimmed := bytes.TrimSpace(inputRaw)
++	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
++		return nil, nil
++	}
++	switch trimmed[0] {
++	case '"':
++		var text string
++		if err := json.Unmarshal(trimmed, &text); err != nil {
++			return nil, err
++		}
++		itemBytes, err := json.Marshal(map[string]any{
++			"type":    "message",
++			"role":    "user",
++			"content": text,
++		})
++		if err != nil {
++			return nil, err
++		}
++		return []json.RawMessage{itemBytes}, nil
++	case '[':
++		var items []json.RawMessage
++		if err := json.Unmarshal(trimmed, &items); err != nil {
++			return nil, err
++		}
++		return items, nil
++	case '{':
++		return []json.RawMessage{append([]byte(nil), trimmed...)}, nil
++	default:
++		return nil, errors.New("invalid responses input format")
++	}
++}
++
++func responsesOutputToInputItems(outputs []apicompat.ResponsesOutput) []json.RawMessage {
++	if len(outputs) == 0 {
++		return nil
++	}
++	items := make([]json.RawMessage, 0, len(outputs))
++	for _, out := range outputs {
++		switch out.Type {
++		case "message":
++			role := out.Role
++			if role == "" {
++				role = "assistant"
++			}
++			parts := make([]map[string]any, 0, len(out.Content))
++			for _, part := range out.Content {
++				switch part.Type {
++				case "output_text", "":
++					if part.Text != "" {
++						parts = append(parts, map[string]any{
++							"type": "output_text",
++							"text": part.Text,
++						})
++					}
++				case "refusal":
++					if part.Refusal != "" {
++						parts = append(parts, map[string]any{
++							"type":    "refusal",
++							"refusal": part.Refusal,
++						})
++					}
++				}
++			}
++			if len(parts) == 0 {
++				continue
++			}
++			raw, err := json.Marshal(map[string]any{
++				"type":    "message",
++				"role":    role,
++				"content": parts,
++			})
++			if err == nil {
++				items = append(items, raw)
++			}
++		case "function_call":
++			item := map[string]any{
++				"type":      "function_call",
++				"id":        out.ID,
++				"call_id":   out.CallID,
++				"name":      out.Name,
++				"arguments": out.Arguments,
++			}
++			if out.Namespace != "" {
++				item["namespace"] = out.Namespace
++			}
++			raw, err := json.Marshal(item)
++			if err == nil {
++				items = append(items, raw)
++			}
++		case "custom_tool_call":
++			raw, err := json.Marshal(map[string]any{
++				"type":    "custom_tool_call",
++				"id":      out.ID,
++				"call_id": out.CallID,
++				"name":    out.Name,
++				"input":   out.Input,
++			})
++			if err == nil {
++				items = append(items, raw)
++			}
++		case "tool_search_call":
++			var args any = json.RawMessage("{}")
++			if trimmed := strings.TrimSpace(out.Arguments); trimmed != "" {
++				if gjson.Valid(trimmed) {
++					args = json.RawMessage(trimmed)
++				} else {
++					args = trimmed
++				}
++			}
++			raw, err := json.Marshal(map[string]any{
++				"type":      "tool_search_call",
++				"id":        out.ID,
++				"call_id":   out.CallID,
++				"execution": "client",
++				"arguments": args,
++			})
++			if err == nil {
++				items = append(items, raw)
++			}
++		}
++	}
++	return items
++}

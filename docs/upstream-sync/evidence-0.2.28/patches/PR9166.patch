@@ -1,0 +1,2280 @@
+diff --git a/backend/internal/pkg/antigravity/finish_reason_test.go b/backend/internal/pkg/antigravity/finish_reason_test.go
+new file mode 100644
+index 000000000..ebf553f34
+--- /dev/null
++++ b/backend/internal/pkg/antigravity/finish_reason_test.go
+@@ -0,0 +1,152 @@
++//go:build unit
++
++package antigravity
++
++import (
++	"encoding/json"
++	"errors"
++	"strings"
++	"testing"
++
++	"github.com/stretchr/testify/require"
++)
++
++type finishTestEvent struct {
++	name string
++	data map[string]any
++}
++
++func runFinishTestStream(t *testing.T, chunks ...string) ([]finishTestEvent, *ClaudeUsage) {
++	t.Helper()
++	processor := NewStreamingProcessor("gemini-4-neon")
++	var out strings.Builder
++	for _, chunk := range chunks {
++		out.Write(processor.ProcessLine("data: " + chunk))
++	}
++	final, usage := processor.Finish()
++	out.Write(final)
++
++	var events []finishTestEvent
++	var name string
++	for _, line := range strings.Split(out.String(), "\n") {
++		if v, ok := strings.CutPrefix(line, "event: "); ok {
++			name = v
++			continue
++		}
++		if v, ok := strings.CutPrefix(line, "data: "); ok {
++			var data map[string]any
++			require.NoError(t, json.Unmarshal([]byte(v), &data))
++			events = append(events, finishTestEvent{name: name, data: data})
++		}
++	}
++	return events, usage
++}
++
++func finishTestStopReason(events []finishTestEvent) string {
++	for _, event := range events {
++		if event.name == "message_delta" {
++			reason, _ := event.data["delta"].(map[string]any)["stop_reason"].(string)
++			return reason
++		}
++	}
++	return ""
++}
++
++func TestFinishReasonMapping(t *testing.T) {
++	const usage = `"usageMetadata":{"promptTokenCount":12,"candidatesTokenCount":3}`
++	text := func(reason string) string {
++		return `{"candidates":[{"content":{"role":"model","parts":[{"text":"partial"}]},"finishReason":"` + reason + `"}],` + usage + `}`
++	}
++	call := func(reason string) string {
++		return `{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"Read","args":{}},"thoughtSignature":"SIG"}]},"finishReason":"` + reason + `"}],` + usage + `}`
++	}
++	empty := func(reason string) string {
++		return `{"candidates":[{"content":{"role":"model","parts":[{"thoughtSignature":"SIG"}]},"finishReason":"` + reason + `"}],` + usage + `}`
++	}
++	thoughtOnly := func(reason string) string {
++		return `{"candidates":[{"content":{"role":"model","parts":[{"text":"Plan the call.","thought":true}]},"finishReason":"` + reason + `"}],` + usage + `}`
++	}
++	const promptBlocked = `{"promptFeedback":{"blockReason":"PROHIBITED_CONTENT"},` + usage + `}`
++
++	tests := []struct {
++		name      string
++		chunk     string
++		wantStop  string
++		wantError bool
++	}{
++		{name: "STOP", chunk: text("STOP"), wantStop: "end_turn"},
++		{name: "MAX_TOKENS", chunk: text("MAX_TOKENS"), wantStop: "max_tokens"},
++		{name: "OTHER keeps end_turn", chunk: text("OTHER"), wantStop: "end_turn"},
++		{name: "tool call with STOP", chunk: call("STOP"), wantStop: "tool_use"},
++		{name: "SAFETY", chunk: text("SAFETY"), wantStop: "refusal"},
++		{name: "PROHIBITED_CONTENT", chunk: text("PROHIBITED_CONTENT"), wantStop: "refusal"},
++		{name: "SPII", chunk: text("SPII"), wantStop: "refusal"},
++		{name: "BLOCKLIST", chunk: text("BLOCKLIST"), wantStop: "refusal"},
++		{name: "IMAGE_SAFETY", chunk: text("IMAGE_SAFETY"), wantStop: "refusal"},
++		{name: "RECITATION", chunk: text("RECITATION"), wantStop: "refusal"},
++		{name: "SAFETY after a tool call", chunk: call("SAFETY"), wantStop: "refusal"},
++		{name: "prompt blocked without candidates", chunk: promptBlocked, wantStop: "refusal"},
++		{name: "UNEXPECTED_TOOL_CALL without content", chunk: empty("UNEXPECTED_TOOL_CALL"), wantError: true},
++		{name: "TOO_MANY_TOOL_CALLS without content", chunk: empty("TOO_MANY_TOOL_CALLS"), wantError: true},
++		{name: "MALFORMED_RESPONSE without content", chunk: empty("MALFORMED_RESPONSE"), wantError: true},
++		{name: "MALFORMED_FUNCTION_CALL after thinking only", chunk: thoughtOnly("MALFORMED_FUNCTION_CALL"), wantError: true},
++		{name: "UNEXPECTED_TOOL_CALL after thinking only", chunk: thoughtOnly("UNEXPECTED_TOOL_CALL"), wantError: true},
++		{name: "UNEXPECTED_TOOL_CALL after text", chunk: text("UNEXPECTED_TOOL_CALL"), wantStop: "end_turn"},
++		{name: "MALFORMED_FUNCTION_CALL after text", chunk: text("MALFORMED_FUNCTION_CALL"), wantStop: "end_turn"},
++		{name: "TOO_MANY_TOOL_CALLS after a call", chunk: call("TOO_MANY_TOOL_CALLS"), wantStop: "tool_use"},
++	}
++
++	for _, tt := range tests {
++		t.Run("stream/"+tt.name, func(t *testing.T) {
++			events, gotUsage := runFinishTestStream(t, tt.chunk)
++			require.Equal(t, 12, gotUsage.InputTokens, "usage is still collected for billing")
++			if tt.wantError {
++				last := events[len(events)-1]
++				require.Equal(t, "error", last.name)
++				require.Equal(t, "api_error", last.data["error"].(map[string]any)["type"])
++				require.Empty(t, finishTestStopReason(events))
++				for _, event := range events {
++					require.NotEqual(t, "message_stop", event.name)
++				}
++				return
++			}
++			require.Equal(t, tt.wantStop, finishTestStopReason(events))
++		})
++
++		t.Run("non-stream/"+tt.name, func(t *testing.T) {
++			body, _, err := TransformGeminiToClaude([]byte(tt.chunk), "gemini-4-neon")
++			if tt.wantError {
++				require.True(t, errors.Is(err, ErrInvalidOutputWithoutContent) || errors.Is(err, ErrMalformedFunctionCall), "got %v", err)
++				require.Nil(t, body)
++				return
++			}
++			require.NoError(t, err)
++			var resp map[string]any
++			require.NoError(t, json.Unmarshal(body, &resp))
++			require.Equal(t, tt.wantStop, resp["stop_reason"])
++		})
++	}
++}
++
++func TestFinishReasonMapping_MalformedFunctionCallWithoutContent(t *testing.T) {
++	const chunk = `{"candidates":[{"content":{"role":"model","parts":[]},"finishReason":"MALFORMED_FUNCTION_CALL"}]}`
++	events, _ := runFinishTestStream(t, chunk)
++	require.Equal(t, "message_start", events[0].name)
++	require.Equal(t, "error", events[len(events)-1].name)
++
++	_, _, err := TransformGeminiToClaude([]byte(chunk), "gemini-4-neon")
++	require.ErrorIs(t, err, ErrMalformedFunctionCall)
++}
++
++func TestFinishReasonMapping_NothingFollowsTheErrorEvent(t *testing.T) {
++	events, usage := runFinishTestStream(t,
++		`{"candidates":[{"content":{"role":"model","parts":[]},"finishReason":"MALFORMED_FUNCTION_CALL"}]}`,
++		`{"candidates":[{"content":{"role":"model","parts":[{"text":"late"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":40,"candidatesTokenCount":2}}`,
++	)
++	require.Equal(t, "error", events[len(events)-1].name)
++	for _, event := range events {
++		require.NotEqual(t, "content_block_start", event.name)
++		require.NotEqual(t, "message_delta", event.name)
++	}
++	require.Equal(t, 40, usage.InputTokens)
++}
+diff --git a/backend/internal/pkg/antigravity/gemini_types.go b/backend/internal/pkg/antigravity/gemini_types.go
+index 004d8dd3f..ec268c4c9 100644
+--- a/backend/internal/pkg/antigravity/gemini_types.go
++++ b/backend/internal/pkg/antigravity/gemini_types.go
+@@ -147,10 +147,21 @@ type V1InternalResponse struct {
+ 
+ // GeminiResponse Gemini 响应
+ type GeminiResponse struct {
+-	Candidates    []GeminiCandidate    `json:"candidates,omitempty"`
+-	UsageMetadata *GeminiUsageMetadata `json:"usageMetadata,omitempty"`
+-	ResponseID    string               `json:"responseId,omitempty"`
+-	ModelVersion  string               `json:"modelVersion,omitempty"`
++	Candidates     []GeminiCandidate     `json:"candidates,omitempty"`
++	PromptFeedback *GeminiPromptFeedback `json:"promptFeedback,omitempty"`
++	UsageMetadata  *GeminiUsageMetadata  `json:"usageMetadata,omitempty"`
++	ResponseID     string                `json:"responseId,omitempty"`
++	ModelVersion   string                `json:"modelVersion,omitempty"`
++}
++
++// GeminiPromptFeedback 是 prompt 被拦截时上游返回的原因，此时没有 candidates。
++type GeminiPromptFeedback struct {
++	BlockReason string `json:"blockReason,omitempty"`
++}
++
++// promptBlocked 判断 prompt 是否被拦截：没有 candidates 且带 blockReason。
++func (r *GeminiResponse) promptBlocked() bool {
++	return len(r.Candidates) == 0 && r.PromptFeedback != nil && r.PromptFeedback.BlockReason != ""
+ }
+ 
+ // GeminiCandidate Gemini 候选响应
+diff --git a/backend/internal/pkg/antigravity/response_transformer.go b/backend/internal/pkg/antigravity/response_transformer.go
+index 712234043..8a8efc86c 100644
+--- a/backend/internal/pkg/antigravity/response_transformer.go
++++ b/backend/internal/pkg/antigravity/response_transformer.go
+@@ -13,8 +13,68 @@ import (
+ 
+ var ErrMalformedFunctionCall = errors.New("upstream returned MALFORMED_FUNCTION_CALL")
+ 
++// ErrInvalidOutputWithoutContent 表示上游以模型产出无效的结束原因结束，且没有 text 或 tool_use 内容，客户端应重试。
++var ErrInvalidOutputWithoutContent = errors.New("upstream finished with an invalid-output reason and no content")
++
++// refusalFinishReasons 是内容被过滤的结束原因，对应 Claude 的 refusal。
++var refusalFinishReasons = map[string]bool{
++	"SAFETY":             true,
++	"PROHIBITED_CONTENT": true,
++	"SPII":               true,
++	"BLOCKLIST":          true,
++	"IMAGE_SAFETY":       true,
++	"RECITATION":         true,
++}
++
++// invalidOutputFinishReasons 是模型产出的调用或响应无效的结束原因。
++var invalidOutputFinishReasons = map[string]bool{
++	"MALFORMED_FUNCTION_CALL": true,
++	"UNEXPECTED_TOOL_CALL":    true,
++	"TOO_MANY_TOOL_CALLS":     true,
++	"MALFORMED_RESPONSE":      true,
++}
++
++// hasVisibleContent 判断响应里是否有 text 或 tool_use 块（思考块不算）。
++func hasVisibleContent(blocks []ClaudeContentItem) bool {
++	for _, block := range blocks {
++		if block.Type == "text" || block.Type == "tool_use" {
++			return true
++		}
++	}
++	return false
++}
++
++// claudeStopReason 把 Gemini finishReason 映射为 Claude stop_reason。
++func claudeStopReason(finishReason string, usedTool bool) string {
++	switch {
++	case refusalFinishReasons[finishReason]:
++		return "refusal"
++	case usedTool:
++		return "tool_use"
++	case finishReason == "MAX_TOKENS":
++		return "max_tokens"
++	default:
++		return "end_turn"
++	}
++}
++
++// ResponseTransformOptions 调整 Gemini→Claude 非流式转换的输出；零值不改变输出。
++type ResponseTransformOptions struct {
++	// ThinkingSignaturePrefix 加在 thinking 块签名前；tool_use 的签名不加。
++	ThinkingSignaturePrefix string
++	// DropTextSignatures 丢弃 text part 上的签名，不再输出只为承载它的空 thinking 块。
++	// Vertex 只强制校验 functionCall part 的签名，见
++	// https://docs.cloud.google.com/vertex-ai/generative-ai/docs/thought-signatures
++	DropTextSignatures bool
++}
++
+ // TransformGeminiToClaude 将 Gemini 响应转换为 Claude 格式（非流式）
+ func TransformGeminiToClaude(geminiResp []byte, originalModel string) ([]byte, *ClaudeUsage, error) {
++	return TransformGeminiToClaudeWithOptions(geminiResp, originalModel, ResponseTransformOptions{})
++}
++
++// TransformGeminiToClaudeWithOptions 同 TransformGeminiToClaude，按 opts 调整输出。
++func TransformGeminiToClaudeWithOptions(geminiResp []byte, originalModel string, opts ResponseTransformOptions) ([]byte, *ClaudeUsage, error) {
+ 	// 解包 v1internal 响应
+ 	var v1Resp V1InternalResponse
+ 	if err := json.Unmarshal(geminiResp, &v1Resp); err != nil {
+@@ -37,13 +97,25 @@ func TransformGeminiToClaude(geminiResp []byte, originalModel string) ([]byte, *
+ 		v1Resp.ModelVersion = directResp.ModelVersion
+ 	}
+ 
+-	if len(v1Resp.Response.Candidates) > 0 && v1Resp.Response.Candidates[0].FinishReason == "MALFORMED_FUNCTION_CALL" {
+-		return nil, nil, ErrMalformedFunctionCall
+-	}
+-
+ 	// 使用处理器转换
+ 	processor := NewNonStreamingProcessor()
++	processor.dropTextSignatures = opts.DropTextSignatures
+ 	claudeResp := processor.Process(&v1Resp.Response, v1Resp.ResponseID, originalModel)
++	if len(v1Resp.Response.Candidates) > 0 && !hasVisibleContent(claudeResp.Content) {
++		switch finishReason := v1Resp.Response.Candidates[0].FinishReason; {
++		case finishReason == "MALFORMED_FUNCTION_CALL":
++			return nil, nil, ErrMalformedFunctionCall
++		case invalidOutputFinishReasons[finishReason]:
++			return nil, nil, fmt.Errorf("%w: %s", ErrInvalidOutputWithoutContent, finishReason)
++		}
++	}
++	if opts.ThinkingSignaturePrefix != "" {
++		for i := range claudeResp.Content {
++			if block := &claudeResp.Content[i]; block.Type == "thinking" && block.Signature != "" {
++				block.Signature = opts.ThinkingSignaturePrefix + block.Signature
++			}
++		}
++	}
+ 
+ 	// 序列化
+ 	respBytes, err := json.Marshal(claudeResp)
+@@ -62,6 +134,8 @@ type NonStreamingProcessor struct {
+ 	thinkingSignature string
+ 	trailingSignature string
+ 	hasToolCall       bool
++	// dropTextSignatures 见 ResponseTransformOptions.DropTextSignatures。
++	dropTextSignatures bool
+ }
+ 
+ // NewNonStreamingProcessor 创建非流式响应处理器
+@@ -134,11 +208,16 @@ func (p *NonStreamingProcessor) processPart(part *GeminiPart) {
+ 			toolID = fmt.Sprintf("%s-%s", part.FunctionCall.Name, generateRandomID())
+ 		}
+ 
++		// 无参调用也要带 input 字段：Anthropic 的 tool_use 块要求 input 是对象。
++		input := part.FunctionCall.Args
++		if input == nil {
++			input = map[string]any{}
++		}
+ 		item := ClaudeContentItem{
+ 			Type:  "tool_use",
+ 			ID:    toolID,
+ 			Name:  part.FunctionCall.Name,
+-			Input: part.FunctionCall.Args,
++			Input: input,
+ 		}
+ 
+ 		if signature != "" {
+@@ -171,6 +250,9 @@ func (p *NonStreamingProcessor) processPart(part *GeminiPart) {
+ 				p.thinkingSignature = signature
+ 			}
+ 		} else {
++			if p.dropTextSignatures {
++				signature = ""
++			}
+ 			// 普通 Text
+ 			if part.Text == "" {
+ 				// 空 text 带签名 - 暂存
+@@ -276,11 +358,9 @@ func (p *NonStreamingProcessor) buildResponse(geminiResp *GeminiResponse, respon
+ 		}
+ 	}
+ 
+-	stopReason := "end_turn"
+-	if p.hasToolCall {
+-		stopReason = "tool_use"
+-	} else if finishReason == "MAX_TOKENS" {
+-		stopReason = "max_tokens"
++	stopReason := claudeStopReason(finishReason, p.hasToolCall)
++	if geminiResp.promptBlocked() {
++		stopReason = "refusal"
+ 	}
+ 
+ 	// 注意：Gemini 的 promptTokenCount 包含 cachedContentTokenCount，
+diff --git a/backend/internal/pkg/antigravity/signature_part_test.go b/backend/internal/pkg/antigravity/signature_part_test.go
+new file mode 100644
+index 000000000..6d7925934
+--- /dev/null
++++ b/backend/internal/pkg/antigravity/signature_part_test.go
+@@ -0,0 +1,110 @@
++//go:build unit
++
++package antigravity
++
++import (
++	"encoding/json"
++	"strings"
++	"testing"
++
++	"github.com/stretchr/testify/require"
++)
++
++func TestProcessorsKeepEmptyToolInputAndImageSignature(t *testing.T) {
++	tests := []struct {
++		name           string
++		parts          string
++		wantSignatures []string
++		wantNoArgsCall bool
++	}{
++		{
++			name:           "call without args keeps an empty input object",
++			parts:          `[{"functionCall":{"name":"TodoRead"},"thoughtSignature":"SIG_CALL"}]`,
++			wantNoArgsCall: true,
++		},
++		{
++			name:  "signature on an image part stays out of the thinking blocks",
++			parts: `[{"inlineData":{"mimeType":"image/png","data":"aGVsbG8="},"thoughtSignature":"SIG_IMAGE"}]`,
++		},
++	}
++
++	for _, tt := range tests {
++		chunk := `{"candidates":[{"content":{"role":"model","parts":` + tt.parts + `},"finishReason":"STOP"}]}`
++
++		t.Run("stream/"+tt.name, func(t *testing.T) {
++			processor := NewStreamingProcessor("gemini-4-neon")
++			out := string(processor.ProcessLine("data: " + chunk))
++			final, _ := processor.Finish()
++			out += string(final)
++
++			var got []string
++			for _, line := range strings.Split(out, "\n") {
++				data, ok := strings.CutPrefix(line, "data: ")
++				if !ok {
++					continue
++				}
++				var event map[string]any
++				require.NoError(t, json.Unmarshal([]byte(data), &event))
++				if delta, _ := event["delta"].(map[string]any); delta["type"] == "signature_delta" {
++					got = append(got, delta["signature"].(string))
++				}
++			}
++			require.Equal(t, tt.wantSignatures, got)
++		})
++
++		t.Run("non-stream/"+tt.name, func(t *testing.T) {
++			body, _, err := TransformGeminiToClaude([]byte(chunk), "gemini-4-neon")
++			require.NoError(t, err)
++			var resp struct {
++				Content []map[string]any `json:"content"`
++			}
++			require.NoError(t, json.Unmarshal(body, &resp))
++
++			var got []string
++			for _, block := range resp.Content {
++				if block["type"] == "thinking" {
++					got = append(got, block["signature"].(string))
++				}
++				if block["type"] == "tool_use" && tt.wantNoArgsCall {
++					require.Contains(t, block, "input")
++					require.Equal(t, map[string]any{}, block["input"])
++				}
++			}
++			require.Equal(t, tt.wantSignatures, got)
++		})
++	}
++}
++
++// 只带签名的 text part（空 text 或没有 text 字段）不产生内容块：回合以文本结束，与不设选项时一致。
++func TestSignatureOnlyTextPartAddsNoBlock(t *testing.T) {
++	tails := map[string]string{
++		"empty text part":   `{"text":"","thoughtSignature":"SIG_TAIL"}`,
++		"part without text": `{"thoughtSignature":"SIG_TAIL"}`,
++	}
++	options := map[string]ResponseTransformOptions{
++		"zero options":   {},
++		"vertex options": {ThinkingSignaturePrefix: "vertex-thought-v1:", DropTextSignatures: true},
++	}
++	want := []testBlock{{Type: "text", Text: "Hello world"}}
++
++	for tailName, tail := range tails {
++		for optionsName, opts := range options {
++			t.Run("stream/"+optionsName+"/"+tailName, func(t *testing.T) {
++				processor := NewStreamingProcessor("gemini-4-neon")
++				processor.SetThinkingSignaturePrefix(opts.ThinkingSignaturePrefix)
++				processor.SetDropTextSignatures(opts.DropTextSignatures)
++				out := string(processor.ProcessLine(`data: {"candidates":[{"content":{"role":"model","parts":[{"text":"Hello world"}]}}]}`))
++				out += string(processor.ProcessLine(`data: {"candidates":[{"content":{"role":"model","parts":[` + tail + `]},"finishReason":"STOP"}]}`))
++				final, _ := processor.Finish()
++				require.Equal(t, want, streamTestBlocks(t, out+string(final)))
++			})
++
++			t.Run("non-stream/"+optionsName+"/"+tailName, func(t *testing.T) {
++				body := `{"candidates":[{"content":{"role":"model","parts":[{"text":"Hello world"},` + tail + `]},"finishReason":"STOP"}]}`
++				claudeResp, _, err := TransformGeminiToClaudeWithOptions([]byte(body), "gemini-4-neon", opts)
++				require.NoError(t, err)
++				require.Equal(t, want, nonStreamTestBlocks(t, claudeResp))
++			})
++		}
++	}
++}
+diff --git a/backend/internal/pkg/antigravity/stream_transformer.go b/backend/internal/pkg/antigravity/stream_transformer.go
+index 5a1cdaa81..e6801c545 100644
+--- a/backend/internal/pkg/antigravity/stream_transformer.go
++++ b/backend/internal/pkg/antigravity/stream_transformer.go
+@@ -34,6 +34,10 @@ type StreamingProcessor struct {
+ 	webSearchQueries  []string
+ 	groundingChunks   []GeminiGroundingChunk
+ 	usageMapHook      UsageMapHook
++	// thinkingSignaturePrefix 加在 thinking 块签名前；tool_use 的签名不加。
++	thinkingSignaturePrefix string
++	// dropTextSignatures 见 ResponseTransformOptions.DropTextSignatures。
++	dropTextSignatures bool
+ 
+ 	// 累计 usage
+ 	inputTokens       int
+@@ -41,6 +45,12 @@ type StreamingProcessor struct {
+ 	cacheReadTokens   int
+ 	imageOutputTokens int
+ 	hasContent        bool
++
++	promptBlocked bool
++	// visibleContent 表示已开始过 text 或 tool_use 块（思考块不算）。
++	visibleContent bool
++	// streamFailed 表示已发出 error 事件，之后不再输出任何事件。
++	streamFailed bool
+ }
+ 
+ // NewStreamingProcessor 创建流式响应处理器
+@@ -51,6 +61,18 @@ func NewStreamingProcessor(originalModel string) *StreamingProcessor {
+ 	}
+ }
+ 
++// SetThinkingSignaturePrefix sets a prefix for the signatures of thinking blocks.
++// tool_use signatures are not changed. An empty prefix keeps the output unchanged.
++func (p *StreamingProcessor) SetThinkingSignaturePrefix(prefix string) {
++	p.thinkingSignaturePrefix = prefix
++}
++
++// SetDropTextSignatures drops the signatures of text parts, so no empty thinking
++// block is emitted to carry them. Thinking and tool_use signatures are kept.
++func (p *StreamingProcessor) SetDropTextSignatures(drop bool) {
++	p.dropTextSignatures = drop
++}
++
+ // SetUsageMapHook sets an optional hook that modifies usage maps before they are emitted.
+ func (p *StreamingProcessor) SetUsageMapHook(fn UsageMapHook) {
+ 	p.usageMapHook = fn
+@@ -128,6 +150,10 @@ func (p *StreamingProcessor) ProcessLine(line string) []byte {
+ 		p.imageOutputTokens = geminiResp.UsageMetadata.ImageOutputTokens()
+ 	}
+ 
++	if p.streamFailed {
++		return result.Bytes()
++	}
++
+ 	// 处理 parts
+ 	if len(geminiResp.Candidates) > 0 && geminiResp.Candidates[0].Content != nil {
+ 		for _, part := range geminiResp.Candidates[0].Content.Parts {
+@@ -154,6 +180,10 @@ func (p *StreamingProcessor) ProcessLine(line string) []byte {
+ 			_, _ = result.Write(p.emitFinish(finishReason))
+ 		}
+ 	}
++	if geminiResp.promptBlocked() {
++		p.promptBlocked = true
++		_, _ = result.Write(p.emitFinish(geminiResp.PromptFeedback.BlockReason))
++	}
+ 
+ 	return result.Bytes()
+ }
+@@ -264,6 +294,9 @@ func (p *StreamingProcessor) processPart(part *GeminiPart) []byte {
+ 		if part.Thought {
+ 			_, _ = result.Write(p.processThinking(part.Text, signature))
+ 		} else {
++			if p.dropTextSignatures {
++				signature = ""
++			}
+ 			_, _ = result.Write(p.processText(part.Text, signature))
+ 		}
+ 	}
+@@ -430,6 +463,9 @@ func (p *StreamingProcessor) startBlock(blockType BlockType, contentBlock map[st
+ 
+ 	_, _ = result.Write(p.formatSSE("content_block_start", event))
+ 	p.blockType = blockType
++	if blockType == BlockTypeText || blockType == BlockTypeFunction {
++		p.visibleContent = true
++	}
+ 
+ 	return result.Bytes()
+ }
+@@ -445,7 +481,7 @@ func (p *StreamingProcessor) endBlock() []byte {
+ 	// Thinking 块结束时发送暂存的签名
+ 	if p.blockType == BlockTypeThinking && p.pendingSignature != "" {
+ 		_, _ = result.Write(p.emitDelta("signature_delta", map[string]any{
+-			"signature": p.pendingSignature,
++			"signature": p.thinkingSignaturePrefix + p.pendingSignature,
+ 		}))
+ 		p.pendingSignature = ""
+ 	}
+@@ -494,7 +530,7 @@ func (p *StreamingProcessor) emitEmptyThinkingWithSignature(signature string) []
+ 		"thinking": "",
+ 	}))
+ 	_, _ = result.Write(p.emitDelta("signature_delta", map[string]any{
+-		"signature": signature,
++		"signature": p.thinkingSignaturePrefix + signature,
+ 	}))
+ 	_, _ = result.Write(p.endBlock())
+ 
+@@ -503,6 +539,23 @@ func (p *StreamingProcessor) emitEmptyThinkingWithSignature(signature string) []
+ 
+ // emitFinish 发送结束事件
+ func (p *StreamingProcessor) emitFinish(finishReason string) []byte {
++	if p.streamFailed {
++		return nil
++	}
++	// 模型产出无效且没有输出 text 或 tool_use：发可重试的 error 事件，Claude 客户端会重发请求。
++	// 思考块不算：开启思考时，无效调用之前几乎总有思考摘要。
++	if invalidOutputFinishReasons[finishReason] && !p.visibleContent {
++		p.streamFailed = true
++		p.messageStopSent = true
++		return p.formatSSE("error", map[string]any{
++			"type": "error",
++			"error": map[string]any{
++				"type":    "api_error",
++				"message": "upstream finished with " + finishReason + " and no content",
++			},
++		})
++	}
++
+ 	var result bytes.Buffer
+ 
+ 	// 关闭最后一个块
+@@ -532,11 +585,9 @@ func (p *StreamingProcessor) emitFinish(finishReason string) []byte {
+ 	}
+ 
+ 	// 确定 stop_reason
+-	stopReason := "end_turn"
+-	if p.usedTool {
+-		stopReason = "tool_use"
+-	} else if finishReason == "MAX_TOKENS" {
+-		stopReason = "max_tokens"
++	stopReason := claudeStopReason(finishReason, p.usedTool)
++	if p.promptBlocked {
++		stopReason = "refusal"
+ 	}
+ 
+ 	usage := ClaudeUsage{
+diff --git a/backend/internal/pkg/antigravity/text_signature_drop_test.go b/backend/internal/pkg/antigravity/text_signature_drop_test.go
+new file mode 100644
+index 000000000..dd057036b
+--- /dev/null
++++ b/backend/internal/pkg/antigravity/text_signature_drop_test.go
+@@ -0,0 +1,137 @@
++//go:build unit
++
++package antigravity
++
++import (
++	"encoding/json"
++	"strings"
++	"testing"
++
++	"github.com/stretchr/testify/require"
++)
++
++// testBlock 是客户端看到的一个内容块：类型、文本（text 或 thinking）与签名。
++type testBlock struct {
++	Type      string
++	Text      string
++	Signature string
++}
++
++// streamTestBlocks 按 SSE 事件重建客户端的内容块。
++func streamTestBlocks(t *testing.T, sse string) []testBlock {
++	t.Helper()
++	var blocks []testBlock
++	for _, line := range strings.Split(sse, "\n") {
++		data, ok := strings.CutPrefix(line, "data: ")
++		if !ok {
++			continue
++		}
++		var event struct {
++			Type         string         `json:"type"`
++			ContentBlock map[string]any `json:"content_block"`
++			Delta        map[string]any `json:"delta"`
++		}
++		require.NoError(t, json.Unmarshal([]byte(data), &event))
++		switch event.Type {
++		case "content_block_start":
++			block := testBlock{Type: event.ContentBlock["type"].(string)}
++			block.Signature, _ = event.ContentBlock["signature"].(string)
++			blocks = append(blocks, block)
++		case "content_block_delta":
++			last := &blocks[len(blocks)-1]
++			switch event.Delta["type"] {
++			case "text_delta":
++				last.Text += event.Delta["text"].(string)
++			case "thinking_delta":
++				last.Text += event.Delta["thinking"].(string)
++			case "signature_delta":
++				last.Signature = event.Delta["signature"].(string)
++			}
++		}
++	}
++	return blocks
++}
++
++func nonStreamTestBlocks(t *testing.T, body []byte) []testBlock {
++	t.Helper()
++	var resp struct {
++		Content []struct {
++			Type      string `json:"type"`
++			Text      string `json:"text"`
++			Thinking  string `json:"thinking"`
++			Signature string `json:"signature"`
++		} `json:"content"`
++	}
++	require.NoError(t, json.Unmarshal(body, &resp))
++	blocks := make([]testBlock, 0, len(resp.Content))
++	for _, item := range resp.Content {
++		blocks = append(blocks, testBlock{Type: item.Type, Text: item.Text + item.Thinking, Signature: item.Signature})
++	}
++	return blocks
++}
++
++func TestDropTextSignatures(t *testing.T) {
++	tests := []struct {
++		name  string
++		parts string
++		drop  []testBlock
++		keep  []testBlock
++	}{
++		{
++			name:  "a signature on the final text part",
++			parts: `{"text":"Answer.","thoughtSignature":"SIG_TEXT"}`,
++			drop:  []testBlock{{Type: "text", Text: "Answer."}},
++			keep:  []testBlock{{Type: "text", Text: "Answer."}, {Type: "thinking", Signature: "SIG_TEXT"}},
++		},
++		{
++			name:  "a signature in a trailing empty text part",
++			parts: `{"text":"Answer."},{"text":"","thoughtSignature":"SIG_TAIL"}`,
++			drop:  []testBlock{{Type: "text", Text: "Answer."}},
++			keep:  []testBlock{{Type: "text", Text: "Answer."}},
++		},
++		{
++			name:  "a real thinking block keeps its signature",
++			parts: `{"text":"plan","thought":true,"thoughtSignature":"SIG_THOUGHT"},{"text":"Answer.","thoughtSignature":"SIG_TEXT"}`,
++			drop:  []testBlock{{Type: "thinking", Text: "plan", Signature: "SIG_THOUGHT"}, {Type: "text", Text: "Answer."}},
++			keep: []testBlock{{Type: "thinking", Text: "plan", Signature: "SIG_THOUGHT"}, {Type: "text", Text: "Answer."},
++				{Type: "thinking", Signature: "SIG_TEXT"}},
++		},
++		{
++			name:  "a function call keeps tool_use.signature",
++			parts: `{"text":"Reading.","thoughtSignature":"SIG_TEXT"},{"functionCall":{"name":"Read","args":{}},"thoughtSignature":"SIG_CALL"}`,
++			drop:  []testBlock{{Type: "text", Text: "Reading."}, {Type: "tool_use", Signature: "SIG_CALL"}},
++			keep: []testBlock{{Type: "text", Text: "Reading."}, {Type: "thinking", Signature: "SIG_TEXT"},
++				{Type: "tool_use", Signature: "SIG_CALL"}},
++		},
++		{
++			name:  "text split around a signed part stays in order",
++			parts: `{"text":"One "},{"text":"two ","thoughtSignature":"SIG_TEXT"},{"text":"three."}`,
++			drop:  []testBlock{{Type: "text", Text: "One two three."}},
++		},
++	}
++	for _, tt := range tests {
++		chunk := `{"candidates":[{"content":{"role":"model","parts":[` + tt.parts + `]},"finishReason":"STOP"}]}`
++		for _, drop := range []bool{true, false} {
++			want := tt.keep
++			mode := "keep"
++			if drop {
++				want, mode = tt.drop, "drop"
++			}
++			if want == nil {
++				continue
++			}
++			t.Run("stream/"+mode+"/"+tt.name, func(t *testing.T) {
++				processor := NewStreamingProcessor("gemini-4-neon")
++				processor.SetDropTextSignatures(drop)
++				out := string(processor.ProcessLine("data: " + chunk))
++				final, _ := processor.Finish()
++				require.Equal(t, want, streamTestBlocks(t, out+string(final)))
++			})
++			t.Run("non-stream/"+mode+"/"+tt.name, func(t *testing.T) {
++				body, _, err := TransformGeminiToClaudeWithOptions([]byte(chunk), "gemini-4-neon", ResponseTransformOptions{DropTextSignatures: drop})
++				require.NoError(t, err)
++				require.Equal(t, want, nonStreamTestBlocks(t, body))
++			})
++		}
++	}
++}
+diff --git a/backend/internal/pkg/antigravity/thinking_signature_prefix_test.go b/backend/internal/pkg/antigravity/thinking_signature_prefix_test.go
+new file mode 100644
+index 000000000..434826bd7
+--- /dev/null
++++ b/backend/internal/pkg/antigravity/thinking_signature_prefix_test.go
+@@ -0,0 +1,66 @@
++//go:build unit
++
++package antigravity
++
++import (
++	"encoding/json"
++	"strings"
++	"testing"
++
++	"github.com/stretchr/testify/require"
++)
++
++func TestThinkingSignaturePrefixMarksOnlyThinkingBlocks(t *testing.T) {
++	const chunk = `{"candidates":[{"content":{"role":"model","parts":[` +
++		`{"text":"plan","thought":true,"thoughtSignature":"SIG_THOUGHT"},` +
++		`{"functionCall":{"name":"Read","args":{}},"thoughtSignature":"SIG_CALL"},` +
++		`{"text":"Done.","thoughtSignature":"SIG_TAIL"}]},"finishReason":"STOP"}]}`
++
++	for _, prefix := range []string{"", "p:"} {
++		t.Run("stream/prefix="+prefix, func(t *testing.T) {
++			processor := NewStreamingProcessor("gemini-4-neon")
++			processor.SetThinkingSignaturePrefix(prefix)
++			out := string(processor.ProcessLine("data: " + chunk))
++			final, _ := processor.Finish()
++			out += string(final)
++
++			var thinking, toolUse []string
++			for _, line := range strings.Split(out, "\n") {
++				data, ok := strings.CutPrefix(line, "data: ")
++				if !ok {
++					continue
++				}
++				var event map[string]any
++				require.NoError(t, json.Unmarshal([]byte(data), &event))
++				if delta, _ := event["delta"].(map[string]any); delta["type"] == "signature_delta" {
++					thinking = append(thinking, delta["signature"].(string))
++				}
++				if block, _ := event["content_block"].(map[string]any); block["type"] == "tool_use" {
++					toolUse = append(toolUse, block["signature"].(string))
++				}
++			}
++			require.Equal(t, []string{prefix + "SIG_THOUGHT", prefix + "SIG_TAIL"}, thinking)
++			require.Equal(t, []string{"SIG_CALL"}, toolUse)
++		})
++
++		t.Run("non-stream/prefix="+prefix, func(t *testing.T) {
++			body, _, err := TransformGeminiToClaudeWithOptions([]byte(chunk), "gemini-4-neon", ResponseTransformOptions{ThinkingSignaturePrefix: prefix})
++			require.NoError(t, err)
++			var resp struct {
++				Content []map[string]any `json:"content"`
++			}
++			require.NoError(t, json.Unmarshal(body, &resp))
++			var thinking, toolUse []string
++			for _, block := range resp.Content {
++				switch block["type"] {
++				case "thinking":
++					thinking = append(thinking, block["signature"].(string))
++				case "tool_use":
++					toolUse = append(toolUse, block["signature"].(string))
++				}
++			}
++			require.Equal(t, []string{prefix + "SIG_THOUGHT", prefix + "SIG_TAIL"}, thinking)
++			require.Equal(t, []string{"SIG_CALL"}, toolUse)
++		})
++	}
++}
+diff --git a/backend/internal/service/antigravity_gateway_streaming.go b/backend/internal/service/antigravity_gateway_streaming.go
+index 82a699f8c..47e0f00c0 100644
+--- a/backend/internal/service/antigravity_gateway_streaming.go
++++ b/backend/internal/service/antigravity_gateway_streaming.go
+@@ -11,6 +11,7 @@ import (
+ 	"sync/atomic"
+ 	"time"
+ 
++	"github.com/Wei-Shaw/sub2api/internal/config"
+ 	"github.com/Wei-Shaw/sub2api/internal/pkg/antigravity"
+ 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
+ 	"github.com/gin-gonic/gin"
+@@ -994,6 +995,15 @@ func (s *AntigravityGatewayService) handleClaudeStreamToNonStreaming(c *gin.Cont
+ 
+ // handleClaudeStreamingResponse 处理 Claude 流式响应（Gemini SSE → Claude SSE 转换）
+ func (s *AntigravityGatewayService) handleClaudeStreamingResponse(c *gin.Context, resp *http.Response, startTime time.Time, originalModel string) (*antigravityStreamResult, error) {
++	return streamGeminiSSEAsClaude(c, resp, startTime, originalModel, s.settingService.cfg, func(line string) {
++		s.observeAntigravityGeminiSSELine(c, line)
++	}, antigravity.ResponseTransformOptions{})
++}
++
++// streamGeminiSSEAsClaude 把上游 Gemini SSE 转换为 Claude SSE 写给客户端。
++// 每读到一行上游 SSE 先交给 observeLine，由调用方记录它需要的上游信息。
++// opts 与非流式 antigravity.TransformGeminiToClaudeWithOptions 的选项含义相同；零值不改变输出。
++func streamGeminiSSEAsClaude(c *gin.Context, resp *http.Response, startTime time.Time, originalModel string, cfg *config.Config, observeLine func(line string), opts antigravity.ResponseTransformOptions) (*antigravityStreamResult, error) {
+ 	c.Header("Content-Type", "text/event-stream")
+ 	c.Header("Cache-Control", "no-cache")
+ 	c.Header("Connection", "keep-alive")
+@@ -1006,16 +1016,18 @@ func (s *AntigravityGatewayService) handleClaudeStreamingResponse(c *gin.Context
+ 	}
+ 
+ 	processor := antigravity.NewStreamingProcessor(originalModel)
++	processor.SetThinkingSignaturePrefix(opts.ThinkingSignaturePrefix)
++	processor.SetDropTextSignatures(opts.DropTextSignatures)
+ 	var firstTokenMs *int
+ 	// 使用 Scanner 并限制单行大小，避免 ReadString 无上限导致 OOM
+ 	scanner := bufio.NewScanner(resp.Body)
+ 	maxLineSize := defaultMaxLineSize
+-	if s.settingService.cfg != nil && s.settingService.cfg.Gateway.MaxLineSize > 0 {
+-		maxLineSize = s.settingService.cfg.Gateway.MaxLineSize
++	if cfg != nil && cfg.Gateway.MaxLineSize > 0 {
++		maxLineSize = cfg.Gateway.MaxLineSize
+ 	}
+ 	scanBuf := getSSEScannerBuf64K()
+ 	scanner.Buffer(scanBuf[:0], maxLineSize)
+-	scanner.Split(newBoundedSSESplit(s.settingService.cfg, maxLineSize, nil))
++	scanner.Split(newBoundedSSESplit(cfg, maxLineSize, nil))
+ 
+ 	// 辅助函数：转换 antigravity.ClaudeUsage 到 service.ClaudeUsage
+ 	convertUsage := func(agUsage *antigravity.ClaudeUsage) *ClaudeUsage {
+@@ -1037,7 +1049,7 @@ func (s *AntigravityGatewayService) handleClaudeStreamingResponse(c *gin.Context
+ 	// 独立 goroutine 读取上游，避免读取阻塞影响超时处理
+ 	events := make(chan scanEvent, 16)
+ 	done := make(chan struct{})
+-	queueBudget := newSSEQueueBudget(s.settingService.cfg)
++	queueBudget := newSSEQueueBudget(cfg)
+ 	sendEvent := func(ev scanEvent) bool {
+ 		if !queueBudget.acquire(len(ev.line), done) {
+ 			return false
+@@ -1068,8 +1080,8 @@ func (s *AntigravityGatewayService) handleClaudeStreamingResponse(c *gin.Context
+ 	defer close(done)
+ 
+ 	streamInterval := time.Duration(0)
+-	if s.settingService.cfg != nil && s.settingService.cfg.Gateway.StreamDataIntervalTimeout > 0 {
+-		streamInterval = time.Duration(s.settingService.cfg.Gateway.StreamDataIntervalTimeout) * time.Second
++	if cfg != nil && cfg.Gateway.StreamDataIntervalTimeout > 0 {
++		streamInterval = time.Duration(cfg.Gateway.StreamDataIntervalTimeout) * time.Second
+ 	}
+ 	var intervalTicker *time.Ticker
+ 	if streamInterval > 0 {
+@@ -1083,8 +1095,8 @@ func (s *AntigravityGatewayService) handleClaudeStreamingResponse(c *gin.Context
+ 
+ 	// 下游 keepalive：防止代理/Cloudflare Tunnel 因连接空闲而断开
+ 	keepaliveInterval := time.Duration(0)
+-	if s.settingService.cfg != nil && s.settingService.cfg.Gateway.StreamKeepaliveInterval > 0 {
+-		keepaliveInterval = time.Duration(s.settingService.cfg.Gateway.StreamKeepaliveInterval) * time.Second
++	if cfg != nil && cfg.Gateway.StreamKeepaliveInterval > 0 {
++		keepaliveInterval = time.Duration(cfg.Gateway.StreamKeepaliveInterval) * time.Second
+ 	}
+ 	var keepaliveTicker *time.Ticker
+ 	if keepaliveInterval > 0 {
+@@ -1153,7 +1165,7 @@ func (s *AntigravityGatewayService) handleClaudeStreamingResponse(c *gin.Context
+ 			}
+ 
+ 			lastDataAt = time.Now()
+-			s.observeAntigravityGeminiSSELine(c, ev.line)
++			observeLine(ev.line)
+ 
+ 			// 处理 SSE 行，转换为 Claude 格式
+ 			claudeEvents := processor.ProcessLine(strings.TrimRight(ev.line, "\r\n"))
+diff --git a/backend/internal/service/gemini_messages_compat_service.go b/backend/internal/service/gemini_messages_compat_service.go
+index 7d730b6f3..8e096f16f 100644
+--- a/backend/internal/service/gemini_messages_compat_service.go
++++ b/backend/internal/service/gemini_messages_compat_service.go
+@@ -20,6 +20,7 @@ import (
+ 	"time"
+ 
+ 	"github.com/Wei-Shaw/sub2api/internal/config"
++	"github.com/Wei-Shaw/sub2api/internal/pkg/antigravity"
+ 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
+ 	"github.com/Wei-Shaw/sub2api/internal/pkg/gemini"
+ 	"github.com/Wei-Shaw/sub2api/internal/pkg/geminicli"
+@@ -56,6 +57,19 @@ const (
+ // Ref: https://ai.google.dev/gemini-api/docs/thought-signatures
+ const geminiDummyThoughtSignature = "skip_thought_signature_validator"
+ 
++// geminiVertexThinkingSignatureMarker 标记 Vertex 账号回给客户端的 thinking 块签名。
++// /v1/messages 的请求历史里，任何 Gemini 账号都只回传带这个标记的思考签名：其它账号类型的兼容渲染
++// 不输出思考签名，会话中途从 Claude 切过来时历史里的思考签名来自 Anthropic，发给 Gemini 只会换来签名校验失败。
++const geminiVertexThinkingSignatureMarker = "vertex-thought-v1:"
++
++// geminiVertexResponseOptions 是 Vertex 账号 /v1/messages 响应（流式与非流式）的渲染选项。
++// text part 的签名不回给客户端：只为承载它而输出的空 thinking 块排在文本之后时，
++// Claude Code 把最后一个块当作结果，得到空结果。Vertex 只强制校验 functionCall part 的签名。
++var geminiVertexResponseOptions = antigravity.ResponseTransformOptions{
++	ThinkingSignaturePrefix: geminiVertexThinkingSignatureMarker,
++	DropTextSignatures:      true,
++}
++
+ type GeminiMessagesCompatService struct {
+ 	accountRepo               AccountRepository
+ 	groupRepo                 GroupRepository
+@@ -538,7 +552,10 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
+ 		mappedModel = account.GetMappedModel(req.Model)
+ 	}
+ 
+-	geminiReq, err := convertClaudeMessagesToGeminiGenerateContent(body, mappedModel)
++	// Vertex 账号的响应由 antigravity 处理器渲染：思考内容、thoughtSignature 与缓存用量都会回传给客户端，
++	// 非流式响应同样带思考内容；回给客户端的思考签名带 geminiVertexThinkingSignatureMarker。
++	renderWithAntigravity := account.IsVertexServiceAccount()
++	geminiReq, err := convertClaudeMessagesToGeminiRequest(body, mappedModel, true)
+ 	if err != nil {
+ 		return nil, s.writeClaudeError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
+ 	}
+@@ -546,7 +563,7 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
+ 		return nil, s.writeClaudeError(c, http.StatusBadRequest, "invalid_request_error", ImageGenerationPermissionMessage())
+ 	}
+ 	geminiReq = ensureGeminiFunctionCallThoughtSignatures(geminiReq)
+-	includeThoughts := req.Stream && claudeRequestEnablesThinking(body)
++	includeThoughts := (req.Stream || renderWithAntigravity) && claudeRequestEnablesThinking(body)
+ 	geminiReq = applyGeminiCompatThinkingConfig(geminiReq, body, mappedModel, includeThoughts)
+ 	originalClaudeBody := body
+ 
+@@ -782,7 +799,7 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
+ 					stageName = "thinking+tools"
+ 					signatureRetryStage = 2
+ 				}
+-				retryGeminiReq, txErr := convertClaudeMessagesToGeminiGenerateContent(strippedClaudeBody, mappedModel)
++				retryGeminiReq, txErr := convertClaudeMessagesToGeminiRequest(strippedClaudeBody, mappedModel, true)
+ 				if txErr == nil {
+ 					logger.LegacyPrintf("service.gemini_messages_compat", "Gemini account %d: detected signature-related 400, retrying with downgraded Claude blocks (%s)", account.ID, stageName)
+ 					// 降级只改写历史块，思考参数沿用客户端原始请求。
+@@ -1010,7 +1027,12 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
+ 	clientDisconnect := false
+ 	streamFinished := false
+ 	if req.Stream {
+-		streamRes, err := s.handleStreamingResponse(c, resp, startTime, originalModel)
++		var streamRes *geminiStreamResult
++		if renderWithAntigravity {
++			streamRes, err = s.handleStreamingResponseWithAntigravity(c, resp, startTime, originalModel)
++		} else {
++			streamRes, err = s.handleStreamingResponse(c, resp, startTime, originalModel)
++		}
+ 		if err != nil {
+ 			return nil, err
+ 		}
+@@ -1034,7 +1056,7 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
+ 				usage = usageObj
+ 			}
+ 		} else {
+-			usage, err = s.handleNonStreamingResponse(c, resp, originalModel)
++			usage, err = s.handleNonStreamingResponse(c, resp, originalModel, renderWithAntigravity)
+ 			if err != nil {
+ 				return nil, err
+ 			}
+@@ -2133,7 +2155,9 @@ type geminiStreamResult struct {
+ 	finished         bool // 断开前已收到上游 finishReason
+ }
+ 
+-func (s *GeminiMessagesCompatService) handleNonStreamingResponse(c *gin.Context, resp *http.Response, originalModel string) (*ClaudeUsage, error) {
++// handleNonStreamingResponse 转换非流式响应。renderWithAntigravity 为 true 时响应体由 antigravity 的非流式处理器渲染，
++// 计费用量仍取自上游 usageMetadata。
++func (s *GeminiMessagesCompatService) handleNonStreamingResponse(c *gin.Context, resp *http.Response, originalModel string, renderWithAntigravity bool) (*ClaudeUsage, error) {
+ 	body, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+ 	if err != nil {
+ 		return nil, s.writeClaudeError(c, http.StatusBadGateway, "upstream_error", "Failed to read upstream response")
+@@ -2150,6 +2174,19 @@ func (s *GeminiMessagesCompatService) handleNonStreamingResponse(c *gin.Context,
+ 	observer.ObserveGemini(unwrappedBody)
+ 	observeGeminiImageOutputs(c, unwrappedBody)
+ 
++	if renderWithAntigravity {
++		claudeResp, _, err := antigravity.TransformGeminiToClaudeWithOptions(unwrappedBody, originalModel, geminiVertexResponseOptions)
++		if err != nil {
++			return nil, s.writeClaudeError(c, http.StatusBadGateway, "upstream_error", "Failed to parse upstream response")
++		}
++		c.Data(http.StatusOK, "application/json", claudeResp)
++		usage := extractGeminiUsage(unwrappedBody)
++		if usage == nil {
++			usage = &ClaudeUsage{}
++		}
++		return usage, nil
++	}
++
+ 	var geminiResp map[string]any
+ 	if err := json.Unmarshal(unwrappedBody, &geminiResp); err != nil {
+ 		return nil, s.writeClaudeError(c, http.StatusBadGateway, "upstream_error", "Failed to parse upstream response")
+@@ -2161,6 +2198,57 @@ func (s *GeminiMessagesCompatService) handleNonStreamingResponse(c *gin.Context,
+ 	return usage, nil
+ }
+ 
++// handleStreamingResponseWithAntigravity 用 antigravity 的流式处理器把上游 SSE 渲染为 Claude SSE。
++// 计费所需的用量（含图片输出 token）、图片张数与结束标记，按 handleStreamingResponse 的口径逐行取自上游。
++func (s *GeminiMessagesCompatService) handleStreamingResponseWithAntigravity(c *gin.Context, resp *http.Response, startTime time.Time, originalModel string) (*geminiStreamResult, error) {
++	var usage *ClaudeUsage
++	finished := false
++	observeLine := func(line string) {
++		payload := strings.TrimSpace(line)
++		if !strings.HasPrefix(payload, "data:") {
++			return
++		}
++		payload = strings.TrimSpace(strings.TrimPrefix(payload, "data:"))
++		if payload == "" || payload == "[DONE]" {
++			return
++		}
++		unwrappedBytes, err := unwrapGeminiResponse([]byte(payload))
++		if err != nil {
++			return
++		}
++		observer := upstreamResponseModelObserverFromContext(c)
++		if observer == nil {
++			observer = beginUpstreamResponseModelObservation(c)
++		}
++		observer.ObserveGemini(unwrappedBytes)
++		observeGeminiImageOutputs(c, unwrappedBytes)
++		if u := extractGeminiUsage(unwrappedBytes); u != nil {
++			usage = u
++		}
++		if gjson.GetBytes(unwrappedBytes, "candidates.0.finishReason").String() != "" {
++			finished = true
++		}
++	}
++
++	streamRes, err := streamGeminiSSEAsClaude(c, resp, startTime, originalModel, s.cfg, observeLine, geminiVertexResponseOptions)
++	if err != nil {
++		return nil, err
++	}
++	// 与 handleStreamingResponse 一致：客户端断开前没有可计费输出时按读取失败返回，不记零用量。
++	if streamRes.clientDisconnect && !usage.hasObservedTokens() && observedGeminiImageOutputs(c) == 0 {
++		return nil, fmt.Errorf("stream read error: %w", context.Canceled)
++	}
++	if usage == nil {
++		usage = &ClaudeUsage{}
++	}
++	return &geminiStreamResult{
++		usage:            usage,
++		firstTokenMs:     streamRes.firstTokenMs,
++		clientDisconnect: streamRes.clientDisconnect,
++		finished:         finished,
++	}, nil
++}
++
+ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, resp *http.Response, startTime time.Time, originalModel string) (*geminiStreamResult, error) {
+ 	c.Header("Content-Type", "text/event-stream")
+ 	c.Header("Cache-Control", "no-cache")
+@@ -3461,6 +3549,12 @@ func mapGeminiFinishReasonToClaudeStopReason(finishReason string) string {
+ }
+ 
+ func convertClaudeMessagesToGeminiGenerateContent(body []byte, model string) ([]byte, error) {
++	return convertClaudeMessagesToGeminiRequest(body, model, false)
++}
++
++// convertClaudeMessagesToGeminiRequest 同 convertClaudeMessagesToGeminiGenerateContent；
++// markedThinkingSignatures 见 convertClaudeMessagesToGeminiContents。
++func convertClaudeMessagesToGeminiRequest(body []byte, model string, markedThinkingSignatures bool) ([]byte, error) {
+ 	var req map[string]any
+ 	if err := json.Unmarshal(body, &req); err != nil {
+ 		return nil, err
+@@ -3469,7 +3563,7 @@ func convertClaudeMessagesToGeminiGenerateContent(body []byte, model string) ([]
+ 	toolUseIDToName := make(map[string]string)
+ 
+ 	systemText := extractClaudeSystemText(req["system"])
+-	contents, err := convertClaudeMessagesToGeminiContents(req["messages"], toolUseIDToName, gemini.SupportsMultimodalFunctionResponses(model))
++	contents, err := convertClaudeMessagesToGeminiContents(req["messages"], toolUseIDToName, gemini.SupportsMultimodalFunctionResponses(model), markedThinkingSignatures)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -3549,13 +3643,17 @@ func extractClaudeSystemText(system any) string {
+ 	}
+ }
+ 
+-func convertClaudeMessagesToGeminiContents(messages any, toolUseIDToName map[string]string, multimodalToolResults bool) ([]any, error) {
++// convertClaudeMessagesToGeminiContents 转换 Claude 历史。markedThinkingSignatures 为 true 时，思考块签名只有带
++// geminiVertexThinkingSignatureMarker 的才回传（去掉标记），tool_use 的签名不受影响。
++func convertClaudeMessagesToGeminiContents(messages any, toolUseIDToName map[string]string, multimodalToolResults bool, markedThinkingSignatures bool) ([]any, error) {
+ 	arr, ok := messages.([]any)
+ 	if !ok {
+ 		return nil, errors.New("messages must be an array")
+ 	}
+ 
+ 	out := make([]any, 0, len(arr))
++	// prevCallIDs 是最近一条 assistant 消息里 tool_use 的 id，按调用顺序。
++	var prevCallIDs []string
+ 	for _, m := range arr {
+ 		mm, ok := m.(map[string]any)
+ 		if !ok {
+@@ -3570,6 +3668,7 @@ func convertClaudeMessagesToGeminiContents(messages any, toolUseIDToName map[str
+ 
+ 		parts := make([]any, 0)
+ 		droppedThinking := false
++		var callIDs []string
+ 		switch content := mm["content"].(type) {
+ 		case string:
+ 			// 字符串形式的 content，保留所有内容（包括空白）
+@@ -3578,6 +3677,12 @@ func convertClaudeMessagesToGeminiContents(messages any, toolUseIDToName map[str
+ 			// 如果只有一个 block，不过滤空白（让上游 API 报错）
+ 			singleBlock := len(content) == 1
+ 			var toolImageParts []any
++			// pendingSignature 是历史思考块携带的真实 thoughtSignature，只交给紧随其后的那个 part；
++			// 该 part 自带签名时作废，并行的后续调用保留占位签名。carriedIndex 是收到它的文本 part。
++			var pendingSignature string
++			carriedIndex := -1
++			var resultPositions []int
++			var resultIDs []string
+ 
+ 			for _, block := range content {
+ 				bm, ok := block.(map[string]any)
+@@ -3587,6 +3692,13 @@ func convertClaudeMessagesToGeminiContents(messages any, toolUseIDToName map[str
+ 				// 历史思考块不回传给 Gemini：Gemini 的思考连续性由 thoughtSignature 承载。
+ 				if bt, _ := bm["type"].(string); bt == "thinking" || bt == "redacted_thinking" {
+ 					droppedThinking = true
++					if sig, ok := historyThinkingSignature(bm, markedThinkingSignatures); ok {
++						// 只带签名的空思考块是 antigravity 为它前面的文本 part 补发的签名。
++						if thinking, _ := bm["thinking"].(string); strings.TrimSpace(thinking) == "" && attachSignatureToTrailingText(parts, sig, carriedIndex) {
++							continue
++						}
++						pendingSignature = sig
++					}
+ 					continue
+ 				}
+ 				bt, _ := bm["type"].(string)
+@@ -3596,7 +3708,13 @@ func convertClaudeMessagesToGeminiContents(messages any, toolUseIDToName map[str
+ 						// 单个 block 时保留所有内容（包括空白）
+ 						// 多个 blocks 时过滤掉空白
+ 						if singleBlock || strings.TrimSpace(text) != "" {
+-							parts = append(parts, map[string]any{"text": text})
++							part := map[string]any{"text": text}
++							if pendingSignature != "" {
++								part["thoughtSignature"] = pendingSignature
++								pendingSignature = ""
++								carriedIndex = len(parts)
++							}
++							parts = append(parts, part)
+ 						}
+ 					}
+ 				case "tool_use":
+@@ -3605,8 +3723,13 @@ func convertClaudeMessagesToGeminiContents(messages any, toolUseIDToName map[str
+ 					if strings.TrimSpace(id) != "" && strings.TrimSpace(name) != "" {
+ 						toolUseIDToName[id] = name
+ 					}
++					callIDs = append(callIDs, id)
+ 					signature, _ := bm["signature"].(string)
+ 					signature = strings.TrimSpace(signature)
++					if signature == "" {
++						signature = pendingSignature
++					}
++					pendingSignature = ""
+ 					if signature == "" {
+ 						signature = geminiDummyThoughtSignature
+ 					}
+@@ -3624,19 +3747,25 @@ func convertClaudeMessagesToGeminiContents(messages any, toolUseIDToName map[str
+ 						name = "tool"
+ 					}
+ 					text := extractClaudeContentText(bm["content"])
+-					images := extractClaudeToolResultImageParts(bm["content"])
+-					if text == "" && len(images) > 0 && !multimodalToolResults {
++					media := extractClaudeToolResultMediaParts(bm["content"])
++					if text == "" && len(media) > 0 && !multimodalToolResults {
+ 						text = "[image attached below]"
+ 					}
++					result := map[string]any{"content": text}
++					if isError, _ := bm["is_error"].(bool); isError {
++						result = map[string]any{"error": text}
++					}
+ 					response := map[string]any{
+ 						"name":     name,
+-						"response": map[string]any{"content": text},
++						"response": result,
+ 					}
+-					if multimodalToolResults && len(images) > 0 {
+-						response["parts"] = images
++					if multimodalToolResults && len(media) > 0 {
++						response["parts"] = media
+ 					} else {
+-						toolImageParts = append(toolImageParts, images...)
++						toolImageParts = append(toolImageParts, media...)
+ 					}
++					resultPositions = append(resultPositions, len(parts))
++					resultIDs = append(resultIDs, toolUseID)
+ 					parts = append(parts, map[string]any{"functionResponse": response})
+ 				case "image":
+ 					if src, ok := bm["source"].(map[string]any); ok {
+@@ -3653,6 +3782,12 @@ func convertClaudeMessagesToGeminiContents(messages any, toolUseIDToName map[str
+ 							}
+ 						}
+ 					}
++				case "document":
++					if part := claudeDocumentToGeminiPart(bm); part != nil {
++						parts = append(parts, part)
++					} else if b, err := json.Marshal(bm); err == nil {
++						parts = append(parts, map[string]any{"text": string(b)})
++					}
+ 				default:
+ 					// best-effort: preserve unknown blocks as text
+ 					if b, err := json.Marshal(bm); err == nil {
+@@ -3660,10 +3795,14 @@ func convertClaudeMessagesToGeminiContents(messages any, toolUseIDToName map[str
+ 					}
+ 				}
+ 			}
++			orderGeminiFunctionResponsesByCalls(parts, resultPositions, resultIDs, prevCallIDs)
+ 			parts = append(parts, toolImageParts...)
+ 		default:
+ 			// ignore
+ 		}
++		if gRole == "model" {
++			prevCallIDs = callIDs
++		}
+ 		// 只含思考块的消息去掉思考后为空，整条跳过（Gemini 拒收空 parts）。
+ 		if droppedThinking && len(parts) == 0 {
+ 			continue
+@@ -3729,7 +3868,105 @@ func extractClaudeContentText(v any) string {
+ 	}
+ }
+ 
+-func extractClaudeToolResultImageParts(v any) []any {
++// historyThinkingSignature 返回历史思考块上能回传给 Gemini 的签名。marked 为 true 时只认带
++// geminiVertexThinkingSignatureMarker 的签名，并去掉标记。
++func historyThinkingSignature(block map[string]any, marked bool) (string, bool) {
++	signature, _ := block["signature"].(string)
++	signature = strings.TrimSpace(signature)
++	if marked {
++		unmarked, found := strings.CutPrefix(signature, geminiVertexThinkingSignatureMarker)
++		if !found {
++			return "", false
++		}
++		signature = strings.TrimSpace(unmarked)
++	}
++	return signature, isRealGeminiThoughtSignature(signature)
++}
++
++// isRealGeminiThoughtSignature 判断历史块上的签名能否回传：空串与占位签名不算。
++func isRealGeminiThoughtSignature(signature string) bool {
++	signature = strings.TrimSpace(signature)
++	return signature != "" && signature != geminiDummyThoughtSignature
++}
++
++// attachSignatureToTrailingText 把签名挂到 parts 末尾的文本 part 上，成功时返回 true。该 part 已有签名时，
++// 只有签名是从前面思考块转来的（下标为 carriedIndex）才被覆盖：紧随文本的签名块才是这段文本自己的签名。
++func attachSignatureToTrailingText(parts []any, signature string, carriedIndex int) bool {
++	if len(parts) == 0 {
++		return false
++	}
++	last, ok := parts[len(parts)-1].(map[string]any)
++	if !ok {
++		return false
++	}
++	if _, isText := last["text"]; !isText || (last["thoughtSignature"] != nil && carriedIndex != len(parts)-1) {
++		return false
++	}
++	last["thoughtSignature"] = signature
++	return true
++}
++
++// orderGeminiFunctionResponsesByCalls 把 user 消息里的 functionResponse 按上一条 model 消息的
++// functionCall 顺序重排（按 tool_use_id 匹配），未知 id 的结果排在其后；其它 part 位置不变。
++// 发往 Vertex v1 的 functionCall/functionResponse 不带 id，同名并行调用只能按位置对应。
++func orderGeminiFunctionResponsesByCalls(parts []any, positions []int, resultIDs []string, callIDs []string) {
++	if len(positions) < 2 || len(callIDs) == 0 {
++		return
++	}
++	callOrder := make(map[string]int, len(callIDs))
++	for i, id := range callIDs {
++		if _, seen := callOrder[id]; !seen && id != "" {
++			callOrder[id] = i
++		}
++	}
++	order := make([]int, len(positions))
++	for i := range order {
++		order[i] = i
++	}
++	sort.SliceStable(order, func(a, b int) bool {
++		rankA, knownA := callOrder[resultIDs[order[a]]]
++		rankB, knownB := callOrder[resultIDs[order[b]]]
++		if knownA != knownB {
++			return knownA
++		}
++		return knownA && rankA < rankB
++	})
++	results := make([]any, len(positions))
++	for i, pos := range positions {
++		results[i] = parts[pos]
++	}
++	for i, pos := range positions {
++		parts[pos] = results[order[i]]
++	}
++}
++
++// claudeDocumentToGeminiPart 转换 document 块：base64 来源转为 inlineData，纯文本来源转为 text part；
++// 其它来源返回 nil。
++func claudeDocumentToGeminiPart(block map[string]any) map[string]any {
++	source, ok := block["source"].(map[string]any)
++	if !ok {
++		return nil
++	}
++	data, _ := source["data"].(string)
++	switch sourceType, _ := source["type"].(string); sourceType {
++	case "base64":
++		mediaType, _ := source["media_type"].(string)
++		if mediaType == "" || data == "" {
++			return nil
++		}
++		return map[string]any{"inlineData": map[string]any{"mimeType": mediaType, "data": data}}
++	case "text":
++		if data == "" {
++			return nil
++		}
++		return map[string]any{"text": data}
++	default:
++		return nil
++	}
++}
++
++// extractClaudeToolResultMediaParts 取出 tool_result 里的图片与 base64 文档，按出现顺序。
++func extractClaudeToolResultMediaParts(v any) []any {
+ 	arr, ok := v.([]any)
+ 	if !ok {
+ 		return nil
+@@ -3738,7 +3975,18 @@ func extractClaudeToolResultImageParts(v any) []any {
+ 	parts := make([]any, 0)
+ 	for _, part := range arr {
+ 		pm, ok := part.(map[string]any)
+-		if !ok || pm["type"] != "image" {
++		if !ok {
++			continue
++		}
++		if pm["type"] == "document" {
++			if source, _ := pm["source"].(map[string]any); source["type"] == "base64" {
++				if documentPart := claudeDocumentToGeminiPart(pm); documentPart != nil {
++					parts = append(parts, documentPart)
++				}
++			}
++			continue
++		}
++		if pm["type"] != "image" {
+ 			continue
+ 		}
+ 		source, ok := pm["source"].(map[string]any)
+diff --git a/backend/internal/service/gemini_messages_history_test.go b/backend/internal/service/gemini_messages_history_test.go
+new file mode 100644
+index 000000000..3f3aec6da
+--- /dev/null
++++ b/backend/internal/service/gemini_messages_history_test.go
+@@ -0,0 +1,232 @@
++//go:build unit
++
++package service
++
++import (
++	"encoding/json"
++	"testing"
++
++	"github.com/stretchr/testify/require"
++	"github.com/tidwall/gjson"
++)
++
++// geminiHistoryReplayMessages copies the block shapes of a captured Claude Code
++// session: signature echoes, parallel same-name calls whose results come back
++// in completion order, a PDF read, an error result and a tool_reference result.
++const geminiHistoryReplayMessages = `[
++	{"role":"user","content":[{"type":"text","text":"Read the files I name, then report."}]},
++	{"role":"assistant","content":[
++		{"type":"thinking","thinking":"one","signature":"SIG_1"},
++		{"type":"tool_use","id":"toolu_p1","name":"Read","input":{"file_path":"/work/a.txt"},"signature":"TOOLSIG_1"}]},
++	{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_p1","content":"1\tA contents"}]},
++	{"role":"assistant","content":[
++		{"type":"thinking","thinking":"two","signature":"SIG_2"},
++		{"type":"text","text":"Reading two files."},
++		{"type":"tool_use","id":"toolu_p2a","name":"Read","input":{"file_path":"/work/b.txt"}},
++		{"type":"tool_use","id":"toolu_p2b","name":"Read","input":{"file_path":"/work/probe.pdf"}}]},
++	{"role":"user","content":[
++		{"type":"tool_result","tool_use_id":"toolu_p2a","content":"1\tB contents"},
++		{"type":"tool_result","tool_use_id":"toolu_p2b","content":[
++			{"type":"text","text":"PDF file read: /work/probe.pdf (589 bytes)"},
++			{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"JVBERi0xLjQK"}}]}]},
++	{"role":"assistant","content":[
++		{"type":"redacted_thinking","data":"REDACTED_3"},
++		{"type":"tool_use","id":"toolu_p3a","name":"Read","input":{"file_path":"/work/probe.png"}},
++		{"type":"tool_use","id":"toolu_p3b","name":"Read","input":{"file_path":"/work/missing.txt"}}]},
++	{"role":"user","content":[
++		{"type":"tool_result","tool_use_id":"toolu_p3b","is_error":true,"content":"File does not exist."},
++		{"type":"text","text":"Between the results."},
++		{"type":"tool_result","tool_use_id":"toolu_unknown","content":"orphan"},
++		{"type":"tool_result","tool_use_id":"toolu_p3a","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"iVBORw0KGgo="}}]}]},
++	{"role":"assistant","content":[
++		{"type":"thinking","thinking":"four","signature":"skip_thought_signature_validator"},
++		{"type":"text","text":"Searching."},
++		{"type":"thinking","thinking":"","signature":"SIG_TEXT"},
++		{"type":"tool_use","id":"toolu_p4","name":"ToolSearch","input":{"query":"select:ask"},"signature":"TOOLSIG_4"},
++		{"type":"text","text":"Loaded."},
++		{"type":"thinking","thinking":"","signature":"SIG_TAIL"}]},
++	{"role":"user","content":[
++		{"type":"tool_result","tool_use_id":"toolu_p4","content":[{"type":"tool_reference","tool_name":"ask"}]},
++		{"type":"text","text":"Tool loaded."}]}
++]`
++
++func convertGeminiHistoryReplay(t *testing.T, model string) []gjson.Result {
++	t.Helper()
++	body := `{"model":"` + model + `","max_tokens":1024,"messages":` + geminiHistoryReplayMessages + `}`
++	out, err := convertClaudeMessagesToGeminiGenerateContent([]byte(body), model)
++	require.NoError(t, err)
++	return gjson.GetBytes(out, "contents").Array()
++}
++
++func TestConvertClaudeMessagesToGeminiContents_ReplaysCapturedHistory(t *testing.T) {
++	contents := convertGeminiHistoryReplay(t, "gemini-4-neon")
++
++	tests := []struct {
++		name  string
++		check func(t *testing.T)
++	}{
++		{
++			name: "results follow the call order of the previous model turn, unknown ids last, other parts stay",
++			check: func(t *testing.T) {
++				parts := contents[6].Get("parts").Array()
++				require.Len(t, parts, 4)
++				require.Equal(t, "", parts[0].Get("functionResponse.response.error").String(), "p3a result comes first")
++				require.Equal(t, "image/png", parts[0].Get("functionResponse.parts.0.inlineData.mimeType").String())
++				require.Equal(t, "Between the results.", parts[1].Get("text").String())
++				require.Equal(t, "File does not exist.", parts[2].Get("functionResponse.response.error").String())
++				require.Equal(t, "orphan", parts[3].Get("functionResponse.response.content").String())
++			},
++		},
++		{
++			name: "is_error is sent as response.error, success as response.content",
++			check: func(t *testing.T) {
++				errResult := contents[6].Get("parts.2.functionResponse.response")
++				require.False(t, errResult.Get("content").Exists())
++				require.Equal(t, "File does not exist.", errResult.Get("error").String())
++				require.Equal(t, "1\tA contents", contents[2].Get("parts.0.functionResponse.response.content").String())
++			},
++		},
++		{
++			name: "a PDF result keeps its text and travels in functionResponse.parts",
++			check: func(t *testing.T) {
++				pdf := contents[4].Get("parts.1.functionResponse")
++				require.Equal(t, "PDF file read: /work/probe.pdf (589 bytes)", pdf.Get("response.content").String())
++				require.Equal(t, "application/pdf", pdf.Get("parts.0.inlineData.mimeType").String())
++				require.Equal(t, "JVBERi0xLjQK", pdf.Get("parts.0.inlineData.data").String())
++				require.Len(t, contents[4].Get("parts").Array(), 2, "no trailing media part on multimodal models")
++			},
++		},
++		{
++			name: "a real thinking signature rides on the next part and the parallel sibling keeps the dummy",
++			check: func(t *testing.T) {
++				parts := contents[3].Get("parts").Array()
++				require.Equal(t, "SIG_2", parts[0].Get("thoughtSignature").String())
++				require.Equal(t, "Reading two files.", parts[0].Get("text").String())
++				require.Equal(t, geminiDummyThoughtSignature, parts[1].Get("thoughtSignature").String())
++				require.Equal(t, geminiDummyThoughtSignature, parts[2].Get("thoughtSignature").String())
++			},
++		},
++		{
++			name: "tool_use.signature wins over the thinking signature",
++			check: func(t *testing.T) {
++				require.Equal(t, "TOOLSIG_1", contents[1].Get("parts.0.thoughtSignature").String())
++				require.Len(t, contents[1].Get("parts").Array(), 1)
++			},
++		},
++		{
++			name: "dummy and redacted signatures are not attached, text signatures go back to their text",
++			check: func(t *testing.T) {
++				require.Equal(t, geminiDummyThoughtSignature, contents[5].Get("parts.0.thoughtSignature").String())
++				parts := contents[7].Get("parts").Array()
++				require.Len(t, parts, 3)
++				require.Equal(t, "Searching.", parts[0].Get("text").String())
++				require.Equal(t, "SIG_TEXT", parts[0].Get("thoughtSignature").String(), "the dummy is not a real signature; the signature block after a text belongs to it")
++				require.Equal(t, "TOOLSIG_4", parts[1].Get("thoughtSignature").String())
++				require.Equal(t, "Loaded.", parts[2].Get("text").String())
++				require.Equal(t, "SIG_TAIL", parts[2].Get("thoughtSignature").String())
++			},
++		},
++		{
++			name: "ids stay stripped for Vertex v1",
++			check: func(t *testing.T) {
++				for _, content := range contents {
++					for _, part := range content.Get("parts").Array() {
++						require.False(t, part.Get("functionCall.id").Exists())
++						require.False(t, part.Get("functionResponse.id").Exists())
++					}
++				}
++			},
++		},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, tt.check)
++	}
++}
++
++func TestConvertClaudeMessagesToGeminiContents_ThinkingSignatureGoesOnlyToTheNextPart(t *testing.T) {
++	tests := []struct {
++		name    string
++		blocks  string
++		wantSig []string
++	}{
++		{
++			name:    "unsigned first call takes it, the sibling keeps the dummy",
++			blocks:  `{"type":"thinking","thinking":"plan","signature":"SIG_T"},{"type":"tool_use","id":"a","name":"Read","input":{}},{"type":"tool_use","id":"b","name":"Read","input":{}}`,
++			wantSig: []string{"SIG_T", geminiDummyThoughtSignature},
++		},
++		{
++			name:    "a signed first call drops it, the sibling keeps the dummy",
++			blocks:  `{"type":"thinking","thinking":"plan","signature":"SIG_T"},{"type":"tool_use","id":"a","name":"Read","input":{},"signature":"SIG_A"},{"type":"tool_use","id":"b","name":"Read","input":{}}`,
++			wantSig: []string{"SIG_A", geminiDummyThoughtSignature},
++		},
++		{
++			name:    "a text's own signature block replaces the carried one",
++			blocks:  `{"type":"thinking","thinking":"plan","signature":"SIG_T"},{"type":"text","text":"Answer"},{"type":"thinking","thinking":"","signature":"SIG_TEXT"}`,
++			wantSig: []string{"SIG_TEXT"},
++		},
++		{
++			name:    "a text that already has its own signature keeps it",
++			blocks:  `{"type":"text","text":"One"},{"type":"thinking","thinking":"","signature":"SIG_ONE"},{"type":"thinking","thinking":"","signature":"SIG_LATE"},{"type":"text","text":"Two"}`,
++			wantSig: []string{"SIG_ONE", "SIG_LATE"},
++		},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			body := `{"messages":[{"role":"user","content":"go"},{"role":"assistant","content":[` + tt.blocks + `]}]}`
++			out, err := convertClaudeMessagesToGeminiGenerateContent([]byte(body), "gemini-4-neon")
++			require.NoError(t, err)
++			var got []string
++			for _, part := range gjson.GetBytes(out, "contents.1.parts").Array() {
++				got = append(got, part.Get("thoughtSignature").String())
++			}
++			require.Equal(t, tt.wantSig, got)
++		})
++	}
++}
++
++func TestConvertClaudeMessagesToGeminiContents_OlderModelsGetToolMediaAsTrailingParts(t *testing.T) {
++	contents := convertGeminiHistoryReplay(t, "gemini-2.5-flash")
++	pdfTurn := contents[4].Get("parts").Array()
++	require.Len(t, pdfTurn, 3)
++	require.False(t, pdfTurn[1].Get("functionResponse.parts").Exists())
++	require.Equal(t, "PDF file read: /work/probe.pdf (589 bytes)", pdfTurn[1].Get("functionResponse.response.content").String())
++	require.Equal(t, "application/pdf", pdfTurn[2].Get("inlineData.mimeType").String())
++}
++
++func TestConvertClaudeMessagesToGeminiContents_TopLevelDocuments(t *testing.T) {
++	tests := []struct {
++		name     string
++		document string
++		want     string
++	}{
++		{
++			name:     "base64 PDF becomes inlineData",
++			document: `{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"JVBERi0xLjQK"}}`,
++			want:     `{"inlineData":{"mimeType":"application/pdf","data":"JVBERi0xLjQK"}}`,
++		},
++		{
++			name:     "text source becomes a text part",
++			document: `{"type":"document","source":{"type":"text","media_type":"text/plain","data":"Line one."}}`,
++			want:     `{"text":"Line one."}`,
++		},
++		{
++			name:     "other sources keep the JSON text fallback",
++			document: `{"type":"document","source":{"type":"url","url":"https://example.com/a.pdf"}}`,
++			want:     `{"text":"{\"source\":{\"type\":\"url\",\"url\":\"https://example.com/a.pdf\"},\"type\":\"document\"}"}`,
++		},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			body := `{"messages":[{"role":"user","content":[{"type":"text","text":"Summarize."},` + tt.document + `]}]}`
++			out, err := convertClaudeMessagesToGeminiGenerateContent([]byte(body), "gemini-4-neon")
++			require.NoError(t, err)
++			parts := gjson.GetBytes(out, "contents.0.parts").Array()
++			require.Len(t, parts, 2)
++			var got map[string]any
++			require.NoError(t, json.Unmarshal([]byte(parts[1].Raw), &got))
++			gotJSON, err := json.Marshal(got)
++			require.NoError(t, err)
++			require.JSONEq(t, tt.want, string(gotJSON))
++		})
++	}
++}
+diff --git a/backend/internal/service/gemini_messages_vertex_finish_test.go b/backend/internal/service/gemini_messages_vertex_finish_test.go
+new file mode 100644
+index 000000000..9a5d1ffb0
+--- /dev/null
++++ b/backend/internal/service/gemini_messages_vertex_finish_test.go
+@@ -0,0 +1,57 @@
++//go:build unit
++
++package service
++
++import (
++	"context"
++	"net/http"
++	"testing"
++
++	"github.com/stretchr/testify/require"
++)
++
++func TestGeminiCompatForward_VertexFinishReasonsReachClaudeCode(t *testing.T) {
++	const streamBody = `{"model":"gemini-4-neon","max_tokens":64,"stream":true,"messages":[{"role":"user","content":"hi"}]}`
++	const nonStreamBody = `{"model":"gemini-4-neon","max_tokens":64,"stream":false,"messages":[{"role":"user","content":"hi"}]}`
++
++	t.Run("stream SAFETY becomes refusal", func(t *testing.T) {
++		upstream := geminiTestSSE(`{"candidates":[{"content":{"role":"model","parts":[{"text":"I can"}]},"finishReason":"SAFETY"}],"usageMetadata":{"promptTokenCount":9,"candidatesTokenCount":2}}`)
++		svc, _, c, rec := newGeminiVertexMessagesTestForward(t, upstream)
++		_, err := svc.Forward(context.Background(), c, geminiVertexAPIKeyTestAccount(""), []byte(streamBody))
++		require.NoError(t, err)
++		deltas := claudeTestEventsOfType(claudeTestSSEEvents(t, rec.Body.String()), "message_delta")
++		require.Len(t, deltas, 1)
++		require.Equal(t, "refusal", deltas[0].Get("delta.stop_reason").String())
++	})
++
++	t.Run("stream MALFORMED_FUNCTION_CALL without content becomes a retryable error event", func(t *testing.T) {
++		upstream := geminiTestSSE(`{"candidates":[{"content":{"role":"model","parts":[]},"finishReason":"MALFORMED_FUNCTION_CALL"}],"usageMetadata":{"promptTokenCount":9}}`)
++		svc, _, c, rec := newGeminiVertexMessagesTestForward(t, upstream)
++		result, err := svc.Forward(context.Background(), c, geminiVertexAPIKeyTestAccount(""), []byte(streamBody))
++		require.NoError(t, err)
++		require.Equal(t, 9, result.Usage.InputTokens)
++		events := claudeTestSSEEvents(t, rec.Body.String())
++		require.Equal(t, "message_start", events[0].Get("type").String())
++		last := events[len(events)-1]
++		require.Equal(t, "error", last.Get("type").String())
++		require.Equal(t, "api_error", last.Get("error.type").String())
++		require.Empty(t, claudeTestEventsOfType(events, "message_stop"))
++	})
++
++	t.Run("non-stream UNEXPECTED_TOOL_CALL without content becomes a 5xx", func(t *testing.T) {
++		upstream := `{"candidates":[{"content":{"role":"model","parts":[]},"finishReason":"UNEXPECTED_TOOL_CALL"}],"usageMetadata":{"promptTokenCount":9}}`
++		svc, _, c, rec := newGeminiVertexMessagesTestForward(t, upstream)
++		_, err := svc.Forward(context.Background(), c, geminiVertexAPIKeyTestAccount(""), []byte(nonStreamBody))
++		require.Error(t, err)
++		require.Equal(t, http.StatusBadGateway, rec.Code)
++	})
++
++	t.Run("non-stream prompt block becomes refusal", func(t *testing.T) {
++		upstream := `{"promptFeedback":{"blockReason":"SAFETY"},"usageMetadata":{"promptTokenCount":9}}`
++		svc, _, c, rec := newGeminiVertexMessagesTestForward(t, upstream)
++		_, err := svc.Forward(context.Background(), c, geminiVertexAPIKeyTestAccount(""), []byte(nonStreamBody))
++		require.NoError(t, err)
++		require.Equal(t, http.StatusOK, rec.Code)
++		require.Contains(t, rec.Body.String(), `"stop_reason":"refusal"`)
++	})
++}
+diff --git a/backend/internal/service/gemini_messages_vertex_render_test.go b/backend/internal/service/gemini_messages_vertex_render_test.go
+new file mode 100644
+index 000000000..34823b809
+--- /dev/null
++++ b/backend/internal/service/gemini_messages_vertex_render_test.go
+@@ -0,0 +1,296 @@
++//go:build unit
++
++package service
++
++import (
++	"context"
++	"encoding/json"
++	"errors"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"testing"
++
++	"github.com/gin-gonic/gin"
++	"github.com/stretchr/testify/require"
++	"github.com/tidwall/gjson"
++)
++
++func newGeminiVertexMessagesTestForward(t *testing.T, upstreamBody string) (*GeminiMessagesCompatService, *geminiCompatHTTPUpstreamStub, *gin.Context, *httptest.ResponseRecorder) {
++	t.Helper()
++	gin.SetMode(gin.TestMode)
++	svc, httpStub := newGeminiVertexAPIKeyTestService()
++	contentType := "application/json"
++	if strings.HasPrefix(upstreamBody, "data:") {
++		contentType = "text/event-stream"
++	}
++	httpStub.response = &http.Response{
++		StatusCode: http.StatusOK,
++		Header:     http.Header{"Content-Type": []string{contentType}},
++		Body:       io.NopCloser(strings.NewReader(upstreamBody)),
++	}
++	rec := httptest.NewRecorder()
++	c, _ := gin.CreateTestContext(rec)
++	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
++	return svc, httpStub, c, rec
++}
++
++func geminiTestSSE(chunks ...string) string {
++	var b strings.Builder
++	for _, chunk := range chunks {
++		b.WriteString("data: " + chunk + "\n\n")
++	}
++	return b.String()
++}
++
++// claudeTestSSEEvents 返回客户端 SSE 里每个 data 负载，按出现顺序。
++func claudeTestSSEEvents(t *testing.T, body string) []gjson.Result {
++	t.Helper()
++	var events []gjson.Result
++	for _, payload := range collectSSEDataPayloads(t, body) {
++		events = append(events, gjson.Parse(payload))
++	}
++	return events
++}
++
++func claudeTestEventsOfType(events []gjson.Result, eventType string) []gjson.Result {
++	var out []gjson.Result
++	for _, event := range events {
++		if event.Get("type").String() == eventType {
++			out = append(out, event)
++		}
++	}
++	return out
++}
++
++func claudeTestDeltas(events []gjson.Result, deltaType string) []gjson.Result {
++	var out []gjson.Result
++	for _, event := range claudeTestEventsOfType(events, "content_block_delta") {
++		if event.Get("delta.type").String() == deltaType {
++			out = append(out, event.Get("delta"))
++		}
++	}
++	return out
++}
++
++func TestGeminiCompatForward_VertexStreamRendersSignaturesAndCacheUsage(t *testing.T) {
++	const reqBody = `{"model":"gemini-4-neon","max_tokens":1024,"stream":true,"thinking":{"type":"adaptive"},"messages":[{"role":"user","content":"read the file"}]}`
++
++	tests := []struct {
++		name           string
++		chunks         []string
++		wantStop       string
++		wantUsage      ClaudeUsage
++		wantImageCount int
++		check          func(t *testing.T, events []gjson.Result)
++	}{
++		{
++			name: "signed function call, trailing text-part signature dropped, growing cache and thought usage",
++			chunks: []string{
++				`{"candidates":[{"content":{"role":"model","parts":[{"text":"Planning.","thought":true}]}}],"usageMetadata":{"promptTokenCount":1000,"cachedContentTokenCount":600,"thoughtsTokenCount":5}}`,
++				`{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"Read","args":{"file_path":"/tmp/a.txt"}},"thoughtSignature":"SIG_CALL"}]}}],"usageMetadata":{"promptTokenCount":1000,"cachedContentTokenCount":800,"candidatesTokenCount":10,"thoughtsTokenCount":12}}`,
++				`{"candidates":[{"content":{"role":"model","parts":[{"text":"","thoughtSignature":"SIG_TAIL"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":1000,"cachedContentTokenCount":800,"candidatesTokenCount":12,"thoughtsTokenCount":12}}`,
++			},
++			wantStop:  "tool_use",
++			wantUsage: ClaudeUsage{InputTokens: 200, OutputTokens: 24, CacheReadInputTokens: 800},
++			check: func(t *testing.T, events []gjson.Result) {
++				thinking := claudeTestDeltas(events, "thinking_delta")
++				require.NotEmpty(t, thinking)
++				require.Equal(t, "Planning.", thinking[0].Get("thinking").String())
++
++				var toolUse gjson.Result
++				for _, start := range claudeTestEventsOfType(events, "content_block_start") {
++					if start.Get("content_block.type").String() == "tool_use" {
++						toolUse = start.Get("content_block")
++					}
++				}
++				require.True(t, toolUse.Exists(), "tool_use block missing")
++				require.Equal(t, "Read", toolUse.Get("name").String())
++				require.Equal(t, "SIG_CALL", toolUse.Get("signature").String())
++
++				args := claudeTestDeltas(events, "input_json_delta")
++				require.Len(t, args, 1)
++				require.JSONEq(t, `{"file_path":"/tmp/a.txt"}`, args[0].Get("partial_json").String())
++
++				require.Empty(t, claudeTestDeltas(events, "signature_delta"), "the trailing text-part signature does not reach the client")
++				starts := claudeTestEventsOfType(events, "content_block_start")
++				require.Equal(t, "tool_use", starts[len(starts)-1].Get("content_block.type").String())
++			},
++		},
++		{
++			name: "thought signature closes the thinking block and repeated text prefixes are kept",
++			chunks: []string{
++				`{"candidates":[{"content":{"role":"model","parts":[{"text":"Let me think.","thought":true,"thoughtSignature":"SIG_THOUGHT"}]}}]}`,
++				`{"candidates":[{"content":{"role":"model","parts":[{"text":"ab"}]}}]}`,
++				`{"candidates":[{"content":{"role":"model","parts":[{"text":"a"}]},"finishReason":"MAX_TOKENS"}],"usageMetadata":{"promptTokenCount":50,"candidatesTokenCount":3,"thoughtsTokenCount":4}}`,
++			},
++			wantStop:  "max_tokens",
++			wantUsage: ClaudeUsage{InputTokens: 50, OutputTokens: 7},
++			check: func(t *testing.T, events []gjson.Result) {
++				signatures := claudeTestDeltas(events, "signature_delta")
++				require.Len(t, signatures, 1)
++				require.Equal(t, geminiVertexThinkingSignatureMarker+"SIG_THOUGHT", signatures[0].Get("signature").String())
++
++				var text strings.Builder
++				for _, delta := range claudeTestDeltas(events, "text_delta") {
++					text.WriteString(delta.Get("text").String())
++				}
++				require.Equal(t, "aba", text.String())
++			},
++		},
++		{
++			name: "web search grounding sources reach the client",
++			chunks: []string{
++				`{"candidates":[{"content":{"role":"model","parts":[{"text":"It is sunny."}]},"finishReason":"STOP","groundingMetadata":{"webSearchQueries":["weather today"],"groundingChunks":[{"web":{"title":"Weather","uri":"https://weather.example/today"}}]}}],"usageMetadata":{"promptTokenCount":20,"candidatesTokenCount":4}}`,
++			},
++			wantStop:  "end_turn",
++			wantUsage: ClaudeUsage{InputTokens: 20, OutputTokens: 4},
++			check: func(t *testing.T, events []gjson.Result) {
++				var text strings.Builder
++				for _, delta := range claudeTestDeltas(events, "text_delta") {
++					text.WriteString(delta.Get("text").String())
++				}
++				require.Contains(t, text.String(), "weather today")
++				require.Contains(t, text.String(), "[Weather](https://weather.example/today)")
++			},
++		},
++		{
++			name: "image output tokens and image count are billed from upstream usage",
++			chunks: []string{
++				`{"candidates":[{"content":{"role":"model","parts":[{"inlineData":{"mimeType":"image/png","data":"aGVsbG8="}}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":1290,"candidatesTokensDetails":[{"modality":"IMAGE","tokenCount":1290}]}}`,
++			},
++			wantStop:       "end_turn",
++			wantUsage:      ClaudeUsage{InputTokens: 10, OutputTokens: 1290, ImageOutputTokens: 1290},
++			wantImageCount: 1,
++		},
++	}
++
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			svc, httpStub, c, rec := newGeminiVertexMessagesTestForward(t, geminiTestSSE(tt.chunks...))
++
++			result, err := svc.Forward(context.Background(), c, geminiVertexAPIKeyTestAccount(""), []byte(reqBody))
++			require.NoError(t, err)
++			require.NotNil(t, result)
++			require.True(t, strings.HasSuffix(httpStub.lastReq.URL.String(), ":streamGenerateContent?alt=sse"))
++
++			events := claudeTestSSEEvents(t, rec.Body.String())
++			require.Equal(t, "message_start", events[0].Get("type").String())
++			require.Equal(t, "message_stop", events[len(events)-1].Get("type").String())
++			messageDeltas := claudeTestEventsOfType(events, "message_delta")
++			require.Len(t, messageDeltas, 1)
++			final := messageDeltas[0]
++			require.Equal(t, tt.wantStop, final.Get("delta.stop_reason").String())
++			require.Equal(t, int64(tt.wantUsage.InputTokens), final.Get("usage.input_tokens").Int())
++			require.Equal(t, int64(tt.wantUsage.OutputTokens), final.Get("usage.output_tokens").Int())
++			require.Equal(t, int64(tt.wantUsage.CacheReadInputTokens), final.Get("usage.cache_read_input_tokens").Int())
++
++			require.Equal(t, tt.wantUsage.InputTokens, result.Usage.InputTokens)
++			require.Equal(t, tt.wantUsage.OutputTokens, result.Usage.OutputTokens)
++			require.Equal(t, tt.wantUsage.CacheReadInputTokens, result.Usage.CacheReadInputTokens)
++			require.Equal(t, tt.wantUsage.ImageOutputTokens, result.Usage.ImageOutputTokens)
++			require.Equal(t, tt.wantImageCount, result.ImageCount)
++			require.NotNil(t, result.FirstTokenMs)
++
++			if tt.check != nil {
++				tt.check(t, events)
++			}
++		})
++	}
++}
++
++func TestGeminiCompatForward_VertexNonStreamRendersThinkingSignatureAndEmptyInput(t *testing.T) {
++	const reqBody = `{"model":"gemini-4-neon","max_tokens":1024,"stream":false,"thinking":{"type":"adaptive"},"messages":[{"role":"user","content":"list todos"}]}`
++	const upstream = `{"candidates":[{"content":{"role":"model","parts":[{"text":"Planning.","thought":true,"thoughtSignature":"SIG_THOUGHT"},{"functionCall":{"name":"TodoRead"},"thoughtSignature":"SIG_CALL"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":1000,"cachedContentTokenCount":800,"candidatesTokenCount":7,"thoughtsTokenCount":3}}`
++
++	svc, httpStub, c, rec := newGeminiVertexMessagesTestForward(t, upstream)
++	result, err := svc.Forward(context.Background(), c, geminiVertexAPIKeyTestAccount(""), []byte(reqBody))
++	require.NoError(t, err)
++	require.Equal(t, http.StatusOK, rec.Code)
++
++	require.True(t, strings.HasSuffix(httpStub.lastReq.URL.String(), ":generateContent"))
++	sent, err := io.ReadAll(httpStub.lastReq.Body)
++	require.NoError(t, err)
++	require.True(t, gjson.GetBytes(sent, "generationConfig.thinkingConfig.includeThoughts").Bool(), "non-stream requests must ask for thoughts")
++
++	var resp map[string]any
++	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
++	require.Equal(t, "tool_use", resp["stop_reason"])
++	content, ok := resp["content"].([]any)
++	require.True(t, ok)
++	require.Len(t, content, 2)
++
++	thinking := content[0].(map[string]any)
++	require.Equal(t, "thinking", thinking["type"])
++	require.Equal(t, "Planning.", thinking["thinking"])
++	require.Equal(t, geminiVertexThinkingSignatureMarker+"SIG_THOUGHT", thinking["signature"])
++
++	toolUse := content[1].(map[string]any)
++	require.Equal(t, "tool_use", toolUse["type"])
++	require.Equal(t, "TodoRead", toolUse["name"])
++	require.Equal(t, "SIG_CALL", toolUse["signature"])
++	require.Contains(t, toolUse, "input")
++	require.Equal(t, map[string]any{}, toolUse["input"])
++
++	usage := resp["usage"].(map[string]any)
++	require.Equal(t, float64(200), usage["input_tokens"])
++	require.Equal(t, float64(10), usage["output_tokens"])
++	require.Equal(t, float64(800), usage["cache_read_input_tokens"])
++
++	require.Equal(t, 200, result.Usage.InputTokens)
++	require.Equal(t, 10, result.Usage.OutputTokens)
++	require.Equal(t, 800, result.Usage.CacheReadInputTokens)
++}
++
++func TestGeminiCompatForward_VertexEmptyStreamFailsOverBeforeWriting(t *testing.T) {
++	const reqBody = `{"model":"gemini-4-neon","max_tokens":16,"stream":true,"messages":[{"role":"user","content":"hi"}]}`
++	for name, upstream := range map[string]string{
++		"done marker only": "data: [DONE]\n\n",
++		"no parsable data": "data: {not json\n\n",
++	} {
++		t.Run(name, func(t *testing.T) {
++			svc, _, c, rec := newGeminiVertexMessagesTestForward(t, upstream)
++			result, err := svc.Forward(context.Background(), c, geminiVertexAPIKeyTestAccount(""), []byte(reqBody))
++			require.Nil(t, result)
++			var failoverErr *UpstreamFailoverError
++			require.True(t, errors.As(err, &failoverErr), "want UpstreamFailoverError, got %v", err)
++			require.True(t, failoverErr.RetryableOnSameAccount)
++			require.Zero(t, rec.Body.Len(), "nothing may reach the client before failover")
++		})
++	}
++}
++
++func TestGeminiCompatForward_NonVertexAccountsKeepGeminiEmitter(t *testing.T) {
++	const reqBody = `{"model":"gemini-4-neon","max_tokens":16,"stream":true,"messages":[{"role":"user","content":"hi"}]}`
++	upstream := geminiTestSSE(`{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"Read","args":{}},"thoughtSignature":"SIG_CALL"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":2}}`)
++	aiStudio := &Account{
++		ID:          812,
++		Platform:    PlatformGemini,
++		Type:        AccountTypeAPIKey,
++		Credentials: map[string]any{"api_key": "gemini-api-key"},
++		Concurrency: 1,
++	}
++
++	svc, _, c, rec := newGeminiVertexMessagesTestForward(t, upstream)
++	_, err := svc.Forward(context.Background(), c, aiStudio, []byte(reqBody))
++	require.NoError(t, err)
++
++	var toolUse gjson.Result
++	for _, start := range claudeTestEventsOfType(claudeTestSSEEvents(t, rec.Body.String()), "content_block_start") {
++		if start.Get("content_block.type").String() == "tool_use" {
++			toolUse = start.Get("content_block")
++		}
++	}
++	require.True(t, strings.HasPrefix(toolUse.Get("id").String(), "toolu_"), "AI Studio accounts keep the Gemini compat emitter")
++	require.False(t, toolUse.Get("signature").Exists())
++}
++
++func TestGeminiCompatForward_VertexClientGoneBeforeUsageStaysUnbilled(t *testing.T) {
++	reqBody := []byte(`{"model":"gemini-3-flash-preview","max_tokens":16,"stream":true,"messages":[{"role":"user","content":"hi"}]}`)
++	svc, c, _ := newGeminiAbortingStreamService(t, "/v1/messages", reqBody, geminiAbortTextChunk, true)
++
++	result, err := svc.Forward(context.Background(), c, geminiVertexAPIKeyTestAccount(""), reqBody)
++	require.ErrorIs(t, err, context.Canceled)
++	require.Nil(t, result)
++}
+diff --git a/backend/internal/service/gemini_messages_vertex_signature_test.go b/backend/internal/service/gemini_messages_vertex_signature_test.go
+new file mode 100644
+index 000000000..5013be8aa
+--- /dev/null
++++ b/backend/internal/service/gemini_messages_vertex_signature_test.go
+@@ -0,0 +1,169 @@
++//go:build unit
++
++package service
++
++import (
++	"context"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/Wei-Shaw/sub2api/internal/config"
++	"github.com/gin-gonic/gin"
++	"github.com/stretchr/testify/require"
++	"github.com/tidwall/gjson"
++)
++
++func TestConvertClaudeMessagesToGeminiRequest_MarkedThinkingSignatures(t *testing.T) {
++	marked := func(sig string) string { return geminiVertexThinkingSignatureMarker + sig }
++	tests := []struct {
++		name        string
++		blocks      string
++		wantVertex  []string
++		wantDefault []string
++	}{
++		{
++			name:        "Claude-origin thinking before a call falls back to the dummy",
++			blocks:      `{"type":"thinking","thinking":"plan","signature":"EqANTHROPIC"},{"type":"tool_use","id":"a","name":"Read","input":{}}`,
++			wantVertex:  []string{geminiDummyThoughtSignature},
++			wantDefault: []string{"EqANTHROPIC"},
++		},
++		{
++			name:        "Claude-origin thinking before text is not carried",
++			blocks:      `{"type":"thinking","thinking":"plan","signature":"EqANTHROPIC"},{"type":"text","text":"Answer"}`,
++			wantVertex:  []string{""},
++			wantDefault: []string{"EqANTHROPIC"},
++		},
++		{
++			name:        "a marked signature is carried without its marker",
++			blocks:      `{"type":"thinking","thinking":"plan","signature":"` + marked("GEM_T") + `"},{"type":"tool_use","id":"a","name":"Read","input":{}}`,
++			wantVertex:  []string{"GEM_T"},
++			wantDefault: []string{marked("GEM_T")},
++		},
++		{
++			name:       "a marked signature block after text goes back to the text",
++			blocks:     `{"type":"text","text":"Answer"},{"type":"thinking","thinking":"","signature":"` + marked("GEM_TEXT") + `"}`,
++			wantVertex: []string{"GEM_TEXT"},
++		},
++		{
++			name:        "tool_use.signature is not touched",
++			blocks:      `{"type":"tool_use","id":"a","name":"Read","input":{},"signature":"GEM_CALL"}`,
++			wantVertex:  []string{"GEM_CALL"},
++			wantDefault: []string{"GEM_CALL"},
++		},
++		{
++			name:       "a marker in front of the dummy or of nothing is not carried",
++			blocks:     `{"type":"thinking","thinking":"a","signature":"` + marked(geminiDummyThoughtSignature) + `"},{"type":"text","text":"One"},{"type":"thinking","thinking":"b","signature":"` + marked("") + `"},{"type":"text","text":"Two"}`,
++			wantVertex: []string{"", ""},
++		},
++	}
++	signatures := func(t *testing.T, out []byte) []string {
++		var got []string
++		for _, part := range gjson.GetBytes(out, "contents.1.parts").Array() {
++			got = append(got, part.Get("thoughtSignature").String())
++		}
++		return got
++	}
++	for _, tt := range tests {
++		body := []byte(`{"messages":[{"role":"user","content":"go"},{"role":"assistant","content":[` + tt.blocks + `]}]}`)
++		t.Run("vertex/"+tt.name, func(t *testing.T) {
++			out, err := convertClaudeMessagesToGeminiRequest(body, "gemini-4-neon", true)
++			require.NoError(t, err)
++			require.Equal(t, tt.wantVertex, signatures(t, out))
++		})
++		if tt.wantDefault != nil {
++			t.Run("default/"+tt.name, func(t *testing.T) {
++				out, err := convertClaudeMessagesToGeminiGenerateContent(body, "gemini-4-neon")
++				require.NoError(t, err)
++				require.Equal(t, tt.wantDefault, signatures(t, out))
++			})
++		}
++	}
++}
++
++func TestGeminiCompatForward_VertexSendsOnlyItsOwnThinkingSignatures(t *testing.T) {
++	reqBody := `{"model":"gemini-4-neon","max_tokens":64,"stream":true,"messages":[
++		{"role":"user","content":"read a"},
++		{"role":"assistant","content":[
++			{"type":"thinking","thinking":"Claude planned this.","signature":"EqANTHROPIC"},
++			{"type":"tool_use","id":"toolu_1","name":"Read","input":{"file_path":"/a"}}]},
++		{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"A"}]},
++		{"role":"assistant","content":[
++			{"type":"text","text":"Read it."},
++			{"type":"thinking","thinking":"","signature":"` + geminiVertexThinkingSignatureMarker + `GEM_TEXT"}]},
++		{"role":"user","content":"next"}]}`
++	upstream := geminiTestSSE(`{"candidates":[{"content":{"role":"model","parts":[{"text":"Next.","thought":true,"thoughtSignature":"GEM_NEXT"},{"text":"Done.","thoughtSignature":"GEM_DONE"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":30,"candidatesTokenCount":2}}`)
++	svc, httpStub, c, rec := newGeminiVertexMessagesTestForward(t, upstream)
++
++	_, err := svc.Forward(context.Background(), c, geminiVertexAPIKeyTestAccount(""), []byte(reqBody))
++	require.NoError(t, err)
++
++	sent, err := io.ReadAll(httpStub.lastReq.Body)
++	require.NoError(t, err)
++	contents := gjson.GetBytes(sent, "contents").Array()
++	require.Equal(t, geminiDummyThoughtSignature, contents[1].Get("parts.0.thoughtSignature").String(), "an Anthropic signature must not reach Vertex")
++	require.NotContains(t, string(sent), "EqANTHROPIC")
++	require.Equal(t, "GEM_TEXT", contents[3].Get("parts.0.thoughtSignature").String())
++	require.NotContains(t, string(sent), geminiVertexThinkingSignatureMarker)
++
++	signatures := claudeTestDeltas(claudeTestSSEEvents(t, rec.Body.String()), "signature_delta")
++	require.Len(t, signatures, 1)
++	require.Equal(t, geminiVertexThinkingSignatureMarker+"GEM_NEXT", signatures[0].Get("signature").String())
++	require.NotContains(t, rec.Body.String(), "GEM_DONE", "a text-part signature does not reach the client")
++}
++
++func TestGeminiCompatForward_AIStudioSendsNoThinkingSignatureFromHistory(t *testing.T) {
++	reqBody := `{"model":"gemini-4-neon","max_tokens":64,"stream":true,"messages":[
++		{"role":"user","content":"read a"},
++		{"role":"assistant","content":[
++			{"type":"thinking","thinking":"Claude planned this.","signature":"EqANTHROPIC_CALL"},
++			{"type":"tool_use","id":"toolu_1","name":"Read","input":{"file_path":"/a"}}]},
++		{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"A"}]},
++		{"role":"assistant","content":[
++			{"type":"thinking","thinking":"Claude answered.","signature":"EqANTHROPIC_TEXT"},
++			{"type":"text","text":"Read it."}]},
++		{"role":"user","content":"next"}]}`
++	upstream := geminiTestSSE(`{"candidates":[{"content":{"role":"model","parts":[{"text":"Done."}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":30,"candidatesTokenCount":2}}`)
++	aiStudio := &Account{
++		ID:          813,
++		Platform:    PlatformGemini,
++		Type:        AccountTypeAPIKey,
++		Credentials: map[string]any{"api_key": "gemini-api-key"},
++		Concurrency: 1,
++	}
++	svc, httpStub, c, _ := newGeminiVertexMessagesTestForward(t, upstream)
++
++	_, err := svc.Forward(context.Background(), c, aiStudio, []byte(reqBody))
++	require.NoError(t, err)
++
++	sent, err := io.ReadAll(httpStub.lastReq.Body)
++	require.NoError(t, err)
++	require.NotContains(t, string(sent), "EqANTHROPIC", "an Anthropic signature must not reach Gemini")
++	contents := gjson.GetBytes(sent, "contents").Array()
++	require.Len(t, contents, 5)
++	require.Equal(t, geminiDummyThoughtSignature, contents[1].Get("parts.0.thoughtSignature").String())
++	require.Equal(t, "Read it.", contents[3].Get("parts.0.text").String())
++	require.False(t, contents[3].Get("parts.0.thoughtSignature").Exists())
++}
++
++func TestAntigravityClaudeStreamKeepsRawThinkingSignatures(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++	svc := newAntigravityTestService(&config.Config{Gateway: config.GatewayConfig{MaxLineSize: defaultMaxLineSize}})
++	rec := httptest.NewRecorder()
++	c, _ := gin.CreateTestContext(rec)
++	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
++	upstream := geminiTestSSE(`{"candidates":[{"content":{"role":"model","parts":[{"text":"plan","thought":true,"thoughtSignature":"GEM_THOUGHT"},{"functionCall":{"name":"Read","args":{}},"thoughtSignature":"GEM_CALL"}]},"finishReason":"STOP"}]}`)
++	resp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(upstream))}
++
++	_, err := svc.handleClaudeStreamingResponse(c, resp, time.Now(), "gemini-4-neon")
++	require.NoError(t, err)
++	body := rec.Body.String()
++	require.NotContains(t, body, geminiVertexThinkingSignatureMarker)
++	signatures := claudeTestDeltas(claudeTestSSEEvents(t, body), "signature_delta")
++	require.Len(t, signatures, 1)
++	require.Equal(t, "GEM_THOUGHT", signatures[0].Get("signature").String())
++	require.Contains(t, body, `"signature":"GEM_CALL"`)
++}
+diff --git a/backend/internal/service/gemini_messages_vertex_text_signature_test.go b/backend/internal/service/gemini_messages_vertex_text_signature_test.go
+new file mode 100644
+index 000000000..526d1661a
+--- /dev/null
++++ b/backend/internal/service/gemini_messages_vertex_text_signature_test.go
+@@ -0,0 +1,120 @@
++//go:build unit
++
++package service
++
++import (
++	"context"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/Wei-Shaw/sub2api/internal/config"
++	"github.com/gin-gonic/gin"
++	"github.com/stretchr/testify/require"
++	"github.com/tidwall/gjson"
++)
++
++// claudeTestStreamBlockTypes 返回客户端 SSE 里各内容块的类型，按出现顺序。
++func claudeTestStreamBlockTypes(t *testing.T, body string) []string {
++	t.Helper()
++	var types []string
++	for _, start := range claudeTestEventsOfType(claudeTestSSEEvents(t, body), "content_block_start") {
++		types = append(types, start.Get("content_block.type").String())
++	}
++	return types
++}
++
++func TestGeminiCompatForward_VertexTextPartSignatures(t *testing.T) {
++	const textTurn = `{"candidates":[{"content":{"role":"model","parts":[` +
++		`{"text":"plan","thought":true,"thoughtSignature":"SIG_THOUGHT"},` +
++		`{"text":"PROBE_","thoughtSignature":"SIG_TEXT"},{"text":"DONE"},{"text":"","thoughtSignature":"SIG_TAIL"}]},` +
++		`"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":3}}`
++	const callTurn = `{"candidates":[{"content":{"role":"model","parts":[` +
++		`{"text":"Reading.","thoughtSignature":"SIG_TEXT"},` +
++		`{"functionCall":{"name":"Read","args":{"file_path":"/a"}},"thoughtSignature":"SIG_CALL"},` +
++		`{"text":"","thoughtSignature":"SIG_TAIL"}]},` +
++		`"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":3}}`
++	reqBody := func(stream bool) []byte {
++		s := "false"
++		if stream {
++			s = "true"
++		}
++		return []byte(`{"model":"gemini-4-neon","max_tokens":64,"stream":` + s + `,"thinking":{"type":"adaptive"},"messages":[{"role":"user","content":"go"}]}`)
++	}
++
++	t.Run("stream text turn ends with the text block", func(t *testing.T) {
++		svc, _, c, rec := newGeminiVertexMessagesTestForward(t, geminiTestSSE(textTurn))
++		_, err := svc.Forward(context.Background(), c, geminiVertexAPIKeyTestAccount(""), reqBody(true))
++		require.NoError(t, err)
++		body := rec.Body.String()
++		require.Equal(t, []string{"thinking", "text"}, claudeTestStreamBlockTypes(t, body))
++		var text strings.Builder
++		for _, delta := range claudeTestDeltas(claudeTestSSEEvents(t, body), "text_delta") {
++			text.WriteString(delta.Get("text").String())
++		}
++		require.Equal(t, "PROBE_DONE", text.String())
++		signatures := claudeTestDeltas(claudeTestSSEEvents(t, body), "signature_delta")
++		require.Len(t, signatures, 1)
++		require.Equal(t, geminiVertexThinkingSignatureMarker+"SIG_THOUGHT", signatures[0].Get("signature").String())
++		require.NotContains(t, body, "SIG_TEXT")
++		require.NotContains(t, body, "SIG_TAIL")
++	})
++
++	t.Run("non-stream text turn ends with the text block", func(t *testing.T) {
++		svc, _, c, rec := newGeminiVertexMessagesTestForward(t, textTurn)
++		_, err := svc.Forward(context.Background(), c, geminiVertexAPIKeyTestAccount(""), reqBody(false))
++		require.NoError(t, err)
++		content := gjson.Get(rec.Body.String(), "content").Array()
++		require.Len(t, content, 2, rec.Body.String())
++		require.Equal(t, "thinking", content[0].Get("type").String())
++		require.Equal(t, geminiVertexThinkingSignatureMarker+"SIG_THOUGHT", content[0].Get("signature").String())
++		require.Equal(t, "text", content[1].Get("type").String())
++		require.Equal(t, "PROBE_DONE", content[1].Get("text").String())
++		require.NotContains(t, rec.Body.String(), "SIG_TEXT")
++		require.NotContains(t, rec.Body.String(), "SIG_TAIL")
++	})
++
++	t.Run("stream function call keeps tool_use.signature", func(t *testing.T) {
++		svc, _, c, rec := newGeminiVertexMessagesTestForward(t, geminiTestSSE(callTurn))
++		_, err := svc.Forward(context.Background(), c, geminiVertexAPIKeyTestAccount(""), reqBody(true))
++		require.NoError(t, err)
++		body := rec.Body.String()
++		require.Equal(t, []string{"text", "tool_use"}, claudeTestStreamBlockTypes(t, body))
++		starts := claudeTestEventsOfType(claudeTestSSEEvents(t, body), "content_block_start")
++		require.Equal(t, "SIG_CALL", starts[1].Get("content_block.signature").String())
++		require.Empty(t, claudeTestDeltas(claudeTestSSEEvents(t, body), "signature_delta"))
++	})
++
++	t.Run("non-stream function call keeps tool_use.signature", func(t *testing.T) {
++		svc, _, c, rec := newGeminiVertexMessagesTestForward(t, callTurn)
++		_, err := svc.Forward(context.Background(), c, geminiVertexAPIKeyTestAccount(""), reqBody(false))
++		require.NoError(t, err)
++		content := gjson.Get(rec.Body.String(), "content").Array()
++		require.Len(t, content, 2, rec.Body.String())
++		require.Equal(t, "text", content[0].Get("type").String())
++		require.Equal(t, "tool_use", content[1].Get("type").String())
++		require.Equal(t, "SIG_CALL", content[1].Get("signature").String())
++		require.NotContains(t, rec.Body.String(), "SIG_TEXT")
++	})
++}
++
++func TestAntigravityClaudeStreamKeepsTextSignatureCarrier(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++	svc := newAntigravityTestService(&config.Config{Gateway: config.GatewayConfig{MaxLineSize: defaultMaxLineSize}})
++	rec := httptest.NewRecorder()
++	c, _ := gin.CreateTestContext(rec)
++	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
++	upstream := geminiTestSSE(`{"candidates":[{"content":{"role":"model","parts":[{"text":"Answer.","thoughtSignature":"GEM_TEXT"}]},"finishReason":"STOP"}]}`)
++	resp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(upstream))}
++
++	_, err := svc.handleClaudeStreamingResponse(c, resp, time.Now(), "gemini-4-neon")
++	require.NoError(t, err)
++	body := rec.Body.String()
++	require.Equal(t, []string{"text", "thinking"}, claudeTestStreamBlockTypes(t, body))
++	signatures := claudeTestDeltas(claudeTestSSEEvents(t, body), "signature_delta")
++	require.Len(t, signatures, 1)
++	require.Equal(t, "GEM_TEXT", signatures[0].Get("signature").String())
++}

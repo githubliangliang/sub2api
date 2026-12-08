@@ -1585,6 +1585,22 @@ func TestNormalizeGLMOpenAIReasoningEffort(t *testing.T) {
 		wantUnchanged bool
 	}{
 		{
+			name:          "GLM 5.4 preserves low",
+			model:         "GLM-5.4",
+			input:         `{"reasoning":{"effort":"low"}}`,
+			wantPath:      "reasoning.effort",
+			wantValue:     "low",
+			wantUnchanged: true,
+		},
+		{
+			name:        "GLM 5.3 Flash normalizes native low",
+			model:       "glm-5.3-flash",
+			input:       `{"reasoning_effort":"LOW"}`,
+			wantApplied: true,
+			wantPath:    "reasoning_effort",
+			wantValue:   "low",
+		},
+		{
 			name:        "flat xhigh maps to max",
 			model:       "glm-5.2",
 			input:       `{"model":"glm-5.2","reasoning_effort":"xhigh","messages":[]}`,

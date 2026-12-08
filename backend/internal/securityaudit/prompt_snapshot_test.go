@@ -1,10 +1,14 @@
 package securityaudit
 
 import (
+	"bytes"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"image"
+	"image/png"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -411,4 +415,35 @@ func mustJSON(t *testing.T, value string) []byte {
 
 func metadataTextForTest(scanText string) string {
 	return strings.Replace(scanText, promptAuditPrioritySeparator, "\n\n", 1)
+}
+
+func TestPromptSnapshotOmitsVerifiedInlineImageAndKeepsText(t *testing.T) {
+	img := image.NewRGBA(image.Rect(0, 0, 48, 48))
+	for i := range img.Pix {
+		img.Pix[i] = byte(i * i)
+	}
+	var encoded bytes.Buffer
+	require.NoError(t, (&png.Encoder{CompressionLevel: png.NoCompression}).Encode(&encoded, img))
+	payload := base64.StdEncoding.EncodeToString(encoded.Bytes())
+	imageURI := "data:image/png;base64," + payload
+	ordinary := base64.StdEncoding.EncodeToString([]byte(strings.Repeat("ordinary text ", 24)))
+	text := "Describe the attached image " + imageURI + " alongside this value data:image/png;base64," + ordinary + " then explain your answer."
+	body, err := json.Marshal(map[string]string{"input": text})
+	require.NoError(t, err)
+	snapshot, err := ExtractPromptSnapshot(Request{Protocol: "openai_responses", Body: body})
+	require.NoError(t, err)
+	require.NotContains(t, snapshot.ScanText, payload)
+	require.Contains(t, snapshot.ScanText, "Describe the attached image data:image/png;base64,[image data omitted] alongside this value")
+	require.Contains(t, snapshot.ScanText, ordinary+" then explain your answer.")
+}
+
+func TestPromptSnapshotInlineImageInspectionBudget(t *testing.T) {
+	img := image.NewRGBA(image.Rect(0, 0, 16, 16))
+	var encoded bytes.Buffer
+	require.NoError(t, (&png.Encoder{CompressionLevel: png.NoCompression}).Encode(&encoded, img))
+	payload := base64.StdEncoding.EncodeToString(encoded.Bytes())
+	text := "data:image/png;base64," + payload
+	budget := inlineImageAuditBudget{bytesLeft: len(payload), pixelsLeft: 256, candidatesLeft: 2}
+	require.Contains(t, budget.sanitize(text), promptInlineImagePlaceholder)
+	require.Equal(t, text, budget.sanitize(text))
 }

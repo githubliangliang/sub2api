@@ -56,6 +56,23 @@ function makeAccount(overrides: Partial<Account>): Account {
 
 describe('AccountUsageCell', () => {
   it.each([
+    ['access_token_expired', false, 'accessTokenExpired'],
+    ['unauthenticated', false, 'usageAuthenticationFailed'],
+    ['unauthenticated', true, 'needsReauth'],
+  ])('labels Antigravity usage error %s (reauth %s)', async (errorCode, needsReauth, label) => {
+    getUsage.mockResolvedValue({ error_code: errorCode, error: 'quota unavailable', needs_reauth: needsReauth })
+    const wrapper = mount(AccountUsageCell, {
+      props: { account: makeAccount({ id: 6403 }) },
+      global: { stubs: { AccountQuotaInfo: true } }
+    })
+    await flushPromises()
+
+    expect(wrapper.text()).toContain(`admin.accounts.${label}`)
+    expect(wrapper.text().includes('admin.accounts.needsReauth')).toBe(needsReauth)
+    wrapper.unmount()
+  })
+
+  it.each([
     ['anthropic', 'oauth'], ['anthropic', 'setup-token'], ['gemini', 'oauth'], ['gemini', 'apikey']
   ] as const)('refreshes %s %s snapshots without forcing upstream reads and reuses the new cache', async (platform, type) => {
     const account = makeAccount({ id: 108200 + (platform === 'gemini' ? 10 : 0) + (type === 'oauth' ? 1 : 2), platform, type, extra: {} })

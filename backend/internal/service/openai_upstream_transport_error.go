@@ -146,7 +146,7 @@ func (s *OpenAIGatewayService) handleOpenAIUpstreamTransportError(ctx context.Co
 		scheduleOllamaCloudUsageActivity(s.deferredService, account)
 	}
 
-	if class := classifyUpstreamTransportError(err); class.Persistent {
+	if class := classifyUpstreamTransportError(err); class.Persistent && (!class.Reachability || !account.IsPoolMode()) {
 		duration := openAITransportErrorTempUnschedDuration
 		if account.Platform == PlatformOpenAI && class.Reachability {
 			duration = openAIReachabilityTempUnschedDuration

@@ -1807,10 +1807,12 @@ func ApplyThinkingEnabledFallback(effort *string, body []byte, mappedModel strin
 }
 
 // NormalizeGLMOpenAIReasoningEffort rewrites OpenAI Chat Completions
-// reasoning_effort values to the GLM native scale used by z.ai: high/max.
+// reasoning_effort values to the GLM native scale used by z.ai. GLM-5.3
+// and GLM-5.4 also support the native low tier.
 // It only applies to glm-* mapped models and leaves all other providers untouched.
 func NormalizeGLMOpenAIReasoningEffort(body []byte, mappedModel string) ([]byte, bool) {
-	if !strings.HasPrefix(strings.ToLower(strings.TrimSpace(mappedModel)), "glm-") {
+	model := strings.ToLower(strings.TrimSpace(mappedModel))
+	if !strings.HasPrefix(model, "glm-") {
 		return body, false
 	}
 
@@ -1825,6 +1827,11 @@ func NormalizeGLMOpenAIReasoningEffort(body []byte, mappedModel string) ([]byte,
 	}
 
 	mapped := normalizeGLMOpenAIReasoningEffort(raw)
+	if mapped == "high" && (model == "glm-5.3" || model == "glm-5.4" ||
+		strings.HasPrefix(model, "glm-5.3-") || strings.HasPrefix(model, "glm-5.4-")) &&
+		strings.NewReplacer("-", "", "_", "", " ", "").Replace(strings.ToLower(raw)) == "low" {
+		mapped = "low"
+	}
 	if mapped == "" || mapped == raw {
 		return body, false
 	}

@@ -1,0 +1,194 @@
+diff --git a/backend/internal/service/gateway_request.go b/backend/internal/service/gateway_request.go
+index deb11fae9..a74416b43 100644
+--- a/backend/internal/service/gateway_request.go
++++ b/backend/internal/service/gateway_request.go
+@@ -1918,7 +1918,8 @@ func ApplyThinkingEnabledFallback(effort *string, body []byte, mappedModel strin
+ }
+ 
+ // NormalizeGLMOpenAIReasoningEffort rewrites OpenAI Chat Completions
+-// reasoning_effort values to the GLM native scale used by z.ai: high/max.
++// reasoning_effort values to the GLM native scale used by z.ai: high/max
++// (plus native low on forced-thinking 3-tier models like glm-5.3/5.3-flash/5.4).
+ // It only applies to glm-* mapped models and leaves all other providers untouched.
+ func NormalizeGLMOpenAIReasoningEffort(body []byte, mappedModel string) ([]byte, bool) {
+ 	if !strings.HasPrefix(strings.ToLower(strings.TrimSpace(mappedModel)), "glm-") {
+@@ -1936,7 +1937,7 @@ func NormalizeGLMOpenAIReasoningEffort(body []byte, mappedModel string) ([]byte,
+ 	}
+ 
+ 	mapped := normalizeGLMOpenAIReasoningEffort(raw)
+-	if isGLM53Model(mappedModel) && mapped == "high" && normalizeEffortToken(raw) == "low" {
++	if isGLMThreeTierForcedThinkingModel(mappedModel) && mapped == "high" && normalizeEffortToken(raw) == "low" {
+ 		mapped = "low"
+ 	}
+ 	if mapped == "" || mapped == raw {
+@@ -1955,8 +1956,14 @@ func normalizeEffortToken(raw string) string {
+ 	return strings.NewReplacer("-", "", "_", "", " ", "").Replace(value)
+ }
+ 
+-func isGLM53Model(model string) bool {
+-	return strings.EqualFold(strings.TrimSpace(model), "glm-5.3")
++func isGLMThreeTierForcedThinkingModel(model string) bool {
++	normalized := strings.ToLower(strings.TrimSpace(model))
++	switch normalized {
++	case "glm-5.3", "glm-5.3-flash", "glm-5.3-flashx", "glm-5.4":
++		return true
++	default:
++		return strings.HasPrefix(normalized, "glm-5.3-") || strings.HasPrefix(normalized, "glm-5.4-")
++	}
+ }
+ 
+ func normalizeGLMOpenAIReasoningEffort(raw string) string {
+@@ -1976,10 +1983,11 @@ func normalizeGLMOpenAIReasoningEffort(raw string) string {
+ }
+ 
+ // NormalizeGLM53AnthropicThinking maps explicit client thinking effort onto the
+-// GLM-5.3 Anthropic-compatible scale. Requests without an effort or thinking
+-// preference are left unchanged so the upstream default remains in effect.
++// GLM-5.3 / GLM-5.4 Anthropic-compatible scale (low / high / max). Requests
++// without an effort or thinking preference are left unchanged so the upstream
++// default remains in effect.
+ func NormalizeGLM53AnthropicThinking(body []byte, mappedModel string) ([]byte, bool) {
+-	if !isGLM53Model(mappedModel) {
++	if !isGLMThreeTierForcedThinkingModel(mappedModel) {
+ 		return body, false
+ 	}
+ 
+diff --git a/backend/internal/service/gateway_request_test.go b/backend/internal/service/gateway_request_test.go
+index 242b02110..dd6444d0f 100644
+--- a/backend/internal/service/gateway_request_test.go
++++ b/backend/internal/service/gateway_request_test.go
+@@ -1655,6 +1655,51 @@ func TestNormalizeGLMOpenAIReasoningEffort(t *testing.T) {
+ 			wantApplied:   false,
+ 			wantUnchanged: true,
+ 		},
++		{
++			name:          "glm 5.3-flash native low unchanged",
++			model:         "glm-5.3-flash",
++			input:         `{"model":"glm-5.3-flash","reasoning_effort":"low","messages":[]}`,
++			wantApplied:   false,
++			wantUnchanged: true,
++		},
++		{
++			name:          "glm 5.3-flashx native low unchanged",
++			model:         "glm-5.3-flashx",
++			input:         `{"model":"glm-5.3-flashx","reasoning_effort":"low","messages":[]}`,
++			wantApplied:   false,
++			wantUnchanged: true,
++		},
++		{
++			name:          "glm 5.4 native low unchanged",
++			model:         "glm-5.4",
++			input:         `{"model":"glm-5.4","reasoning_effort":"low","messages":[]}`,
++			wantApplied:   false,
++			wantUnchanged: true,
++		},
++		{
++			name:        "glm 5.4 uppercase LOW normalizes to low",
++			model:       "GLM-5.4",
++			input:       `{"model":"glm-5.4","reasoning_effort":"LOW","messages":[]}`,
++			wantApplied: true,
++			wantPath:    "reasoning_effort",
++			wantValue:   "low",
++		},
++		{
++			name:        "glm 5.4 medium maps to high",
++			model:       "glm-5.4",
++			input:       `{"model":"glm-5.4","reasoning_effort":"medium","messages":[]}`,
++			wantApplied: true,
++			wantPath:    "reasoning_effort",
++			wantValue:   "high",
++		},
++		{
++			name:        "glm 5.4 xhigh maps to max",
++			model:       "glm-5.4",
++			input:       `{"model":"glm-5.4","reasoning_effort":"xhigh","messages":[]}`,
++			wantApplied: true,
++			wantPath:    "reasoning_effort",
++			wantValue:   "max",
++		},
+ 		{
+ 			name:          "native max unchanged",
+ 			model:         "glm-5.2",
+@@ -1697,3 +1742,82 @@ func TestNormalizeGLMOpenAIReasoningEffort(t *testing.T) {
+ 		})
+ 	}
+ }
++
++func TestNormalizeGLM53AnthropicThinking(t *testing.T) {
++	tests := []struct {
++		name         string
++		model        string
++		input        string
++		wantApplied  bool
++		wantEffort   string
++		wantThinking string
++	}{
++		{
++			name:         "glm 5.3 disabled thinking maps to enabled low",
++			model:        "glm-5.3",
++			input:        `{"model":"glm-5.3","thinking":{"type":"disabled"},"messages":[]}`,
++			wantApplied:  true,
++			wantThinking: "enabled",
++			wantEffort:   "low",
++		},
++		{
++			name:         "glm 5.3-flash explicit low preserves low",
++			model:        "glm-5.3-flash",
++			input:        `{"model":"glm-5.3-flash","output_config":{"effort":"low"},"messages":[]}`,
++			wantApplied:  true,
++			wantThinking: "enabled",
++			wantEffort:   "low",
++		},
++		{
++			name:         "glm 5.3-flashx disabled thinking maps to enabled low",
++			model:        "glm-5.3-flashx",
++			input:        `{"model":"glm-5.3-flashx","thinking":{"type":"disabled"},"messages":[]}`,
++			wantApplied:  true,
++			wantThinking: "enabled",
++			wantEffort:   "low",
++		},
++		{
++			name:         "glm 5.4 disabled thinking maps to enabled low",
++			model:        "glm-5.4",
++			input:        `{"model":"glm-5.4","thinking":{"type":"disabled"},"messages":[]}`,
++			wantApplied:  true,
++			wantThinking: "enabled",
++			wantEffort:   "low",
++		},
++		{
++			name:         "glm 5.4 medium maps to enabled high",
++			model:        "glm-5.4",
++			input:        `{"model":"glm-5.4","output_config":{"effort":"medium"},"messages":[]}`,
++			wantApplied:  true,
++			wantThinking: "enabled",
++			wantEffort:   "high",
++		},
++		{
++			name:         "glm 5.4 xhigh maps to enabled max",
++			model:        "glm-5.4",
++			input:        `{"model":"glm-5.4","output_config":{"effort":"xhigh"},"messages":[]}`,
++			wantApplied:  true,
++			wantThinking: "enabled",
++			wantEffort:   "max",
++		},
++		{
++			name:        "glm 5.2 untouched",
++			model:       "glm-5.2",
++			input:       `{"model":"glm-5.2","thinking":{"type":"disabled"},"messages":[]}`,
++			wantApplied: false,
++		},
++	}
++
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			got, applied := NormalizeGLM53AnthropicThinking([]byte(tt.input), tt.model)
++			require.Equal(t, tt.wantApplied, applied)
++			if !tt.wantApplied {
++				require.Equal(t, tt.input, string(got))
++				return
++			}
++			require.Equal(t, tt.wantThinking, gjson.GetBytes(got, "thinking.type").String())
++			require.Equal(t, tt.wantEffort, gjson.GetBytes(got, "output_config.effort").String())
++		})
++	}
++}
