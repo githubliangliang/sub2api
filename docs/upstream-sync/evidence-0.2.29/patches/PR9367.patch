@@ -1,0 +1,2683 @@
+diff --git a/backend/internal/handler/admin/account_codex_import.go b/backend/internal/handler/admin/account_codex_import.go
+index 833748893..9f7ef71b8 100644
+--- a/backend/internal/handler/admin/account_codex_import.go
++++ b/backend/internal/handler/admin/account_codex_import.go
+@@ -125,6 +125,10 @@ func (h *AccountHandler) ImportCodexSession(c *gin.Context) {
+ 		response.ErrorFrom(c, err)
+ 		return
+ 	}
++	if err := service.ValidateOpenAIIgnoreDefaultServiceTierDowngradeExtra(service.PlatformOpenAI, req.Extra); err != nil {
++		response.ErrorFrom(c, err)
++		return
++	}
+ 	if req.Concurrency != nil && *req.Concurrency < 0 {
+ 		response.BadRequest(c, "concurrency must be >= 0")
+ 		return
+diff --git a/backend/internal/handler/admin/account_handler.go b/backend/internal/handler/admin/account_handler.go
+index 6d0ce5d61..0700da618 100644
+--- a/backend/internal/handler/admin/account_handler.go
++++ b/backend/internal/handler/admin/account_handler.go
+@@ -1029,6 +1029,10 @@ func (h *AccountHandler) Create(c *gin.Context) {
+ 		response.ErrorFrom(c, err)
+ 		return
+ 	}
++	if err := service.ValidateOpenAIIgnoreDefaultServiceTierDowngradeExtra(req.Platform, req.Extra); err != nil {
++		response.ErrorFrom(c, err)
++		return
++	}
+ 	if req.RateMultiplier != nil && *req.RateMultiplier < 0 {
+ 		response.BadRequest(c, "rate_multiplier must be >= 0")
+ 		return
+@@ -1641,6 +1645,10 @@ func (h *AccountHandler) ApplyOAuthCredentials(c *gin.Context) {
+ 		response.ErrorFrom(c, err)
+ 		return
+ 	}
++	if err := service.ValidateOpenAIIgnoreDefaultServiceTierDowngradeAccountExtra(existing.Platform, existing.Type, req.Extra); err != nil {
++		response.ErrorFrom(c, err)
++		return
++	}
+ 	if err := service.ValidateUpstreamRequestIDHeaderExtra(req.Extra); err != nil {
+ 		response.ErrorFrom(c, err)
+ 		return
+@@ -2099,6 +2107,10 @@ func (h *AccountHandler) BatchCreate(c *gin.Context) {
+ 			response.ErrorFrom(c, err)
+ 			return
+ 		}
++		if err := service.ValidateOpenAIIgnoreDefaultServiceTierDowngradeExtra(item.Platform, item.Extra); err != nil {
++			response.ErrorFrom(c, err)
++			return
++		}
+ 	}
+ 	groupIDs := make([]int64, 0)
+ 	for _, item := range req.Accounts {
+diff --git a/backend/internal/handler/admin/account_handler_service_tier_billing_test.go b/backend/internal/handler/admin/account_handler_service_tier_billing_test.go
+new file mode 100644
+index 000000000..3ca06d6a3
+--- /dev/null
++++ b/backend/internal/handler/admin/account_handler_service_tier_billing_test.go
+@@ -0,0 +1,231 @@
++package admin
++
++import (
++	"bytes"
++	"encoding/json"
++	"net/http"
++	"net/http/httptest"
++	"testing"
++
++	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
++	"github.com/Wei-Shaw/sub2api/internal/service"
++	"github.com/gin-gonic/gin"
++	"github.com/stretchr/testify/require"
++)
++
++func TestAccountAdminBoundariesRejectMalformedOpenAIIgnoreDefaultServiceTierDowngrade(t *testing.T) {
++	const malformedExtra = `"extra":{"openai_ignore_default_service_tier_downgrade":"true"}`
++
++	tests := []struct {
++		name   string
++		method string
++		path   string
++		body   string
++		mount  func(*gin.Engine, *AccountHandler)
++		setup  func(*stubAdminService)
++		verify func(*testing.T, *stubAdminService)
++	}{
++		{
++			name:   "create",
++			method: http.MethodPost,
++			path:   "/accounts",
++			body:   `{"name":"account","platform":"openai","type":"apikey","credentials":{"api_key":"test"},` + malformedExtra + `}`,
++			mount:  func(router *gin.Engine, handler *AccountHandler) { router.POST("/accounts", handler.Create) },
++			verify: func(t *testing.T, stub *stubAdminService) {
++				require.Empty(t, stub.createdAccounts)
++			},
++		},
++		{
++			name:   "update",
++			method: http.MethodPut,
++			path:   "/accounts/1",
++			body:   `{` + malformedExtra + `}`,
++			mount:  func(router *gin.Engine, handler *AccountHandler) { router.PUT("/accounts/:id", handler.Update) },
++			setup: func(stub *stubAdminService) {
++				stub.updateAccountErr = infraerrors.BadRequest("OPENAI_IGNORE_DEFAULT_SERVICE_TIER_DOWNGRADE_INVALID", "invalid")
++			},
++			verify: func(t *testing.T, stub *stubAdminService) {
++				require.NotNil(t, stub.lastUpdateAccountInput)
++				require.Equal(t, "true", stub.lastUpdateAccountInput.Extra[service.OpenAIIgnoreDefaultServiceTierDowngradeExtraKey])
++			},
++		},
++		{
++			name:   "bulk update",
++			method: http.MethodPost,
++			path:   "/accounts/bulk-update",
++			body:   `{"account_ids":[1],` + malformedExtra + `}`,
++			mount: func(router *gin.Engine, handler *AccountHandler) {
++				router.POST("/accounts/bulk-update", handler.BulkUpdate)
++			},
++			setup: func(stub *stubAdminService) {
++				stub.bulkUpdateAccountErr = infraerrors.BadRequest("OPENAI_IGNORE_DEFAULT_SERVICE_TIER_DOWNGRADE_INVALID", "invalid")
++			},
++			verify: func(t *testing.T, stub *stubAdminService) {
++				require.NotNil(t, stub.lastBulkUpdateAccountInput)
++				require.Equal(t, "true", stub.lastBulkUpdateAccountInput.Extra[service.OpenAIIgnoreDefaultServiceTierDowngradeExtraKey])
++			},
++		},
++		{
++			name:   "batch create",
++			method: http.MethodPost,
++			path:   "/accounts/batch",
++			body:   `{"accounts":[{"name":"account","platform":"openai","type":"apikey","credentials":{"api_key":"test"},` + malformedExtra + `}]}`,
++			mount:  func(router *gin.Engine, handler *AccountHandler) { router.POST("/accounts/batch", handler.BatchCreate) },
++			verify: func(t *testing.T, stub *stubAdminService) {
++				require.Empty(t, stub.createdAccounts)
++			},
++		},
++		{
++			name:   "Codex session import",
++			method: http.MethodPost,
++			path:   "/accounts/import-codex-session",
++			body:   `{"content":"token",` + malformedExtra + `}`,
++			mount: func(router *gin.Engine, handler *AccountHandler) {
++				router.POST("/accounts/import-codex-session", handler.ImportCodexSession)
++			},
++			verify: func(t *testing.T, stub *stubAdminService) {
++				require.Empty(t, stub.createdAccounts)
++			},
++		},
++	}
++
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			gin.SetMode(gin.TestMode)
++			stub := newStubAdminService()
++			if tt.setup != nil {
++				tt.setup(stub)
++			}
++			handler := NewAccountHandler(stub, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
++			router := gin.New()
++			tt.mount(router, handler)
++			recorder := httptest.NewRecorder()
++			request := httptest.NewRequest(tt.method, tt.path, bytes.NewBufferString(tt.body))
++			request.Header.Set("Content-Type", "application/json")
++
++			router.ServeHTTP(recorder, request)
++
++			require.Equal(t, http.StatusBadRequest, recorder.Code)
++			var responseBody struct {
++				Reason string `json:"reason"`
++			}
++			require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &responseBody))
++			require.Equal(t, "OPENAI_IGNORE_DEFAULT_SERVICE_TIER_DOWNGRADE_INVALID", responseBody.Reason)
++			if tt.verify != nil {
++				tt.verify(t, stub)
++			}
++		})
++	}
++}
++
++func TestApplyOAuthCredentialsRejectsOpenAIIgnoreDefaultServiceTierDowngradeBeforeMutation(t *testing.T) {
++	tests := []struct {
++		name       string
++		body       string
++		wantReason string
++	}{
++		{
++			name:       "malformed value",
++			body:       `{"type":"oauth","credentials":{"access_token":"new-token"},"extra":{"openai_ignore_default_service_tier_downgrade":"true","email":"user@example.com"}}`,
++			wantReason: "OPENAI_IGNORE_DEFAULT_SERVICE_TIER_DOWNGRADE_INVALID",
++		},
++		{
++			name:       "boolean true on openai oauth",
++			body:       `{"type":"oauth","credentials":{"access_token":"new-token"},"extra":{"openai_ignore_default_service_tier_downgrade":true,"email":"user@example.com"}}`,
++			wantReason: "OPENAI_IGNORE_DEFAULT_SERVICE_TIER_DOWNGRADE_ACCOUNT_INVALID",
++		},
++		{
++			name:       "boolean false on openai oauth",
++			body:       `{"type":"oauth","credentials":{"access_token":"new-token"},"extra":{"openai_ignore_default_service_tier_downgrade":false,"email":"user@example.com"}}`,
++			wantReason: "OPENAI_IGNORE_DEFAULT_SERVICE_TIER_DOWNGRADE_ACCOUNT_INVALID",
++		},
++	}
++
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			gin.SetMode(gin.TestMode)
++			stub := newStubAdminService()
++			stub.getAccountResult = &service.Account{
++				ID:       1,
++				Platform: service.PlatformOpenAI,
++				Type:     service.AccountTypeOAuth,
++			}
++			handler := NewAccountHandler(stub, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
++			router := gin.New()
++			router.POST("/accounts/:id/apply-oauth-credentials", handler.ApplyOAuthCredentials)
++			recorder := httptest.NewRecorder()
++			request := httptest.NewRequest(http.MethodPost, "/accounts/1/apply-oauth-credentials", bytes.NewBufferString(tt.body))
++			request.Header.Set("Content-Type", "application/json")
++
++			router.ServeHTTP(recorder, request)
++
++			require.Equal(t, http.StatusBadRequest, recorder.Code)
++			var responseBody struct {
++				Reason string `json:"reason"`
++			}
++			require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &responseBody))
++			require.Equal(t, tt.wantReason, responseBody.Reason)
++			require.Zero(t, stub.updateAccountCalls)
++			require.Zero(t, stub.updateAccountExtraCalls)
++		})
++	}
++}
++
++func TestOpenAIOAuthCodexPATBoundaryRejectsMalformedOpenAIIgnoreDefaultServiceTierDowngradeBeforeTokenValidation(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++	handler := NewOpenAIOAuthHandler(nil, newStubAdminService(), nil, nil)
++	router := gin.New()
++	router.Use(gin.Recovery())
++	router.POST("/openai/create-from-codex-pat", handler.CreateAccountFromCodexPAT)
++	recorder := httptest.NewRecorder()
++	request := httptest.NewRequest(http.MethodPost, "/openai/create-from-codex-pat", bytes.NewBufferString(
++		`{"access_token":"token","extra":{"openai_ignore_default_service_tier_downgrade":1}}`,
++	))
++	request.Header.Set("Content-Type", "application/json")
++
++	router.ServeHTTP(recorder, request)
++
++	require.Equal(t, http.StatusBadRequest, recorder.Code)
++	var responseBody struct {
++		Reason string `json:"reason"`
++	}
++	require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &responseBody))
++	require.Equal(t, "OPENAI_IGNORE_DEFAULT_SERVICE_TIER_DOWNGRADE_INVALID", responseBody.Reason)
++}
++
++func TestAccountCreateBoundaryAcceptsValidOpenAIIgnoreDefaultServiceTierDowngradeAndIgnoresOtherPlatforms(t *testing.T) {
++	t.Run("openai apikey valid boolean succeeds", func(t *testing.T) {
++		gin.SetMode(gin.TestMode)
++		stub := newStubAdminService()
++		handler := NewAccountHandler(stub, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
++		router := gin.New()
++		router.POST("/accounts", handler.Create)
++		recorder := httptest.NewRecorder()
++		request := httptest.NewRequest(http.MethodPost, "/accounts", bytes.NewBufferString(
++			`{"name":"codex-relay","platform":"openai","type":"apikey","credentials":{"api_key":"test","base_url":"http://127.0.0.1:8080"},"extra":{"openai_ignore_default_service_tier_downgrade":true}}`,
++		))
++		request.Header.Set("Content-Type", "application/json")
++
++		router.ServeHTTP(recorder, request)
++
++		require.Equal(t, http.StatusOK, recorder.Code)
++		require.Len(t, stub.createdAccounts, 1)
++		require.Equal(t, true, stub.createdAccounts[0].Extra[service.OpenAIIgnoreDefaultServiceTierDowngradeExtraKey])
++	})
++
++	t.Run("non-openai platform is unaffected", func(t *testing.T) {
++		gin.SetMode(gin.TestMode)
++		handler := NewAccountHandler(newStubAdminService(), nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
++		router := gin.New()
++		router.POST("/accounts", handler.Create)
++		recorder := httptest.NewRecorder()
++		request := httptest.NewRequest(http.MethodPost, "/accounts", bytes.NewBufferString(
++			`{"name":"account","platform":"anthropic","type":"apikey","credentials":{"api_key":"test"},"extra":{"openai_ignore_default_service_tier_downgrade":"custom"}}`,
++		))
++		request.Header.Set("Content-Type", "application/json")
++
++		router.ServeHTTP(recorder, request)
++
++		require.Equal(t, http.StatusOK, recorder.Code)
++	})
++}
+diff --git a/backend/internal/handler/admin/openai_oauth_handler.go b/backend/internal/handler/admin/openai_oauth_handler.go
+index 704381ab0..d472b15aa 100644
+--- a/backend/internal/handler/admin/openai_oauth_handler.go
++++ b/backend/internal/handler/admin/openai_oauth_handler.go
+@@ -388,6 +388,10 @@ func (h *OpenAIOAuthHandler) CreateAccountFromCodexPAT(c *gin.Context) {
+ 		response.ErrorFrom(c, err)
+ 		return
+ 	}
++	if err := service.ValidateOpenAIIgnoreDefaultServiceTierDowngradeExtra(service.PlatformOpenAI, req.Extra); err != nil {
++		response.ErrorFrom(c, err)
++		return
++	}
+ 	if req.Concurrency != nil && *req.Concurrency < 0 {
+ 		response.BadRequest(c, "concurrency must be >= 0")
+ 		return
+diff --git a/backend/internal/repository/account_repo.go b/backend/internal/repository/account_repo.go
+index 60330c36c..e46f4657a 100644
+--- a/backend/internal/repository/account_repo.go
++++ b/backend/internal/repository/account_repo.go
+@@ -3294,8 +3294,14 @@ func (r *accountRepository) BulkUpdate(ctx context.Context, ids []int64, updates
+ 				" AND COALESCE(btrim("+credentialPlaceholder+"::jsonb ->> 'account_mode') <> 'zen', true) IS NOT TRUE")
+ 	}
+ 
+-	if len(updates.Extra) > 0 || len(ollamaGroupIdentityChanges) > 0 || len(opencodeGroupIdentityChanges) > 0 || ollamaProxyIdentityChanged != "" || updates.EnsureCodexFingerprintSeed {
++	_, changesBaseURL := updates.Credentials["base_url"]
++	_, explicitTier := updates.Extra[service.OpenAIIgnoreDefaultServiceTierDowngradeExtraKey]
++	resetTier := changesBaseURL && !explicitTier
++	if resetTier || len(updates.Extra) > 0 || len(ollamaGroupIdentityChanges) > 0 || len(opencodeGroupIdentityChanges) > 0 || ollamaProxyIdentityChanged != "" || updates.EnsureCodexFingerprintSeed {
+ 		extraExpression := "COALESCE(extra, '{}'::jsonb)"
++		if resetTier {
++			extraExpression = "(CASE WHEN platform = 'openai' AND (credentials ->> 'base_url') IS DISTINCT FROM (" + credentialPlaceholder + "::jsonb ->> 'base_url') THEN " + extraExpression + " - '" + service.OpenAIIgnoreDefaultServiceTierDowngradeExtraKey + "' ELSE " + extraExpression + " END)"
++		}
+ 		if len(updates.Extra) > 0 {
+ 			payload, err := json.Marshal(updates.Extra)
+ 			if err != nil {
+diff --git a/backend/internal/repository/account_repo_upstream_billing_probe_update_test.go b/backend/internal/repository/account_repo_upstream_billing_probe_update_test.go
+index bf7b45add..35675f318 100644
+--- a/backend/internal/repository/account_repo_upstream_billing_probe_update_test.go
++++ b/backend/internal/repository/account_repo_upstream_billing_probe_update_test.go
+@@ -285,6 +285,27 @@ func TestUpdateExtraNilProbeRemovesKeyInsteadOfWritingJSONNull(t *testing.T) {
+ 	require.NoError(t, mock.ExpectationsWereMet())
+ }
+ 
++func TestBulkUpdateOpenAITierAddressChange(t *testing.T) {
++	for _, explicit := range []bool{false, true} {
++		executor := &recordingSQLExecutor{result: rowsAffectedResult(1)}
++		repo := newAccountRepositoryWithSQL(nil, executor, nil)
++		updates := service.AccountBulkUpdate{Credentials: map[string]any{"base_url": "https://relay.example"}}
++		if explicit {
++			updates.Extra = map[string]any{service.OpenAIIgnoreDefaultServiceTierDowngradeExtraKey: true}
++		}
++		_, err := repo.BulkUpdate(context.Background(), []int64{17}, updates)
++		require.NoError(t, err)
++		require.NotEmpty(t, executor.execQueries)
++		query := normalizeSQLWhitespace(executor.execQueries[0])
++		if explicit {
++			require.NotContains(t, query, service.OpenAIIgnoreDefaultServiceTierDowngradeExtraKey)
++		} else {
++			require.Contains(t, query, "platform = 'openai' AND (credentials ->> 'base_url') IS DISTINCT FROM ($1::jsonb ->> 'base_url')")
++			require.Contains(t, query, "- '"+service.OpenAIIgnoreDefaultServiceTierDowngradeExtraKey+"'")
++		}
++	}
++}
++
+ func TestBulkUpdateNilProbeRemovesKeyInsteadOfWritingJSONNull(t *testing.T) {
+ 	exec := &recordingSQLExecutor{result: rowsAffectedResult(1)}
+ 	repo := newAccountRepositoryWithSQL(nil, exec, nil)
+diff --git a/backend/internal/service/account.go b/backend/internal/service/account.go
+index 9c4181323..b1d489971 100644
+--- a/backend/internal/service/account.go
++++ b/backend/internal/service/account.go
+@@ -93,6 +93,13 @@ type OpenAIEndpointCapability string
+ 
+ const openAILongContextBillingEnabledKey = "openai_long_context_billing_enabled"
+ 
++// OpenAIIgnoreDefaultServiceTierDowngradeExtraKey opts an OpenAI API-key account
++// into treating terminal "default" response service_tier echoes as
++// non-authoritative (matching the private ChatGPT/Codex OAuth backend contract).
++// Intended for API-key accounts backed by Codex relays or third-party Codex
++// upstreams so Fast/Ultrafast requests are not downgraded to Standard billing.
++const OpenAIIgnoreDefaultServiceTierDowngradeExtraKey = "openai_ignore_default_service_tier_downgrade"
++
+ const (
+ 	OpenAIEndpointCapabilityChatCompletions OpenAIEndpointCapability = "chat_completions"
+ 	OpenAIEndpointCapabilityEmbeddings      OpenAIEndpointCapability = "embeddings"
+@@ -1578,6 +1585,41 @@ func (a *Account) IsOpenAILongContextBillingEnabled() bool {
+ 	return ok && enabled
+ }
+ 
++// IsOpenAIIgnoreDefaultServiceTierDowngradeEnabled reports whether an OpenAI
++// API-key account explicitly ignores terminal "default" response service_tier
++// downgrades during billing.
++func (a *Account) IsOpenAIIgnoreDefaultServiceTierDowngradeEnabled() bool {
++	if a == nil || !a.IsOpenAIApiKey() || a.Extra == nil {
++		return false
++	}
++	enabled, ok := a.Extra[OpenAIIgnoreDefaultServiceTierDowngradeExtraKey].(bool)
++	if !ok || !enabled {
++		return false
++	}
++	return isCustomOpenAITierEndpoint(a.GetOpenAIBaseURL())
++}
++
++func isCustomOpenAITierEndpoint(baseURL string) bool {
++	endpoint, err := url.Parse(strings.TrimSpace(baseURL))
++	if err != nil || (endpoint.Scheme != "https" && endpoint.Scheme != "http") {
++		return false
++	}
++	host := strings.TrimSuffix(endpoint.Hostname(), ".")
++	return host != "" && !strings.EqualFold(host, "api.openai.com")
++}
++
++// IgnoresOpenAIDefaultServiceTierDowngrade reports whether terminal "default"
++// response service_tier values from this account's upstream are non-authoritative
++// for billing. ChatGPT/Codex OAuth-like credentials always use the private Codex
++// contract; OpenAI API-key credentials opt in explicitly when backed by a Codex
++// relay or third-party Codex upstream.
++func (a *Account) IgnoresOpenAIDefaultServiceTierDowngrade() bool {
++	if a == nil {
++		return false
++	}
++	return a.IsOpenAIOAuthLike() || a.IsOpenAIIgnoreDefaultServiceTierDowngradeEnabled()
++}
++
+ func (a *Account) IsAnthropic() bool {
+ 	return a.Platform == PlatformAnthropic
+ }
+diff --git a/backend/internal/service/account_service_tier_billing_test.go b/backend/internal/service/account_service_tier_billing_test.go
+new file mode 100644
+index 000000000..081f1b092
+--- /dev/null
++++ b/backend/internal/service/account_service_tier_billing_test.go
+@@ -0,0 +1,579 @@
++//go:build unit
++
++package service
++
++import (
++	"context"
++	"net/http"
++	"testing"
++
++	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
++	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
++	"github.com/stretchr/testify/require"
++)
++
++func TestAccountOpenAIIgnoreDefaultServiceTierDowngrade(t *testing.T) {
++	tests := []struct {
++		name        string
++		account     *Account
++		wantFlag    bool
++		wantIgnores bool
++	}{
++		{
++			name:        "nil account",
++			account:     nil,
++			wantFlag:    false,
++			wantIgnores: false,
++		},
++		{
++			name:        "openai oauth ignores default without extra flag",
++			account:     &Account{Platform: PlatformOpenAI, Type: AccountTypeOAuth},
++			wantFlag:    false,
++			wantIgnores: true,
++		},
++		{
++			name:        "openai setup token ignores default without extra flag",
++			account:     &Account{Platform: PlatformOpenAI, Type: AccountTypeSetupToken},
++			wantFlag:    false,
++			wantIgnores: true,
++		},
++		{
++			name: "openai oauth ignores explicit false flag",
++			account: &Account{
++				Platform: PlatformOpenAI,
++				Type:     AccountTypeOAuth,
++				Extra:    map[string]any{OpenAIIgnoreDefaultServiceTierDowngradeExtraKey: false},
++			},
++			wantFlag:    false,
++			wantIgnores: true,
++		},
++		{
++			name:        "openai apikey defaults to disabled",
++			account:     &Account{Platform: PlatformOpenAI, Type: AccountTypeAPIKey},
++			wantFlag:    false,
++			wantIgnores: false,
++		},
++		{
++			name: "openai apikey explicit true enables opt-in",
++			account: &Account{
++				Credentials: map[string]any{"base_url": "https://relay.example/v1"},
++				Platform:    PlatformOpenAI,
++				Type:        AccountTypeAPIKey,
++				Extra:       map[string]any{OpenAIIgnoreDefaultServiceTierDowngradeExtraKey: true},
++			},
++			wantFlag:    true,
++			wantIgnores: true,
++		},
++		{
++			name: "openai apikey explicit false stays disabled",
++			account: &Account{
++				Platform: PlatformOpenAI,
++				Type:     AccountTypeAPIKey,
++				Extra:    map[string]any{OpenAIIgnoreDefaultServiceTierDowngradeExtraKey: false},
++			},
++			wantFlag:    false,
++			wantIgnores: false,
++		},
++		{
++			name: "openai apikey malformed value stays disabled",
++			account: &Account{
++				Platform: PlatformOpenAI,
++				Type:     AccountTypeAPIKey,
++				Extra:    map[string]any{OpenAIIgnoreDefaultServiceTierDowngradeExtraKey: "true"},
++			},
++			wantFlag:    false,
++			wantIgnores: false,
++		},
++		{
++			name: "non-openai apikey stays disabled even when extra flag is true",
++			account: &Account{
++				Platform: PlatformGrok,
++				Type:     AccountTypeAPIKey,
++				Extra:    map[string]any{OpenAIIgnoreDefaultServiceTierDowngradeExtraKey: true},
++			},
++			wantFlag:    false,
++			wantIgnores: false,
++		},
++	}
++
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			require.Equal(t, tt.wantFlag, tt.account.IsOpenAIIgnoreDefaultServiceTierDowngradeEnabled())
++			require.Equal(t, tt.wantIgnores, tt.account.IgnoresOpenAIDefaultServiceTierDowngrade())
++		})
++	}
++}
++
++func TestNormalizeOpenAIIgnoreDefaultServiceTierDowngradeExtra(t *testing.T) {
++	t.Run("openai apikey preserves explicit true", func(t *testing.T) {
++		extra, err := normalizeOpenAIIgnoreDefaultServiceTierDowngradeExtra(
++			PlatformOpenAI,
++			AccountTypeAPIKey,
++			map[string]any{OpenAIIgnoreDefaultServiceTierDowngradeExtraKey: true},
++		)
++		require.NoError(t, err)
++		require.Equal(t, true, extra[OpenAIIgnoreDefaultServiceTierDowngradeExtraKey])
++	})
++
++	t.Run("openai apikey omits explicit false", func(t *testing.T) {
++		extra, err := normalizeOpenAIIgnoreDefaultServiceTierDowngradeExtra(
++			PlatformOpenAI,
++			AccountTypeAPIKey,
++			map[string]any{OpenAIIgnoreDefaultServiceTierDowngradeExtraKey: false},
++		)
++		require.NoError(t, err)
++		_, exists := extra[OpenAIIgnoreDefaultServiceTierDowngradeExtraKey]
++		require.False(t, exists)
++	})
++
++	t.Run("openai oauth strips flag", func(t *testing.T) {
++		extra, err := normalizeOpenAIIgnoreDefaultServiceTierDowngradeExtra(
++			PlatformOpenAI,
++			AccountTypeOAuth,
++			map[string]any{OpenAIIgnoreDefaultServiceTierDowngradeExtraKey: true},
++		)
++		require.NoError(t, err)
++		_, exists := extra[OpenAIIgnoreDefaultServiceTierDowngradeExtraKey]
++		require.False(t, exists)
++	})
++
++	t.Run("openai malformed value is rejected", func(t *testing.T) {
++		for _, bad := range []any{"true", 1, nil} {
++			_, err := normalizeOpenAIIgnoreDefaultServiceTierDowngradeExtra(
++				PlatformOpenAI,
++				AccountTypeAPIKey,
++				map[string]any{OpenAIIgnoreDefaultServiceTierDowngradeExtraKey: bad},
++			)
++			require.Error(t, err)
++			require.Equal(t, http.StatusBadRequest, infraerrors.Code(err))
++			var appErr *infraerrors.ApplicationError
++			require.ErrorAs(t, err, &appErr)
++			require.Equal(t, "OPENAI_IGNORE_DEFAULT_SERVICE_TIER_DOWNGRADE_INVALID", appErr.Reason)
++		}
++	})
++
++	t.Run("non-openai extra is untouched", func(t *testing.T) {
++		input := map[string]any{OpenAIIgnoreDefaultServiceTierDowngradeExtraKey: "custom"}
++		extra, err := normalizeOpenAIIgnoreDefaultServiceTierDowngradeExtra(PlatformAnthropic, AccountTypeAPIKey, input)
++		require.NoError(t, err)
++		require.Equal(t, input, extra)
++	})
++}
++
++type serviceTierExtraRepoStub struct {
++	accountRepoStub
++	account          *Account
++	accounts         []*Account
++	createdAccount   *Account
++	lastUpdateExtra  map[string]any
++	updateExtraCalls int
++	lastBulkUpdate   AccountBulkUpdate
++	bulkUpdateCalls  int
++	duplicateCreated *Account
++}
++
++func (r *serviceTierExtraRepoStub) Create(_ context.Context, account *Account) error {
++	account.ID = 1
++	r.account = account
++	r.createdAccount = account
++	return nil
++}
++
++func (r *serviceTierExtraRepoStub) GetByID(_ context.Context, _ int64) (*Account, error) {
++	return r.account, nil
++}
++
++func (r *serviceTierExtraRepoStub) GetByIDs(_ context.Context, _ []int64) ([]*Account, error) {
++	if r.accounts != nil {
++		return r.accounts, nil
++	}
++	if r.account == nil {
++		return nil, nil
++	}
++	return []*Account{r.account}, nil
++}
++
++func (r *serviceTierExtraRepoStub) Update(_ context.Context, account *Account) error {
++	r.account = account
++	return nil
++}
++
++func (r *serviceTierExtraRepoStub) UpdateExtra(_ context.Context, _ int64, updates map[string]any) error {
++	r.updateExtraCalls++
++	r.lastUpdateExtra = updates
++	return nil
++}
++
++func (r *serviceTierExtraRepoStub) BulkUpdate(_ context.Context, _ []int64, updates AccountBulkUpdate) (int64, error) {
++	r.bulkUpdateCalls++
++	r.lastBulkUpdate = updates
++	return int64(len(r.accounts)), nil
++}
++
++func (r *serviceTierExtraRepoStub) ListShadowsByParent(_ context.Context, _ int64) ([]*Account, error) {
++	return nil, nil
++}
++
++func (r *serviceTierExtraRepoStub) ListWithFilters(_ context.Context, _ pagination.PaginationParams, _, _, _, _ string, _ int64, _ string) ([]Account, *pagination.PaginationResult, error) {
++	items := make([]Account, 0, len(r.accounts))
++	for _, acc := range r.accounts {
++		if acc != nil {
++			items = append(items, *acc)
++		}
++	}
++	return items, &pagination.PaginationResult{Total: int64(len(items))}, nil
++}
++
++func (r *serviceTierExtraRepoStub) CreateWithAccountGroups(_ context.Context, account *Account, _ []AccountGroup) error {
++	account.ID = 2
++	r.duplicateCreated = account
++	return nil
++}
++
++func TestAdminServiceCreateAccount_OpenAIIgnoreDefaultServiceTierDowngrade(t *testing.T) {
++	t.Run("persists true on openai apikey", func(t *testing.T) {
++		repo := &serviceTierExtraRepoStub{}
++		svc := &adminServiceImpl{accountRepo: repo}
++
++		account, err := svc.CreateAccount(context.Background(), &CreateAccountInput{
++			Name:                 "codex-relay",
++			Platform:             PlatformOpenAI,
++			Type:                 AccountTypeAPIKey,
++			Credentials:          map[string]any{"api_key": "sk-test", "base_url": "http://127.0.0.1:8080"},
++			Extra:                map[string]any{OpenAIIgnoreDefaultServiceTierDowngradeExtraKey: true},
++			SkipDefaultGroupBind: true,
++		})
++
++		require.NoError(t, err)
++		require.Equal(t, true, account.Extra[OpenAIIgnoreDefaultServiceTierDowngradeExtraKey])
++	})
++
++	t.Run("omits false default on openai apikey", func(t *testing.T) {
++		repo := &serviceTierExtraRepoStub{}
++		svc := &adminServiceImpl{accountRepo: repo}
++
++		account, err := svc.CreateAccount(context.Background(), &CreateAccountInput{
++			Name:                 "official-openai",
++			Platform:             PlatformOpenAI,
++			Type:                 AccountTypeAPIKey,
++			Credentials:          map[string]any{"api_key": "sk-test"},
++			Extra:                map[string]any{OpenAIIgnoreDefaultServiceTierDowngradeExtraKey: false},
++			SkipDefaultGroupBind: true,
++		})
++
++		require.NoError(t, err)
++		_, exists := account.Extra[OpenAIIgnoreDefaultServiceTierDowngradeExtraKey]
++		require.False(t, exists)
++	})
++
++	t.Run("rejects malformed value on openai", func(t *testing.T) {
++		repo := &serviceTierExtraRepoStub{}
++		svc := &adminServiceImpl{accountRepo: repo}
++
++		account, err := svc.CreateAccount(context.Background(), &CreateAccountInput{
++			Name:                 "bad",
++			Platform:             PlatformOpenAI,
++			Type:                 AccountTypeAPIKey,
++			Credentials:          map[string]any{"api_key": "sk-test"},
++			Extra:                map[string]any{OpenAIIgnoreDefaultServiceTierDowngradeExtraKey: "true"},
++			SkipDefaultGroupBind: true,
++		})
++
++		require.Nil(t, account)
++		require.Equal(t, http.StatusBadRequest, infraerrors.Code(err))
++		require.Nil(t, repo.createdAccount)
++	})
++}
++
++func TestAdminServiceUpdateAccount_OpenAIIgnoreDefaultServiceTierDowngrade(t *testing.T) {
++	t.Run("enables and clears flag on openai apikey", func(t *testing.T) {
++		repo := &serviceTierExtraRepoStub{account: &Account{
++			Credentials: map[string]any{"base_url": "https://relay.example"},
++			ID:          1,
++			Platform:    PlatformOpenAI,
++			Type:        AccountTypeAPIKey,
++			Extra:       map[string]any{},
++		}}
++		svc := &adminServiceImpl{accountRepo: repo}
++
++		updated, err := svc.UpdateAccount(context.Background(), 1, &UpdateAccountInput{
++			Extra: map[string]any{OpenAIIgnoreDefaultServiceTierDowngradeExtraKey: true},
++		})
++		require.NoError(t, err)
++		require.Equal(t, true, updated.Extra[OpenAIIgnoreDefaultServiceTierDowngradeExtraKey])
++
++		cleared, err := svc.UpdateAccount(context.Background(), 1, &UpdateAccountInput{
++			Extra: map[string]any{OpenAIIgnoreDefaultServiceTierDowngradeExtraKey: false},
++		})
++		require.NoError(t, err)
++		_, exists := cleared.Extra[OpenAIIgnoreDefaultServiceTierDowngradeExtraKey]
++		require.False(t, exists)
++	})
++
++	t.Run("preserves flag when updating non-extra fields on openai apikey", func(t *testing.T) {
++		repo := &serviceTierExtraRepoStub{account: &Account{
++			Credentials: map[string]any{"base_url": "https://relay.example"},
++			ID:          1,
++			Name:        "old-name",
++			Platform:    PlatformOpenAI,
++			Type:        AccountTypeAPIKey,
++			Extra:       map[string]any{OpenAIIgnoreDefaultServiceTierDowngradeExtraKey: true},
++		}}
++		svc := &adminServiceImpl{accountRepo: repo}
++
++		updated, err := svc.UpdateAccount(context.Background(), 1, &UpdateAccountInput{
++			Name: "new-name",
++		})
++		require.NoError(t, err)
++		require.Equal(t, "new-name", updated.Name)
++		require.Equal(t, true, updated.Extra[OpenAIIgnoreDefaultServiceTierDowngradeExtraKey])
++	})
++
++	t.Run("strips flag when account type changes away from apikey without extra payload", func(t *testing.T) {
++		repo := &serviceTierExtraRepoStub{account: &Account{
++			ID:       1,
++			Platform: PlatformOpenAI,
++			Type:     AccountTypeAPIKey,
++			Extra:    map[string]any{OpenAIIgnoreDefaultServiceTierDowngradeExtraKey: true},
++		}}
++		svc := &adminServiceImpl{accountRepo: repo}
++
++		updated, err := svc.UpdateAccount(context.Background(), 1, &UpdateAccountInput{
++			Type: AccountTypeOAuth,
++		})
++		require.NoError(t, err)
++		_, exists := updated.Extra[OpenAIIgnoreDefaultServiceTierDowngradeExtraKey]
++		require.False(t, exists)
++	})
++
++	t.Run("rejects malformed value on update", func(t *testing.T) {
++		repo := &serviceTierExtraRepoStub{account: &Account{
++			ID:       1,
++			Platform: PlatformOpenAI,
++			Type:     AccountTypeAPIKey,
++		}}
++		svc := &adminServiceImpl{accountRepo: repo}
++
++		updated, err := svc.UpdateAccount(context.Background(), 1, &UpdateAccountInput{
++			Extra: map[string]any{OpenAIIgnoreDefaultServiceTierDowngradeExtraKey: 1},
++		})
++		require.Nil(t, updated)
++		require.Equal(t, http.StatusBadRequest, infraerrors.Code(err))
++	})
++}
++
++func TestAdminServiceDuplicateAccount_PreservesOpenAIIgnoreDefaultServiceTierDowngrade(t *testing.T) {
++	repo := &serviceTierExtraRepoStub{account: &Account{
++		ID:          1,
++		Name:        "relay-source",
++		Platform:    PlatformOpenAI,
++		Type:        AccountTypeAPIKey,
++		Credentials: map[string]any{"api_key": "sk-test", "base_url": "http://127.0.0.1:8080"},
++		Extra:       map[string]any{OpenAIIgnoreDefaultServiceTierDowngradeExtraKey: true},
++	}}
++	svc := &adminServiceImpl{accountRepo: repo, accountDuplicateRepo: repo}
++
++	dup, err := svc.DuplicateAccount(context.Background(), 1, "", "")
++	require.NoError(t, err)
++	require.NotNil(t, dup)
++	require.Equal(t, true, dup.Extra[OpenAIIgnoreDefaultServiceTierDowngradeExtraKey])
++}
++
++func TestAdminServiceUpdateAccountExtra_OpenAIIgnoreDefaultServiceTierDowngrade(t *testing.T) {
++	t.Run("allows true and false for openai apikey JSONB merge", func(t *testing.T) {
++		repo := &serviceTierExtraRepoStub{account: &Account{
++			Credentials: map[string]any{"base_url": "https://relay.example"},
++			ID:          1,
++			Platform:    PlatformOpenAI,
++			Type:        AccountTypeAPIKey,
++		}}
++		svc := &adminServiceImpl{accountRepo: repo}
++
++		require.NoError(t, svc.UpdateAccountExtra(context.Background(), 1, map[string]any{
++			OpenAIIgnoreDefaultServiceTierDowngradeExtraKey: true,
++		}))
++		require.Equal(t, true, repo.lastUpdateExtra[OpenAIIgnoreDefaultServiceTierDowngradeExtraKey])
++
++		require.NoError(t, svc.UpdateAccountExtra(context.Background(), 1, map[string]any{
++			OpenAIIgnoreDefaultServiceTierDowngradeExtraKey: false,
++		}))
++		require.Equal(t, false, repo.lastUpdateExtra[OpenAIIgnoreDefaultServiceTierDowngradeExtraKey])
++	})
++
++	t.Run("rejects malformed value", func(t *testing.T) {
++		repo := &serviceTierExtraRepoStub{account: &Account{
++			ID:       1,
++			Platform: PlatformOpenAI,
++			Type:     AccountTypeAPIKey,
++		}}
++		svc := &adminServiceImpl{accountRepo: repo}
++
++		err := svc.UpdateAccountExtra(context.Background(), 1, map[string]any{
++			OpenAIIgnoreDefaultServiceTierDowngradeExtraKey: "true",
++		})
++		require.Equal(t, http.StatusBadRequest, infraerrors.Code(err))
++		require.Zero(t, repo.updateExtraCalls)
++	})
++
++	t.Run("rejects non-apikey openai account", func(t *testing.T) {
++		repo := &serviceTierExtraRepoStub{account: &Account{
++			ID:       1,
++			Platform: PlatformOpenAI,
++			Type:     AccountTypeOAuth,
++		}}
++		svc := &adminServiceImpl{accountRepo: repo}
++
++		err := svc.UpdateAccountExtra(context.Background(), 1, map[string]any{
++			OpenAIIgnoreDefaultServiceTierDowngradeExtraKey: true,
++		})
++		require.Equal(t, http.StatusBadRequest, infraerrors.Code(err))
++		var appErr *infraerrors.ApplicationError
++		require.ErrorAs(t, err, &appErr)
++		require.Equal(t, "OPENAI_IGNORE_DEFAULT_SERVICE_TIER_DOWNGRADE_ACCOUNT_INVALID", appErr.Reason)
++		require.Zero(t, repo.updateExtraCalls)
++	})
++}
++
++func TestServiceTierBillingAddressChange(t *testing.T) {
++	const key = OpenAIIgnoreDefaultServiceTierDowngradeExtraKey
++	repo := &serviceTierExtraRepoStub{account: &Account{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeAPIKey,
++		Credentials: map[string]any{"base_url": "https://relay.example/v1"}, Extra: map[string]any{key: true}}}
++	svc := &adminServiceImpl{accountRepo: repo}
++	ctx := context.Background()
++	updated, err := svc.UpdateAccount(ctx, 1, &UpdateAccountInput{Credentials: map[string]any{"base_url": "https://api.openai.com"}})
++	require.NoError(t, err)
++	require.NotContains(t, updated.Extra, key)
++	require.Error(t, svc.UpdateAccountExtra(ctx, 1, map[string]any{key: true}))
++	require.Zero(t, repo.updateExtraCalls)
++	updated, err = svc.UpdateAccount(ctx, 1, &UpdateAccountInput{Credentials: map[string]any{"base_url": "https://relay.example/v1"}})
++	require.NoError(t, err)
++	require.NotContains(t, updated.Extra, key)
++	require.Equal(t, "default", ResolveOpenAIServiceTierBilling(updated, "priority", "default").Billing)
++}
++
++func TestServiceTierBillingBulkEffectiveAddress(t *testing.T) {
++	for _, testCase := range []struct {
++		name        string
++		credentials map[string]any
++		enabled     bool
++		reject      bool
++	}{
++		{name: "mixed", enabled: true, reject: true},
++		{name: "disable mixed"},
++		{name: "move to official", credentials: map[string]any{"base_url": "https://API.OPENAI.COM.:443/v1"}, enabled: true, reject: true},
++		{name: "move to relay", credentials: map[string]any{"base_url": "https://relay.example/v1"}, enabled: true},
++	} {
++		t.Run(testCase.name, func(t *testing.T) {
++			repo := &serviceTierExtraRepoStub{accounts: []*Account{
++				{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Credentials: map[string]any{"base_url": "https://relay.example"}},
++				{ID: 2, Platform: PlatformOpenAI, Type: AccountTypeAPIKey},
++			}}
++			svc := &adminServiceImpl{accountRepo: repo}
++			_, err := svc.BulkUpdateAccounts(context.Background(), &BulkUpdateAccountsInput{
++				AccountIDs: []int64{1, 2}, Credentials: testCase.credentials,
++				Extra: map[string]any{OpenAIIgnoreDefaultServiceTierDowngradeExtraKey: testCase.enabled},
++			})
++			if testCase.reject {
++				require.Zero(t, repo.bulkUpdateCalls)
++				require.Equal(t, http.StatusBadRequest, infraerrors.Code(err))
++				return
++			}
++			require.NoError(t, err)
++			require.Equal(t, 1, repo.bulkUpdateCalls)
++		})
++	}
++}
++
++func TestAdminServiceBulkUpdateAccounts_OpenAIIgnoreDefaultServiceTierDowngrade(t *testing.T) {
++	t.Run("allows enabling and disabling on openai apikey targets", func(t *testing.T) {
++		for _, value := range []bool{true, false} {
++			repo := &serviceTierExtraRepoStub{accounts: []*Account{
++				{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Credentials: map[string]any{"base_url": "https://one.example"}},
++				{ID: 2, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Credentials: map[string]any{"base_url": "https://two.example"}},
++			}}
++			svc := &adminServiceImpl{accountRepo: repo}
++
++			res, err := svc.BulkUpdateAccounts(context.Background(), &BulkUpdateAccountsInput{
++				AccountIDs: []int64{1, 2},
++				Extra:      map[string]any{OpenAIIgnoreDefaultServiceTierDowngradeExtraKey: value},
++			})
++
++			require.NoError(t, err)
++			require.NotNil(t, res)
++			require.Equal(t, 1, repo.bulkUpdateCalls)
++			require.Equal(t, value, repo.lastBulkUpdate.Extra[OpenAIIgnoreDefaultServiceTierDowngradeExtraKey])
++		}
++	})
++
++	t.Run("rejects malformed value", func(t *testing.T) {
++		repo := &serviceTierExtraRepoStub{accounts: []*Account{
++			{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeAPIKey},
++		}}
++		svc := &adminServiceImpl{accountRepo: repo}
++
++		res, err := svc.BulkUpdateAccounts(context.Background(), &BulkUpdateAccountsInput{
++			AccountIDs: []int64{1},
++			Extra:      map[string]any{OpenAIIgnoreDefaultServiceTierDowngradeExtraKey: "yes"},
++		})
++
++		require.Nil(t, res)
++		require.Equal(t, http.StatusBadRequest, infraerrors.Code(err))
++		require.Zero(t, repo.bulkUpdateCalls)
++	})
++
++	t.Run("rejects oauth setup-token or non-openai targets", func(t *testing.T) {
++		badTargets := []*Account{
++			{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeOAuth},
++			{ID: 2, Platform: PlatformOpenAI, Type: AccountTypeSetupToken},
++			{ID: 3, Platform: PlatformAnthropic, Type: AccountTypeAPIKey},
++		}
++		for _, target := range badTargets {
++			repo := &serviceTierExtraRepoStub{accounts: []*Account{target}}
++			svc := &adminServiceImpl{accountRepo: repo}
++
++			res, err := svc.BulkUpdateAccounts(context.Background(), &BulkUpdateAccountsInput{
++				AccountIDs: []int64{target.ID},
++				Extra:      map[string]any{OpenAIIgnoreDefaultServiceTierDowngradeExtraKey: true},
++			})
++
++			require.Nil(t, res)
++			var appErr *infraerrors.ApplicationError
++			require.ErrorAs(t, err, &appErr)
++			require.Equal(t, "OPENAI_BULK_TARGET_INVALID", appErr.Reason)
++			require.Zero(t, repo.bulkUpdateCalls)
++		}
++	})
++
++	t.Run("resolves filtered targets and enforces openai apikey eligibility", func(t *testing.T) {
++		repo := &serviceTierExtraRepoStub{accounts: []*Account{
++			{ID: 10, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Credentials: map[string]any{"base_url": "https://one.example"}},
++			{ID: 11, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Credentials: map[string]any{"base_url": "https://two.example"}},
++		}}
++		svc := &adminServiceImpl{accountRepo: repo}
++
++		res, err := svc.BulkUpdateAccounts(context.Background(), &BulkUpdateAccountsInput{
++			Filters: &BulkUpdateAccountFilters{Platform: PlatformOpenAI, Type: AccountTypeAPIKey},
++			Extra:   map[string]any{OpenAIIgnoreDefaultServiceTierDowngradeExtraKey: true},
++		})
++		require.NoError(t, err)
++		require.Equal(t, 2, res.Success)
++		require.Equal(t, 1, repo.bulkUpdateCalls)
++		require.Equal(t, true, repo.lastBulkUpdate.Extra[OpenAIIgnoreDefaultServiceTierDowngradeExtraKey])
++
++		mixedRepo := &serviceTierExtraRepoStub{accounts: []*Account{
++			{ID: 10, Platform: PlatformOpenAI, Type: AccountTypeAPIKey},
++			{ID: 12, Platform: PlatformOpenAI, Type: AccountTypeOAuth},
++		}}
++		mixedSvc := &adminServiceImpl{accountRepo: mixedRepo}
++
++		res, err = mixedSvc.BulkUpdateAccounts(context.Background(), &BulkUpdateAccountsInput{
++			Filters: &BulkUpdateAccountFilters{Platform: PlatformOpenAI},
++			Extra:   map[string]any{OpenAIIgnoreDefaultServiceTierDowngradeExtraKey: true},
++		})
++		require.Nil(t, res)
++		var appErr *infraerrors.ApplicationError
++		require.ErrorAs(t, err, &appErr)
++		require.Equal(t, "OPENAI_BULK_TARGET_INVALID", appErr.Reason)
++		require.Zero(t, mixedRepo.bulkUpdateCalls)
++	})
++}
+diff --git a/backend/internal/service/admin_account.go b/backend/internal/service/admin_account.go
+index 3082f52f7..98d7599a5 100644
+--- a/backend/internal/service/admin_account.go
++++ b/backend/internal/service/admin_account.go
+@@ -322,6 +322,10 @@ func (s *adminServiceImpl) DuplicateAccount(ctx context.Context, id int64, actor
+ 	if err != nil {
+ 		return nil, fmt.Errorf("normalize duplicate account extra: %w", err)
+ 	}
++	accountExtra, err = normalizeOpenAIIgnoreDefaultServiceTierDowngradeExtra(input.Platform, input.Type, accountExtra)
++	if err != nil {
++		return nil, fmt.Errorf("normalize duplicate account extra: %w", err)
++	}
+ 	if err := NormalizeHeaderOverrideCredentials(input.Credentials); err != nil {
+ 		return nil, err
+ 	}
+@@ -419,6 +423,68 @@ func normalizeOpenAILongContextBillingUpdateExtra(account *Account, input *Updat
+ 	return normalized, nil
+ }
+ 
++// ValidateOpenAIIgnoreDefaultServiceTierDowngradeExtra validates the OpenAI
++// API-key default service_tier downgrade override flag when present.
++func ValidateOpenAIIgnoreDefaultServiceTierDowngradeExtra(platform string, extra map[string]any) error {
++	if platform != PlatformOpenAI {
++		return nil
++	}
++	raw, exists := extra[OpenAIIgnoreDefaultServiceTierDowngradeExtraKey]
++	if !exists {
++		return nil
++	}
++	if _, ok := raw.(bool); !ok {
++		return infraerrors.BadRequest(
++			"OPENAI_IGNORE_DEFAULT_SERVICE_TIER_DOWNGRADE_INVALID",
++			"openai_ignore_default_service_tier_downgrade must be a boolean",
++		)
++	}
++	return nil
++}
++
++// ValidateOpenAIIgnoreDefaultServiceTierDowngradeAccountExtra validates both
++// the boolean type and account-type eligibility for incremental Extra writes
++// (UpdateAccountExtra and OAuth re-auth).
++func ValidateOpenAIIgnoreDefaultServiceTierDowngradeAccountExtra(platform, accountType string, extra map[string]any) error {
++	if platform != PlatformOpenAI {
++		return nil
++	}
++	if _, exists := extra[OpenAIIgnoreDefaultServiceTierDowngradeExtraKey]; !exists {
++		return nil
++	}
++	if err := ValidateOpenAIIgnoreDefaultServiceTierDowngradeExtra(platform, extra); err != nil {
++		return err
++	}
++	if accountType != AccountTypeAPIKey {
++		return infraerrors.BadRequest(
++			"OPENAI_IGNORE_DEFAULT_SERVICE_TIER_DOWNGRADE_ACCOUNT_INVALID",
++			"openai_ignore_default_service_tier_downgrade is only supported for OpenAI API-key accounts",
++		)
++	}
++	return nil
++}
++
++func normalizeOpenAIIgnoreDefaultServiceTierDowngradeExtra(platform, accountType string, extra map[string]any) (map[string]any, error) {
++	if platform != PlatformOpenAI || extra == nil {
++		return extra, nil
++	}
++	raw, exists := extra[OpenAIIgnoreDefaultServiceTierDowngradeExtraKey]
++	if !exists {
++		return extra, nil
++	}
++	if err := ValidateOpenAIIgnoreDefaultServiceTierDowngradeExtra(platform, extra); err != nil {
++		return nil, err
++	}
++	normalized := maps.Clone(extra)
++	enabled, _ := raw.(bool)
++	if accountType == AccountTypeAPIKey && enabled {
++		normalized[OpenAIIgnoreDefaultServiceTierDowngradeExtraKey] = true
++	} else {
++		delete(normalized, OpenAIIgnoreDefaultServiceTierDowngradeExtraKey)
++	}
++	return normalized, nil
++}
++
+ // Grok media eligibility helpers live in account_grok_media_eligibility.go.
+ 
+ func buildAccountForCreate(input *CreateAccountInput, accountExtra map[string]any) (*Account, error) {
+@@ -429,6 +495,11 @@ func buildAccountForCreate(input *CreateAccountInput, accountExtra map[string]an
+ 		return nil, errors.New("ollama_cloud accounts only support apikey credentials")
+ 	}
+ 	// Probe/session state is system-managed. Only explicit account settings can enable it.
++	if input.Platform == PlatformOpenAI && input.Type == AccountTypeAPIKey && accountExtra[OpenAIIgnoreDefaultServiceTierDowngradeExtraKey] == true {
++		if err := validateOpenAITierEndpoint(input.Credentials); err != nil {
++			return nil, err
++		}
++	}
+ 	delete(accountExtra, UpstreamBillingProbeEnabledExtraKey)
+ 	delete(accountExtra, UpstreamBillingRateSyncEnabledExtraKey)
+ 	delete(accountExtra, UpstreamBillingGroupSyncEnabledExtraKey)
+@@ -505,6 +576,10 @@ func (s *adminServiceImpl) CreateAccount(ctx context.Context, input *CreateAccou
+ 	if err != nil {
+ 		return nil, err
+ 	}
++	accountExtra, err = normalizeOpenAIIgnoreDefaultServiceTierDowngradeExtra(input.Platform, input.Type, accountExtra)
++	if err != nil {
++		return nil, err
++	}
+ 	accountExtra, err = normalizeGrokMediaEligibilityExtra(input.Platform, accountExtra)
+ 	if err != nil {
+ 		return nil, err
+@@ -634,6 +709,10 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
+ 		if input.Type != "" {
+ 			effectiveType = input.Type
+ 		}
++		normalizedExtra, err = normalizeOpenAIIgnoreDefaultServiceTierDowngradeExtra(account.Platform, effectiveType, normalizedExtra)
++		if err != nil {
++			return nil, err
++		}
+ 		normalizedExtra, err = normalizeOpenAIAutoResetCreditExtra(account.Platform, effectiveType, account.IsShadow(), normalizedExtra)
+ 		if err != nil {
+ 			return nil, err
+@@ -642,6 +721,7 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
+ 			return nil, err
+ 		}
+ 	}
++	previousTierEndpoint := account.GetCredential("base_url")
+ 	previousProbeIdentity := upstreamBillingProbeIdentity(account)
+ 	previousOllamaUsageIdentity := ollamaCloudUsageIdentity(account)
+ 	previousOpenCodeUsageIdentity := openCodeGoUsageIdentity(account)
+@@ -864,6 +944,16 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
+ 	if account.Extra != nil && !isOpenAIAutoResetCreditAccount(account) {
+ 		stripOpenAIAutoResetCreditManagedExtra(account.Extra, true)
+ 	}
++	if account.Platform == PlatformOpenAI && account.Extra[OpenAIIgnoreDefaultServiceTierDowngradeExtraKey] == true {
++		if account.Type != AccountTypeAPIKey || (input.Extra == nil && previousTierEndpoint != account.GetCredential("base_url")) {
++			delete(account.Extra, OpenAIIgnoreDefaultServiceTierDowngradeExtraKey)
++		} else if err := validateOpenAITierEndpoint(account.Credentials); err != nil {
++			if input.Extra != nil {
++				return nil, err
++			}
++			delete(account.Extra, OpenAIIgnoreDefaultServiceTierDowngradeExtraKey)
++		}
++	}
+ 	// 只在指针非 nil 时更新 Concurrency（支持设置为 0）
+ 	if input.Concurrency != nil {
+ 		account.Concurrency = normalizeAccountConcurrency(account.Platform, account.Type, *input.Concurrency)
+@@ -1018,8 +1108,20 @@ func (s *adminServiceImpl) UpdateAccountExtra(ctx context.Context, id int64, upd
+ 	delete(updates, OllamaCloudUsageSnapshotExtraKey)
+ 	delete(updates, OpenCodeGoUsageAutoRefreshExtraKey)
+ 	delete(updates, OpenCodeGoUsageSnapshotExtraKey)
+-	if _, exists := updates[openAILongContextBillingEnabledKey]; exists {
++	var loadedAccount *Account
++	loadAccount := func() (*Account, error) {
++		if loadedAccount != nil {
++			return loadedAccount, nil
++		}
+ 		account, err := s.accountRepo.GetByID(ctx, id)
++		if err != nil {
++			return nil, err
++		}
++		loadedAccount = account
++		return loadedAccount, nil
++	}
++	if _, exists := updates[openAILongContextBillingEnabledKey]; exists {
++		account, err := loadAccount()
+ 		if err != nil {
+ 			return err
+ 		}
+@@ -1027,8 +1129,22 @@ func (s *adminServiceImpl) UpdateAccountExtra(ctx context.Context, id int64, upd
+ 			return err
+ 		}
+ 	}
++	if _, exists := updates[OpenAIIgnoreDefaultServiceTierDowngradeExtraKey]; exists {
++		account, err := loadAccount()
++		if err != nil {
++			return err
++		}
++		if err := ValidateOpenAIIgnoreDefaultServiceTierDowngradeAccountExtra(account.Platform, account.Type, updates); err != nil {
++			return err
++		}
++		if account.IsOpenAIApiKey() && updates[OpenAIIgnoreDefaultServiceTierDowngradeExtraKey] == true {
++			if err := validateOpenAITierEndpoint(account.Credentials); err != nil {
++				return err
++			}
++		}
++	}
+ 	if _, exists := updates[OllamaCloudAllowedModelsExtraKey]; exists {
+-		account, err := s.accountRepo.GetByID(ctx, id)
++		account, err := loadAccount()
+ 		if err != nil {
+ 			return err
+ 		}
+diff --git a/backend/internal/service/crs_sync_service.go b/backend/internal/service/crs_sync_service.go
+index 77df6d33c..86996ed47 100644
+--- a/backend/internal/service/crs_sync_service.go
++++ b/backend/internal/service/crs_sync_service.go
+@@ -648,7 +648,7 @@ func (s *CRSSyncService) SyncFromCRS(ctx context.Context, input SyncFromCRSInput
+ 		if existing != nil {
+ 			existingExtra = existing.Extra
+ 		}
+-		extra, err = mergeCRSOpenAILongContextBillingExtra(existingExtra, extra)
++		extra, err = mergeCRSOpenAIExtra(AccountTypeOAuth, existingExtra, extra)
+ 		if err != nil {
+ 			item.Action = "failed"
+ 			item.Error = err.Error()
+@@ -799,7 +799,8 @@ func (s *CRSSyncService) SyncFromCRS(ctx context.Context, input SyncFromCRSInput
+ 		if existing != nil {
+ 			existingExtra = existing.Extra
+ 		}
+-		extra, err = mergeCRSOpenAILongContextBillingExtra(existingExtra, extra)
++		_, explicitTier := extra[OpenAIIgnoreDefaultServiceTierDowngradeExtraKey]
++		extra, err = mergeCRSOpenAIExtra(AccountTypeAPIKey, existingExtra, extra)
+ 		if err != nil {
+ 			item.Action = "failed"
+ 			item.Error = err.Error()
+@@ -810,6 +811,10 @@ func (s *CRSSyncService) SyncFromCRS(ctx context.Context, input SyncFromCRSInput
+ 		if existing != nil {
+ 			credentials = mergeMap(existing.Credentials, credentials)
+ 		}
++		baseURL, _ := credentials["base_url"].(string)
++		if !isCustomOpenAITierEndpoint(baseURL) || (!explicitTier && existing != nil && existing.GetCredential("base_url") != baseURL) {
++			delete(extra, OpenAIIgnoreDefaultServiceTierDowngradeExtraKey)
++		}
+ 		reconcileCRSUpstreamBillingProbeExtra(existing, PlatformOpenAI, AccountTypeAPIKey, credentials, extra)
+ 
+ 		if existing == nil {
+@@ -1206,8 +1211,12 @@ func reconcileCRSUpstreamBillingProbeExtra(
+ 	}
+ }
+ 
+-func mergeCRSOpenAILongContextBillingExtra(existing, updates map[string]any) (map[string]any, error) {
+-	return normalizeOpenAILongContextBillingExtra(PlatformOpenAI, mergeMap(existing, updates))
++func mergeCRSOpenAIExtra(accountType string, existing, updates map[string]any) (map[string]any, error) {
++	merged, err := normalizeOpenAILongContextBillingExtra(PlatformOpenAI, mergeMap(existing, updates))
++	if err != nil {
++		return nil, err
++	}
++	return normalizeOpenAIIgnoreDefaultServiceTierDowngradeExtra(PlatformOpenAI, accountType, merged)
+ }
+ 
+ func (s *CRSSyncService) mapOrCreateProxy(ctx context.Context, enabled bool, cached *[]Proxy, src *crsProxy, defaultName string) (*int64, error) {
+diff --git a/backend/internal/service/crs_sync_service_tier_billing_test.go b/backend/internal/service/crs_sync_service_tier_billing_test.go
+new file mode 100644
+index 000000000..6022e3e13
+--- /dev/null
++++ b/backend/internal/service/crs_sync_service_tier_billing_test.go
+@@ -0,0 +1,135 @@
++//go:build unit
++
++package service
++
++import (
++	"testing"
++
++	"github.com/stretchr/testify/require"
++)
++
++func TestCRSSyncOpenAIIgnoreDefaultServiceTierDowngrade(t *testing.T) {
++	tests := []struct {
++		name          string
++		collection    string
++		credentials   map[string]any
++		sourceExtra   map[string]any
++		existingExtra map[string]any
++		wantAction    string
++		wantPresent   bool
++		wantEnabled   bool
++	}{
++		{
++			name:        "API key create preserves source true",
++			collection:  "openaiResponsesAccounts",
++			credentials: map[string]any{"api_key": "sk-test", "base_url": "https://relay.example"},
++			sourceExtra: map[string]any{OpenAIIgnoreDefaultServiceTierDowngradeExtraKey: true},
++			wantAction:  "created",
++			wantPresent: true,
++			wantEnabled: true,
++		},
++		{
++			name:        "API key create omits explicit false",
++			collection:  "openaiResponsesAccounts",
++			credentials: map[string]any{"api_key": "sk-test"},
++			sourceExtra: map[string]any{OpenAIIgnoreDefaultServiceTierDowngradeExtraKey: false},
++			wantAction:  "created",
++			wantPresent: false,
++		},
++		{
++			name:          "同步缺省官方地址清除旧的中转计费设置",
++			collection:    "openaiResponsesAccounts",
++			credentials:   map[string]any{"api_key": "sk-test"},
++			existingExtra: map[string]any{OpenAIIgnoreDefaultServiceTierDowngradeExtraKey: true},
++			wantAction:    "updated",
++		},
++		{
++			name:          "API key update preserves existing true when source omits key",
++			collection:    "openaiResponsesAccounts",
++			credentials:   map[string]any{"api_key": "sk-test", "base_url": "https://relay.example/v1"},
++			existingExtra: map[string]any{OpenAIIgnoreDefaultServiceTierDowngradeExtraKey: true},
++			wantAction:    "updated",
++			wantPresent:   true,
++			wantEnabled:   true,
++		},
++		{
++			name:          "API key update clears key when source explicitly sends false",
++			collection:    "openaiResponsesAccounts",
++			credentials:   map[string]any{"api_key": "sk-test", "base_url": "https://relay.example/v1"},
++			sourceExtra:   map[string]any{OpenAIIgnoreDefaultServiceTierDowngradeExtraKey: false},
++			existingExtra: map[string]any{OpenAIIgnoreDefaultServiceTierDowngradeExtraKey: true},
++			wantAction:    "updated",
++			wantPresent:   false,
++		},
++		{
++			name:        "API key rejects malformed source value",
++			collection:  "openaiResponsesAccounts",
++			credentials: map[string]any{"api_key": "sk-test"},
++			sourceExtra: map[string]any{OpenAIIgnoreDefaultServiceTierDowngradeExtraKey: "true"},
++			wantAction:  "failed",
++		},
++		{
++			name:          "API key rejects malformed existing value",
++			collection:    "openaiResponsesAccounts",
++			credentials:   map[string]any{"api_key": "sk-test"},
++			existingExtra: map[string]any{OpenAIIgnoreDefaultServiceTierDowngradeExtraKey: 1},
++			wantAction:    "failed",
++		},
++		{
++			name:        "OAuth create strips flag even when source sends true",
++			collection:  "openaiOAuthAccounts",
++			credentials: map[string]any{"access_token": "oauth-token"},
++			sourceExtra: map[string]any{OpenAIIgnoreDefaultServiceTierDowngradeExtraKey: true},
++			wantAction:  "created",
++			wantPresent: false,
++		},
++		{
++			name:          "OAuth update strips stale flag",
++			collection:    "openaiOAuthAccounts",
++			credentials:   map[string]any{"access_token": "oauth-token"},
++			existingExtra: map[string]any{OpenAIIgnoreDefaultServiceTierDowngradeExtraKey: true},
++			wantAction:    "updated",
++			wantPresent:   false,
++		},
++		{
++			name:        "OAuth rejects malformed source value",
++			collection:  "openaiOAuthAccounts",
++			credentials: map[string]any{"access_token": "oauth-token"},
++			sourceExtra: map[string]any{OpenAIIgnoreDefaultServiceTierDowngradeExtraKey: "true"},
++			wantAction:  "failed",
++		},
++	}
++
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			const crsID = "crs-openai-1"
++			var existing *Account
++			if tt.existingExtra != nil {
++				existingExtra := mergeMap(tt.existingExtra, map[string]any{"crs_account_id": crsID})
++				accountType := AccountTypeOAuth
++				if tt.collection == "openaiResponsesAccounts" {
++					accountType = AccountTypeAPIKey
++				}
++				existing = &Account{ID: 42, Platform: PlatformOpenAI, Type: accountType, Extra: existingExtra, Credentials: map[string]any{"base_url": "https://relay.example"}}
++			}
++			repo := newCRSLongContextAccountRepo(existing)
++			result := runCRSOpenAILongContextSync(t, repo, crsOpenAILongContextSource{
++				collection:  tt.collection,
++				credentials: tt.credentials,
++				extra:       tt.sourceExtra,
++			})
++
++			require.Len(t, result.Items, 1)
++			require.Equal(t, tt.wantAction, result.Items[0].Action)
++			if tt.wantAction == "failed" {
++				require.Contains(t, result.Items[0].Error, "openai_ignore_default_service_tier_downgrade must be a boolean")
++				return
++			}
++			stored, ok := repo.accounts[crsID].Extra[OpenAIIgnoreDefaultServiceTierDowngradeExtraKey]
++			require.Equal(t, tt.wantPresent, ok)
++			if tt.wantPresent {
++				require.Equal(t, tt.wantEnabled, stored)
++			}
++		})
++	}
++}
+diff --git a/backend/internal/service/openai_bulk_account_settings.go b/backend/internal/service/openai_bulk_account_settings.go
+index f418e575f..e19945c17 100644
+--- a/backend/internal/service/openai_bulk_account_settings.go
++++ b/backend/internal/service/openai_bulk_account_settings.go
+@@ -9,15 +9,16 @@ import (
+ )
+ 
+ type bulkOpenAISettings struct {
+-	longContextBilling      bool
+-	endpointCapabilities    bool
+-	responsesMode           bool
+-	capabilitiesIncludeChat bool
+-	forcedResponsesMode     bool
++	longContextBilling                bool
++	ignoreDefaultServiceTierDowngrade bool
++	endpointCapabilities              bool
++	responsesMode                     bool
++	capabilitiesIncludeChat           bool
++	forcedResponsesMode               bool
+ }
+ 
+ func (s bulkOpenAISettings) any() bool {
+-	return s.longContextBilling || s.endpointCapabilities || s.responsesMode
++	return s.longContextBilling || s.ignoreDefaultServiceTierDowngrade || s.endpointCapabilities || s.responsesMode
+ }
+ 
+ func normalizeBulkOpenAISettings(input *BulkUpdateAccountsInput) (bulkOpenAISettings, error) {
+@@ -33,6 +34,13 @@ func normalizeBulkOpenAISettings(input *BulkUpdateAccountsInput) (bulkOpenAISett
+ 		}
+ 	}
+ 
++	if _, exists := input.Extra[OpenAIIgnoreDefaultServiceTierDowngradeExtraKey]; exists {
++		settings.ignoreDefaultServiceTierDowngrade = true
++		if err := ValidateOpenAIIgnoreDefaultServiceTierDowngradeExtra(PlatformOpenAI, input.Extra); err != nil {
++			return settings, err
++		}
++	}
++
+ 	if raw, exists := input.Credentials[openAIEndpointCapabilitiesCredentialKey]; exists {
+ 		settings.endpointCapabilities = true
+ 		capabilities, includeChat, err := normalizeBulkOpenAIEndpointCapabilities(raw)
+@@ -147,6 +155,14 @@ func invalidBulkOpenAIResponsesMode() error {
+ 	)
+ }
+ 
++func validateOpenAITierEndpoint(credentials map[string]any) error {
++	baseURL, _ := credentials["base_url"].(string)
++	if !isCustomOpenAITierEndpoint(baseURL) {
++		return infraerrors.BadRequest("OPENAI_TIER_CUSTOM_ENDPOINT_REQUIRED", "ignoring default service_tier downgrade requires a custom HTTP(S) base URL")
++	}
++	return nil
++}
++
+ func validateBulkOpenAISettingsTargets(
+ 	input *BulkUpdateAccountsInput,
+ 	settings bulkOpenAISettings,
+@@ -172,6 +188,21 @@ func validateBulkOpenAISettingsTargets(
+ 			}
+ 		}
+ 
++		if settings.ignoreDefaultServiceTierDowngrade {
++			if account.Platform != PlatformOpenAI || account.Type != AccountTypeAPIKey {
++				return 0, invalidBulkOpenAITarget(accountID, "ignoring default service_tier downgrade requires an OpenAI API-key account")
++			}
++			if input.Extra[OpenAIIgnoreDefaultServiceTierDowngradeExtraKey] == true {
++				credentials := account.Credentials
++				if _, changed := input.Credentials["base_url"]; changed {
++					credentials = input.Credentials
++				}
++				if err := validateOpenAITierEndpoint(credentials); err != nil {
++					return 0, invalidBulkOpenAITarget(accountID, err.Error())
++				}
++			}
++		}
++
+ 		if settings.endpointCapabilities || settings.responsesMode {
+ 			if account.Platform != PlatformOpenAI || account.Type != AccountTypeAPIKey {
+ 				return 0, invalidBulkOpenAITarget(accountID, "endpoint capabilities and Responses routing require an OpenAI API-key account")
+diff --git a/backend/internal/service/openai_gateway_record_usage_test.go b/backend/internal/service/openai_gateway_record_usage_test.go
+index 50839470d..d7717a44d 100644
+--- a/backend/internal/service/openai_gateway_record_usage_test.go
++++ b/backend/internal/service/openai_gateway_record_usage_test.go
+@@ -3312,3 +3312,165 @@ func TestOpenAIGatewayServiceRecordUsage_ServiceTierNeverRaisedByUpstreamRespons
+ 	require.NoError(t, calcErr)
+ 	require.InDelta(t, baseCost.TotalCost, usageRepo.lastLog.TotalCost, 1e-10)
+ }
++
++func TestOpenAIGatewayServiceRecordUsage_APIKeyCodexRelayOptInKeepsFastAndUltrafastBilling(t *testing.T) {
++	tests := []struct {
++		name  string
++		model string
++		tier  string
++	}{
++		{name: "priority", model: "gpt-5.6-sol", tier: "priority"},
++		{name: "ultrafast", model: "gpt-6.2-sol", tier: OpenAIFastTierUltrafast},
++	}
++
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			usageRepo := &openAIRecordUsageLogRepoStub{inserted: true}
++			svc := newOpenAIRecordUsageServiceForTest(
++				usageRepo,
++				&openAIRecordUsageUserRepoStub{},
++				&openAIRecordUsageSubRepoStub{},
++				nil,
++			)
++			requestedTier := tt.tier
++			tokens := UsageTokens{InputTokens: 100, OutputTokens: 50}
++
++			err := svc.RecordUsage(context.Background(), &OpenAIRecordUsageInput{
++				Result: &OpenAIForwardResult{
++					RequestID:                   "resp_apikey_codex_relay_" + tt.name,
++					ServiceTier:                 &requestedTier,
++					UpstreamResponseServiceTier: "default",
++					Usage:                       OpenAIUsage{InputTokens: tokens.InputTokens, OutputTokens: tokens.OutputTokens},
++					Model:                       tt.model,
++					Duration:                    time.Second,
++				},
++				APIKey: &APIKey{ID: 1025},
++				User:   &User{ID: 2025},
++				Account: &Account{
++					ID:          3025,
++					Platform:    PlatformOpenAI,
++					Type:        AccountTypeAPIKey,
++					Credentials: map[string]any{"base_url": "https://relay.example/v1"},
++					Extra:       map[string]any{OpenAIIgnoreDefaultServiceTierDowngradeExtraKey: true},
++				},
++			})
++
++			require.NoError(t, err)
++			require.NotNil(t, usageRepo.lastLog)
++			require.NotNil(t, usageRepo.lastLog.ServiceTier)
++			require.Equal(t, tt.tier, *usageRepo.lastLog.ServiceTier)
++
++			expectedCost, calcErr := svc.billingService.CalculateCostWithServiceTier(tt.model, tokens, svc.cfg.Default.RateMultiplier, tt.tier)
++			require.NoError(t, calcErr)
++			require.InDelta(t, expectedCost.TotalCost, usageRepo.lastLog.TotalCost, 1e-10)
++			require.InDelta(t, expectedCost.ActualCost, usageRepo.lastLog.ActualCost, 1e-10)
++
++			baseCost, baseErr := svc.billingService.CalculateCost(tt.model, tokens, 1.0)
++			require.NoError(t, baseErr)
++			require.Greater(t, usageRepo.lastLog.TotalCost, baseCost.TotalCost)
++		})
++	}
++}
++
++func TestOpenAIGatewayServiceRecordUsage_APIKeyCodexRelayOptInPreservesFreeOpenAIFastAndFlexDowngrade(t *testing.T) {
++	t.Run("free_openai_fast still charges customer at standard while keeping priority total cost", func(t *testing.T) {
++		usageRepo := &openAIRecordUsageLogRepoStub{inserted: true}
++		svc := newOpenAIRecordUsageServiceForTest(
++			usageRepo,
++			&openAIRecordUsageUserRepoStub{},
++			&openAIRecordUsageSubRepoStub{},
++			nil,
++		)
++		svc.resolver = NewModelPricingResolver(nil, svc.billingService)
++		groupID := int64(88)
++		requestedTier := "priority"
++		tokens := UsageTokens{InputTokens: 100, OutputTokens: 50}
++		inputPrice := 0.001
++		outputPrice := 0.002
++		fastMultiplier := 2.0
++
++		err := svc.RecordUsage(context.Background(), &OpenAIRecordUsageInput{
++			Result: &OpenAIForwardResult{
++				RequestID:                   "resp_apikey_codex_relay_free_fast",
++				ServiceTier:                 &requestedTier,
++				UpstreamResponseServiceTier: "default",
++				Usage:                       OpenAIUsage{InputTokens: tokens.InputTokens, OutputTokens: tokens.OutputTokens},
++				Model:                       "gpt-5.6-sol",
++				Duration:                    time.Second,
++			},
++			APIKey: &APIKey{
++				ID:      1026,
++				GroupID: &groupID,
++				Group: &Group{
++					ID: groupID, Platform: PlatformOpenAI, Status: StatusActive,
++					Hydrated: true, RateMultiplier: 1.0, FreeOpenAIFast: true,
++					ModelPricing: []ChannelModelPricing{{
++						Models:         []string{"gpt-5.6-sol"},
++						BillingMode:    BillingModeToken,
++						InputPrice:     &inputPrice,
++						OutputPrice:    &outputPrice,
++						FastMultiplier: &fastMultiplier,
++					}},
++				},
++			},
++			User: &User{ID: 2026},
++			Account: &Account{
++				ID:          3026,
++				Platform:    PlatformOpenAI,
++				Type:        AccountTypeAPIKey,
++				Credentials: map[string]any{"base_url": "https://relay.example/v1"},
++				Extra:       map[string]any{OpenAIIgnoreDefaultServiceTierDowngradeExtraKey: true},
++			},
++		})
++
++		require.NoError(t, err)
++		require.NotNil(t, usageRepo.lastLog)
++		require.NotNil(t, usageRepo.lastLog.ServiceTier)
++		require.Equal(t, "priority", *usageRepo.lastLog.ServiceTier)
++		// Upstream total cost is 2x priority (100*0.001 + 50*0.002 = 0.2 -> 0.4),
++		// while FreeOpenAIFast bills the customer at 1x standard (0.2).
++		require.InDelta(t, 0.4, usageRepo.lastLog.TotalCost, 1e-10)
++		require.InDelta(t, 0.2, usageRepo.lastLog.ActualCost, 1e-10)
++	})
++
++	t.Run("explicit flex downgrade still lowers billing", func(t *testing.T) {
++		usageRepo := &openAIRecordUsageLogRepoStub{inserted: true}
++		svc := newOpenAIRecordUsageServiceForTest(
++			usageRepo,
++			&openAIRecordUsageUserRepoStub{},
++			&openAIRecordUsageSubRepoStub{},
++			nil,
++		)
++		requestedTier := "priority"
++		tokens := UsageTokens{InputTokens: 100, OutputTokens: 50}
++
++		err := svc.RecordUsage(context.Background(), &OpenAIRecordUsageInput{
++			Result: &OpenAIForwardResult{
++				RequestID:                   "resp_apikey_codex_relay_flex_downgrade",
++				ServiceTier:                 &requestedTier,
++				UpstreamResponseServiceTier: "flex",
++				Usage:                       OpenAIUsage{InputTokens: tokens.InputTokens, OutputTokens: tokens.OutputTokens},
++				Model:                       "gpt-5.4",
++				Duration:                    time.Second,
++			},
++			APIKey: &APIKey{ID: 1027},
++			User:   &User{ID: 2027},
++			Account: &Account{
++				ID:          3027,
++				Platform:    PlatformOpenAI,
++				Type:        AccountTypeAPIKey,
++				Credentials: map[string]any{"base_url": "https://relay.example/v1"},
++				Extra:       map[string]any{OpenAIIgnoreDefaultServiceTierDowngradeExtraKey: true},
++			},
++		})
++
++		require.NoError(t, err)
++		require.NotNil(t, usageRepo.lastLog)
++		require.NotNil(t, usageRepo.lastLog.ServiceTier)
++		require.Equal(t, "flex", *usageRepo.lastLog.ServiceTier)
++
++		flexCost, calcErr := svc.billingService.CalculateCostWithServiceTier("gpt-5.4", tokens, 1.0, "flex")
++		require.NoError(t, calcErr)
++		require.InDelta(t, flexCost.TotalCost, usageRepo.lastLog.TotalCost, 1e-10)
++	})
++}
+diff --git a/backend/internal/service/service_tier_billing.go b/backend/internal/service/service_tier_billing.go
+index 596becc1e..a88deda8c 100644
+--- a/backend/internal/service/service_tier_billing.go
++++ b/backend/internal/service/service_tier_billing.go
+@@ -63,10 +63,12 @@ func serviceTierCostRank(tier string) (rank int, known bool) {
+ // ResolveOpenAIServiceTierBilling applies the response-tier contract for the
+ // selected credential. Public OpenAI API responses declare the actual tier and
+ // may lower billing. The private ChatGPT Codex endpoint does not: it commonly
+-// reports default for effective Fast turns, so OAuth-like credentials retain
+-// the final outbound tier while still exposing the observed value.
++// reports default for effective Fast/Ultrafast turns, so OAuth-like credentials
++// — and OpenAI API-key credentials explicitly configured for Codex relays via
++// accounts.extra.openai_ignore_default_service_tier_downgrade — retain the
++// final outbound tier while still exposing the observed value.
+ func ResolveOpenAIServiceTierBilling(account *Account, requested, observed string) ServiceTierBillingResolution {
+-	if account != nil && account.IsOpenAIOAuthLike() && codexOAuthResponseTierIsNonAuthoritative(observed) {
++	if account != nil && account.IgnoresOpenAIDefaultServiceTierDowngrade() && codexOAuthResponseTierIsNonAuthoritative(observed) {
+ 		return ServiceTierBillingResolution{
+ 			Requested: normalizeBillingServiceTier(requested),
+ 			Observed:  normalizeBillingServiceTier(observed),
+diff --git a/backend/internal/service/service_tier_billing_test.go b/backend/internal/service/service_tier_billing_test.go
+index 053cd9d5c..bea74e67e 100644
+--- a/backend/internal/service/service_tier_billing_test.go
++++ b/backend/internal/service/service_tier_billing_test.go
+@@ -119,6 +119,138 @@ func TestApplyServiceTierBillingResolutionOnlyRewritesDowngrades(t *testing.T) {
+ 		require.Equal(t, "default", *result.ServiceTier)
+ 	})
+ 
++	t.Run("relay switched to official endpoint honors default", func(t *testing.T) {
++		account := &Account{
++			Platform:    PlatformOpenAI,
++			Type:        AccountTypeAPIKey,
++			Credentials: map[string]any{"base_url": "https://relay.example/v1"},
++			Extra:       map[string]any{OpenAIIgnoreDefaultServiceTierDowngradeExtraKey: true},
++		}
++		require.Equal(t, "priority", ResolveOpenAIServiceTierBilling(account, "priority", "default").Billing)
++		for _, baseURL := range []string{"", "https://api.openai.com", "https://API.OPENAI.COM.:443/v1", "not a url", "ftp://relay.example"} {
++			account.Credentials["base_url"] = baseURL
++			resolution := ResolveOpenAIServiceTierBilling(account, "priority", "default")
++			require.True(t, resolution.Downgraded, baseURL)
++			require.Equal(t, "default", resolution.Billing, baseURL)
++		}
++	})
++
++	t.Run("openai apikey opt-in keeps outbound priority and ultrafast despite default echo", func(t *testing.T) {
++		for _, tc := range []struct {
++			name      string
++			requested string
++			observed  string
++		}{
++			{name: "priority", requested: "priority", observed: "default"},
++			{name: "fast", requested: "fast", observed: "default"},
++			{name: "ultrafast", requested: "ultrafast", observed: "default"},
++			{name: "uppercase and whitespace default", requested: "priority", observed: " DEFAULT "},
++		} {
++			t.Run(tc.name, func(t *testing.T) {
++				requested := tc.requested
++				result := &OpenAIForwardResult{ServiceTier: &requested, UpstreamResponseServiceTier: tc.observed}
++				account := &Account{
++					Platform:    PlatformOpenAI,
++					Type:        AccountTypeAPIKey,
++					Credentials: map[string]any{"base_url": "https://relay.example/v1"},
++					Extra:       map[string]any{OpenAIIgnoreDefaultServiceTierDowngradeExtraKey: true},
++				}
++				resolution := ApplyOpenAIServiceTierBillingResolution(account, result)
++				require.False(t, resolution.Downgraded)
++				require.Equal(t, tc.requested, resolution.Requested)
++				require.Equal(t, "default", resolution.Observed)
++				require.Equal(t, tc.requested, resolution.Billing)
++				require.Same(t, &requested, result.ServiceTier)
++			})
++		}
++	})
++
++	t.Run("openai apikey opt-in still accepts explicit cheaper downgrades", func(t *testing.T) {
++		cases := []struct {
++			name      string
++			requested string
++			observed  string
++			want      string
++		}{
++			{name: "priority to flex", requested: "priority", observed: "flex", want: "flex"},
++			{name: "ultrafast to priority", requested: "ultrafast", observed: "priority", want: "priority"},
++			{name: "ultrafast to flex", requested: "ultrafast", observed: "flex", want: "flex"},
++			{name: "priority to standard", requested: "priority", observed: "standard", want: "standard"},
++		}
++		account := &Account{
++			Platform:    PlatformOpenAI,
++			Type:        AccountTypeAPIKey,
++			Credentials: map[string]any{"base_url": "https://relay.example/v1"},
++			Extra:       map[string]any{OpenAIIgnoreDefaultServiceTierDowngradeExtraKey: true},
++		}
++		for _, tc := range cases {
++			t.Run(tc.name, func(t *testing.T) {
++				requested := tc.requested
++				result := &OpenAIForwardResult{ServiceTier: &requested, UpstreamResponseServiceTier: tc.observed}
++				resolution := ApplyOpenAIServiceTierBillingResolution(account, result)
++				require.True(t, resolution.Downgraded)
++				require.Equal(t, tc.want, resolution.Billing)
++				require.Equal(t, tc.want, *result.ServiceTier)
++			})
++		}
++	})
++
++	t.Run("openai apikey opt-in never promotes untiered or flex requests", func(t *testing.T) {
++		account := &Account{
++			Platform:    PlatformOpenAI,
++			Type:        AccountTypeAPIKey,
++			Credentials: map[string]any{"base_url": "https://relay.example/v1"},
++			Extra:       map[string]any{OpenAIIgnoreDefaultServiceTierDowngradeExtraKey: true},
++		}
++		untiered := &OpenAIForwardResult{UpstreamResponseServiceTier: "priority"}
++		res := ApplyOpenAIServiceTierBillingResolution(account, untiered)
++		require.False(t, res.Downgraded)
++		require.Empty(t, res.Billing)
++		require.Nil(t, untiered.ServiceTier)
++
++		flex := "flex"
++		flexResult := &OpenAIForwardResult{ServiceTier: &flex, UpstreamResponseServiceTier: "default"}
++		flexRes := ApplyOpenAIServiceTierBillingResolution(account, flexResult)
++		require.False(t, flexRes.Downgraded)
++		require.Equal(t, "flex", flexRes.Billing)
++		require.Same(t, &flex, flexResult.ServiceTier)
++	})
++
++	t.Run("openai apikey disabled or malformed opt-in still downgrades default echo", func(t *testing.T) {
++		for _, extra := range []map[string]any{
++			nil,
++			{},
++			{OpenAIIgnoreDefaultServiceTierDowngradeExtraKey: false},
++			{OpenAIIgnoreDefaultServiceTierDowngradeExtraKey: "true"},
++		} {
++			requested := "ultrafast"
++			result := &OpenAIForwardResult{ServiceTier: &requested, UpstreamResponseServiceTier: "default"}
++			resolution := ApplyOpenAIServiceTierBillingResolution(
++				&Account{Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Credentials: map[string]any{"base_url": "https://relay.example/v1"}, Extra: extra},
++				result,
++			)
++			require.True(t, resolution.Downgraded)
++			require.Equal(t, "default", resolution.Billing)
++			require.Equal(t, "default", *result.ServiceTier)
++		}
++	})
++
++	t.Run("non-openai apikey ignores openai default-downgrade flag", func(t *testing.T) {
++		requested := "priority"
++		result := &OpenAIForwardResult{ServiceTier: &requested, UpstreamResponseServiceTier: "default"}
++		resolution := ApplyOpenAIServiceTierBillingResolution(
++			&Account{
++				Platform: PlatformGrok,
++				Type:     AccountTypeAPIKey,
++				Extra:    map[string]any{OpenAIIgnoreDefaultServiceTierDowngradeExtraKey: true},
++			},
++			result,
++		)
++		require.True(t, resolution.Downgraded)
++		require.Equal(t, "default", resolution.Billing)
++		require.Equal(t, "default", *result.ServiceTier)
++	})
++
+ 	t.Run("anthropic standard speed rewrites fast", func(t *testing.T) {
+ 		requested := "fast"
+ 		result := &ForwardResult{ServiceTier: &requested, UpstreamResponseServiceTier: "standard"}
+diff --git a/frontend/src/components/account/BulkEditAccountModal.vue b/frontend/src/components/account/BulkEditAccountModal.vue
+index b954316cf..5bb3c1d6e 100644
+--- a/frontend/src/components/account/BulkEditAccountModal.vue
++++ b/frontend/src/components/account/BulkEditAccountModal.vue
+@@ -238,6 +238,62 @@
+         </p>
+       </div>
+ 
++      <!-- OpenAI API Key ignore default service_tier downgrade -->
++      <div
++        v-if="allOpenAIAPIKey"
++        class="border-t border-gray-200 pt-4 dark:border-dark-600"
++      >
++        <div class="mb-3 flex items-center justify-between gap-4">
++          <div class="flex-1">
++            <label
++              id="bulk-edit-openai-ignore-default-service-tier-downgrade-label"
++              class="input-label mb-0"
++              for="bulk-edit-openai-ignore-default-service-tier-downgrade-enabled"
++            >
++              {{ t('admin.accounts.openai.ignoreDefaultServiceTierDowngrade') }}
++            </label>
++            <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
++              {{ t('admin.accounts.openai.ignoreDefaultServiceTierDowngradeDesc') }}
++            </p>
++          </div>
++          <input
++            v-model="enableOpenAIIgnoreDefaultServiceTierDowngrade"
++            id="bulk-edit-openai-ignore-default-service-tier-downgrade-enabled"
++            data-testid="bulk-edit-openai-ignore-default-service-tier-downgrade-enabled"
++            type="checkbox"
++            aria-controls="bulk-edit-openai-ignore-default-service-tier-downgrade-body"
++            class="rounded border-gray-300 text-primary-600 focus:ring-primary-500"
++          />
++        </div>
++        <div
++          id="bulk-edit-openai-ignore-default-service-tier-downgrade-body"
++          :class="!enableOpenAIIgnoreDefaultServiceTierDowngrade && 'pointer-events-none opacity-50'"
++          role="group"
++          aria-labelledby="bulk-edit-openai-ignore-default-service-tier-downgrade-label"
++        >
++          <button
++            type="button"
++            data-testid="bulk-edit-openai-ignore-default-service-tier-downgrade-toggle"
++            role="switch"
++            aria-labelledby="bulk-edit-openai-ignore-default-service-tier-downgrade-label"
++            :disabled="!enableOpenAIIgnoreDefaultServiceTierDowngrade"
++            :aria-checked="openAIIgnoreDefaultServiceTierDowngradeEnabled"
++            :class="[
++              'relative inline-flex h-6 w-11 flex-shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none focus:ring-2 focus:ring-primary-500 focus:ring-offset-2',
++              openAIIgnoreDefaultServiceTierDowngradeEnabled ? 'bg-primary-600' : 'bg-gray-200 dark:bg-dark-600'
++            ]"
++            @click="openAIIgnoreDefaultServiceTierDowngradeEnabled = !openAIIgnoreDefaultServiceTierDowngradeEnabled"
++          >
++            <span
++              :class="[
++                'pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out',
++                openAIIgnoreDefaultServiceTierDowngradeEnabled ? 'translate-x-5' : 'translate-x-0'
++              ]"
++            />
++          </button>
++        </div>
++      </div>
++
+       <!-- OpenAI images: size tier routing -->
+       <div
+         v-if="allOpenAIPassthroughCapable"
+@@ -1598,6 +1654,7 @@ import {
+   openAIImageSizeTiersPayload,
+   type OpenAIImageSizeTier
+ } from '@/components/account/openaiImageSizeTiers'
++import { OPENAI_IGNORE_DEFAULT_SERVICE_TIER_DOWNGRADE_EXTRA_KEY } from '@/components/account/openaiServiceTierBilling'
+ import {
+   OPENAI_WS_MODE_CTX_POOL,
+   OPENAI_WS_MODE_OFF,
+@@ -1758,6 +1815,7 @@ const enableOpenAIPassthrough = ref(false)
+ const enableOpenAIPassthroughModelFilter = ref(false)
+ const enableOpenAIFlattenNamespaces = ref(false)
+ const enableOpenAILongContextBilling = ref(false)
++const enableOpenAIIgnoreDefaultServiceTierDowngrade = ref(false)
+ const enableOpenAIImageSizeTiers = ref(false)
+ const enableOpenAIEndpointCapabilities = ref(false)
+ const enableOpenAIResponsesMode = ref(false)
+@@ -1796,6 +1854,7 @@ const openaiPassthroughModelFilterEnabled = ref(false)
+ // Codex namespace 工具摊平兼容开关（仅 OAuth），缺省关闭即原样保留
+ const openaiFlattenNamespacesEnabled = ref(false)
+ const openAILongContextBillingEnabled = ref(false)
++const openAIIgnoreDefaultServiceTierDowngradeEnabled = ref(false)
+ const openAIImageSizeTiers = ref<OpenAIImageSizeTier[]>([...OPENAI_IMAGE_SIZE_TIERS])
+ const openAIEndpointCapabilities = ref<OpenAIEndpointCapability[]>([
+   'chat_completions',
+@@ -2030,6 +2089,8 @@ const buildUpdatePayload = (): Record<string, unknown> | null => {
+   let credentialsChanged = false
+   const applyOpenAILongContextBilling =
+     enableOpenAILongContextBilling.value && allOpenAIPassthroughCapable.value
++  const applyOpenAIIgnoreDefaultServiceTierDowngrade =
++    enableOpenAIIgnoreDefaultServiceTierDowngrade.value && allOpenAIAPIKey.value
+   const applyOpenAIEndpointCapabilities =
+     enableOpenAIEndpointCapabilities.value && allOpenAIAPIKey.value
+   const applyOpenAIResponsesMode = enableOpenAIResponsesMode.value && allOpenAIAPIKey.value
+@@ -2111,6 +2172,12 @@ const buildUpdatePayload = (): Record<string, unknown> | null => {
+     extra.openai_long_context_billing_enabled = openAILongContextBillingEnabled.value
+   }
+ 
++  if (applyOpenAIIgnoreDefaultServiceTierDowngrade) {
++    const extra = ensureExtra()
++    extra[OPENAI_IGNORE_DEFAULT_SERVICE_TIER_DOWNGRADE_EXTRA_KEY] =
++      openAIIgnoreDefaultServiceTierDowngradeEnabled.value
++  }
++
+   if (enableOpenAIImageSizeTiers.value && allOpenAIPassthroughCapable.value) {
+     // extra 按 JSONB 合并写入，不限档位用空列表覆盖旧值。
+     ensureExtra()[OPENAI_IMAGE_SIZE_TIERS_EXTRA_KEY] = openAIImageSizeTiersPayload(openAIImageSizeTiers.value) ?? []
+@@ -2330,6 +2397,7 @@ const handleSubmit = async () => {
+     (enableOpenAIPassthroughModelFilter.value && allOpenAIPassthroughCapable.value) ||
+     enableOpenAIFlattenNamespaces.value ||
+     (enableOpenAILongContextBilling.value && allOpenAIPassthroughCapable.value) ||
++    (enableOpenAIIgnoreDefaultServiceTierDowngrade.value && allOpenAIAPIKey.value) ||
+     (enableOpenAIImageSizeTiers.value && allOpenAIPassthroughCapable.value) ||
+     (enableOpenAIEndpointCapabilities.value && allOpenAIAPIKey.value) ||
+     (enableOpenAIResponsesMode.value && allOpenAIAPIKey.value) ||
+@@ -2496,6 +2564,7 @@ watch(
+       enableOpenAIPassthroughModelFilter.value = false
+       enableOpenAIFlattenNamespaces.value = false
+       enableOpenAILongContextBilling.value = false
++      enableOpenAIIgnoreDefaultServiceTierDowngrade.value = false
+       enableOpenAIImageSizeTiers.value = false
+       enableOpenAIEndpointCapabilities.value = false
+       enableOpenAIResponsesMode.value = false
+@@ -2516,6 +2585,7 @@ watch(
+       openaiPassthroughModelFilterEnabled.value = false
+       openaiFlattenNamespacesEnabled.value = false
+       openAILongContextBillingEnabled.value = false
++      openAIIgnoreDefaultServiceTierDowngradeEnabled.value = false
+       openAIImageSizeTiers.value = [...OPENAI_IMAGE_SIZE_TIERS]
+       openAIEndpointCapabilities.value = ['chat_completions', 'embeddings']
+       openAIResponsesMode.value = 'auto'
+diff --git a/frontend/src/components/account/CreateAccountModal.vue b/frontend/src/components/account/CreateAccountModal.vue
+index 1972d74ba..05afebd3a 100644
+--- a/frontend/src/components/account/CreateAccountModal.vue
++++ b/frontend/src/components/account/CreateAccountModal.vue
+@@ -3634,6 +3634,54 @@
+         </div>
+       </div>
+ 
++      <!-- OpenAI API Key 忽略上游 default 档位降级开关 -->
++      <div
++        v-if="form.platform === 'openai' && accountCategory === 'apikey'"
++        class="border-t border-gray-200 pt-4 dark:border-dark-600"
++      >
++        <div class="flex items-center justify-between gap-4">
++          <div>
++            <label
++              id="create-openai-ignore-default-service-tier-downgrade-label"
++              class="input-label mb-0"
++            >
++              {{ t('admin.accounts.openai.ignoreDefaultServiceTierDowngrade') }}
++            </label>
++            <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
++              {{ t('admin.accounts.openai.ignoreDefaultServiceTierDowngradeDesc') }}
++            </p>
++          </div>
++          <button
++            type="button"
++            data-testid="openai-ignore-default-service-tier-downgrade-toggle"
++            role="switch"
++            aria-labelledby="create-openai-ignore-default-service-tier-downgrade-label"
++            :disabled="!isCustomOpenAIBaseUrl(apiKeyBaseUrl)"
++            :aria-checked="ignoreDefaultTierDowngrade"
++            @click="openAIIgnoreDefaultServiceTierDowngradeEnabled = !openAIIgnoreDefaultServiceTierDowngradeEnabled"
++            :class="[
++              'relative inline-flex h-6 w-11 flex-shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none focus:ring-2 focus:ring-primary-500 focus:ring-offset-2',
++              'disabled:cursor-not-allowed disabled:opacity-50',
++              ignoreDefaultTierDowngrade ? 'bg-primary-600' : 'bg-gray-200 dark:bg-dark-600'
++            ]"
++          >
++            <span
++              :class="[
++                'pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out',
++                ignoreDefaultTierDowngrade ? 'translate-x-5' : 'translate-x-0'
++              ]"
++            />
++          </button>
++        </div>
++        <p
++          v-if="isCustomOpenAIBaseUrl(apiKeyBaseUrl) && !openAIIgnoreDefaultServiceTierDowngradeEnabled"
++          class="mt-3 rounded-lg bg-amber-50 px-3 py-2 text-xs text-amber-700 dark:bg-amber-900/20 dark:text-amber-300"
++          data-testid="openai-ignore-default-service-tier-downgrade-custom-base-url-hint"
++        >
++          {{ t('admin.accounts.openai.ignoreDefaultServiceTierDowngradeCustomBaseUrlHint') }}
++        </p>
++      </div>
++
+       <div
+         v-if="form.platform === 'openai' && accountCategory === 'oauth-based'"
+         class="border-t border-gray-200 pt-4 dark:border-dark-600"
+@@ -4368,6 +4416,10 @@ import { applyExplicitCacheUpstreamCredentials, isOfficialGeminiBaseUrl } from '
+ import OpenCodeGoProtocolRulesEditor from '@/components/account/OpenCodeGoProtocolRulesEditor.vue'
+ import HeaderOverrideEditor from '@/components/account/HeaderOverrideEditor.vue'
+ import { allSelectedGroupsEnableLongContextPricing } from '@/components/account/longContextBilling'
++import {
++  OPENAI_IGNORE_DEFAULT_SERVICE_TIER_DOWNGRADE_EXTRA_KEY,
++  isCustomOpenAIBaseUrl
++} from '@/components/account/openaiServiceTierBilling'
+ import {
+   applyAntigravityProjectID,
+   applyHeaderOverride,
+@@ -4977,6 +5029,13 @@ const openaiPassthroughModelFilterEnabled = ref(false)
+ // OpenAI Codex namespace 工具摊平兼容开关（仅 OAuth），缺省关闭即原样保留
+ const openaiFlattenNamespacesEnabled = ref(false)
+ const openAILongContextBillingEnabled = ref(false)
++const openAIIgnoreDefaultServiceTierDowngradeEnabled = ref(false)
++watch(apiKeyBaseUrl, () => {
++  openAIIgnoreDefaultServiceTierDowngradeEnabled.value = false
++}, { flush: 'sync' })
++const ignoreDefaultTierDowngrade = computed<boolean>(() =>
++  isCustomOpenAIBaseUrl(apiKeyBaseUrl.value) && openAIIgnoreDefaultServiceTierDowngradeEnabled.value
++)
+ const openAILongContextBillingTouched = ref(false)
+ const openAICompactMode = ref<OpenAICompactMode>('auto')
+ const openAIResponsesMode = ref<OpenAIResponsesMode>('auto')
+@@ -5492,6 +5551,7 @@ watch(
+       openaiPassthroughEnabled.value = false
+       openaiPassthroughModelFilterEnabled.value = false
+       openaiFlattenNamespacesEnabled.value = false
++      openAIIgnoreDefaultServiceTierDowngradeEnabled.value = false
+       openAIEndpointCapabilities.value = ['chat_completions', 'embeddings']
+       openaiOAuthResponsesWebSocketV2Mode.value = OPENAI_WS_MODE_OFF
+       openaiAPIKeyResponsesWebSocketV2Mode.value = OPENAI_WS_MODE_OFF
+@@ -5531,6 +5591,9 @@ watch(
+       codexCLIOnlyAppServerEnabled.value = false
+       codexRequestCompressionEnabled.value = false
+     }
++    if (platform !== 'openai' || category !== 'apikey') {
++      openAIIgnoreDefaultServiceTierDowngradeEnabled.value = false
++    }
+     if (platform !== 'anthropic' || category !== 'apikey') {
+       anthropicPassthroughEnabled.value = false
+       anthropicAPIKeyAuthScheme.value = 'x_api_key'
+@@ -5962,6 +6025,7 @@ const resetForm = () => {
+   openaiFlattenNamespacesEnabled.value = false
+   openAILongContextBillingEnabled.value = false
+   openAILongContextBillingTouched.value = false
++  openAIIgnoreDefaultServiceTierDowngradeEnabled.value = false
+   openAICompactMode.value = 'auto'
+   openAIResponsesMode.value = 'auto'
+   openAIEndpointCapabilities.value = ['chat_completions', 'embeddings']
+@@ -6061,6 +6125,11 @@ const buildOpenAIExtra = (base?: Record<string, unknown>): Record<string, unknow
+     delete extra.openai_responses_flatten_namespaces
+   }
+   extra.openai_long_context_billing_enabled = openAILongContextBillingEnabled.value
++  if (accountCategory.value === 'apikey' && ignoreDefaultTierDowngrade.value) {
++    extra[OPENAI_IGNORE_DEFAULT_SERVICE_TIER_DOWNGRADE_EXTRA_KEY] = true
++  } else {
++    delete extra[OPENAI_IGNORE_DEFAULT_SERVICE_TIER_DOWNGRADE_EXTRA_KEY]
++  }
+ 
+   if (accountCategory.value === 'oauth-based' && codexCLIOnlyEnabled.value) {
+     extra.codex_cli_only = true
+diff --git a/frontend/src/components/account/EditAccountModal.vue b/frontend/src/components/account/EditAccountModal.vue
+index 61a586332..c7709c3be 100644
+--- a/frontend/src/components/account/EditAccountModal.vue
++++ b/frontend/src/components/account/EditAccountModal.vue
+@@ -2607,6 +2607,54 @@
+         </div>
+       </div>
+ 
++      <!-- OpenAI API Key 忽略上游 default 档位降级开关 -->
++      <div
++        v-if="account?.platform === 'openai' && account?.type === 'apikey'"
++        class="border-t border-gray-200 pt-4 dark:border-dark-600"
++      >
++        <div class="flex items-center justify-between gap-4">
++          <div>
++            <label
++              id="edit-openai-ignore-default-service-tier-downgrade-label"
++              class="input-label mb-0"
++            >
++              {{ t('admin.accounts.openai.ignoreDefaultServiceTierDowngrade') }}
++            </label>
++            <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
++              {{ t('admin.accounts.openai.ignoreDefaultServiceTierDowngradeDesc') }}
++            </p>
++          </div>
++          <button
++            type="button"
++            data-testid="openai-ignore-default-service-tier-downgrade-toggle"
++            role="switch"
++            aria-labelledby="edit-openai-ignore-default-service-tier-downgrade-label"
++            :disabled="!isCustomOpenAIBaseUrl(editBaseUrl)"
++            :aria-checked="ignoreDefaultTierDowngrade"
++            @click="openAIIgnoreDefaultServiceTierDowngradeEnabled = !openAIIgnoreDefaultServiceTierDowngradeEnabled"
++            :class="[
++              'relative inline-flex h-6 w-11 flex-shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none focus:ring-2 focus:ring-primary-500 focus:ring-offset-2',
++              'disabled:cursor-not-allowed disabled:opacity-50',
++              ignoreDefaultTierDowngrade ? 'bg-primary-600' : 'bg-gray-200 dark:bg-dark-600'
++            ]"
++          >
++            <span
++              :class="[
++                'pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out',
++                ignoreDefaultTierDowngrade ? 'translate-x-5' : 'translate-x-0'
++              ]"
++            />
++          </button>
++        </div>
++        <p
++          v-if="isCustomOpenAIBaseUrl(editBaseUrl) && !openAIIgnoreDefaultServiceTierDowngradeEnabled"
++          class="mt-3 rounded-lg bg-amber-50 px-3 py-2 text-xs text-amber-700 dark:bg-amber-900/20 dark:text-amber-300"
++          data-testid="openai-ignore-default-service-tier-downgrade-custom-base-url-hint"
++        >
++          {{ t('admin.accounts.openai.ignoreDefaultServiceTierDowngradeCustomBaseUrlHint') }}
++        </p>
++      </div>
++
+       <div
+         v-if="account?.platform === 'openai' && (account?.type === 'oauth' || account?.type === 'setup-token')"
+         class="border-t border-gray-200 pt-4 dark:border-dark-600"
+@@ -3574,6 +3622,10 @@ import { createStableObjectKeyResolver } from '@/utils/stableObjectKey'
+ import { supportsAccountQuota } from '@/utils/accountQuota'
+ import { getAccountExpiryTimestamp } from '@/components/account/accountExpiry'
+ import { allSelectedGroupsEnableLongContextPricing } from '@/components/account/longContextBilling'
++import {
++  OPENAI_IGNORE_DEFAULT_SERVICE_TIER_DOWNGRADE_EXTRA_KEY,
++  isCustomOpenAIBaseUrl
++} from '@/components/account/openaiServiceTierBilling'
+ import { VERTEX_LOCATION_OPTIONS } from '@/constants/account'
+ import {
+   OPENAI_WS_MODE_CTX_POOL,
+@@ -4272,6 +4324,13 @@ const openaiPassthroughModelFilterEnabled = ref(false)
+ // OpenAI Codex namespace 工具摊平兼容开关（仅 OAuth），缺省关闭即原样保留
+ const openaiFlattenNamespacesEnabled = ref(false)
+ const openAILongContextBillingEnabled = ref(false)
++const openAIIgnoreDefaultServiceTierDowngradeEnabled = ref(false)
++watch(editBaseUrl, () => {
++  openAIIgnoreDefaultServiceTierDowngradeEnabled.value = false
++}, { flush: 'sync' })
++const ignoreDefaultTierDowngrade = computed<boolean>(() =>
++  isCustomOpenAIBaseUrl(editBaseUrl.value) && openAIIgnoreDefaultServiceTierDowngradeEnabled.value
++)
+ // OpenAI 订阅档位（Plus / Pro 20x / Pro 5x / Business Standard / Business Premium / Free）手动覆盖值,
+ // 存于 credentials.plan_type;'' 表示清空/自动识别
+ const editPlanType = ref<string>('')
+@@ -4800,6 +4859,7 @@ const syncFormFromAccount = (newAccount: Account | null) => {
+   openaiPassthroughModelFilterEnabled.value = false
+   openaiFlattenNamespacesEnabled.value = false
+   openAILongContextBillingEnabled.value = false
++  openAIIgnoreDefaultServiceTierDowngradeEnabled.value = false
+   editPlanType.value = ''
+   openAICompactMode.value = 'auto'
+   openAIResponsesMode.value = 'auto'
+@@ -5196,6 +5256,9 @@ const syncFormFromAccount = (newAccount: Account | null) => {
+     selectedErrorCodes.value = []
+   }
+   editApiKey.value = ''
++  openAIIgnoreDefaultServiceTierDowngradeEnabled.value =
++    newAccount.platform === 'openai' && newAccount.type === 'apikey' &&
++    isCustomOpenAIBaseUrl(editBaseUrl.value) && extra?.[OPENAI_IGNORE_DEFAULT_SERVICE_TIER_DOWNGRADE_EXTRA_KEY] === true
+   savedBillingBaseUrl.value = billingBaseUrl.value
+ }
+ 
+@@ -6442,6 +6505,11 @@ const handleSubmit = async () => {
+       } else {
+         newExtra.openai_long_context_billing_enabled = openAILongContextBillingEnabled.value
+       }
++      if (props.account.type === 'apikey' && ignoreDefaultTierDowngrade.value) {
++        newExtra[OPENAI_IGNORE_DEFAULT_SERVICE_TIER_DOWNGRADE_EXTRA_KEY] = true
++      } else {
++        delete newExtra[OPENAI_IGNORE_DEFAULT_SERVICE_TIER_DOWNGRADE_EXTRA_KEY]
++      }
+       if (openAICompactMode.value === 'auto') {
+         delete newExtra.openai_compact_mode
+       } else {
+diff --git a/frontend/src/components/account/__tests__/BulkEditAccountModal.spec.ts b/frontend/src/components/account/__tests__/BulkEditAccountModal.spec.ts
+index c6282146c..18df3715e 100644
+--- a/frontend/src/components/account/__tests__/BulkEditAccountModal.spec.ts
++++ b/frontend/src/components/account/__tests__/BulkEditAccountModal.spec.ts
+@@ -1175,4 +1175,135 @@ describe('BulkEditAccountModal', () => {
+       }
+     })
+   })
++
++  it('仅对全 OpenAI API Key 账号显示忽略上游 default 档位降级开关并独立提交布尔值', async () => {
++    const nonApiKey = mountModal({
++      selectedPlatforms: ['openai'],
++      selectedTypes: ['oauth']
++    })
++    expect(
++      nonApiKey.find('#bulk-edit-openai-ignore-default-service-tier-downgrade-enabled').exists()
++    ).toBe(false)
++    nonApiKey.unmount()
++
++    const mixedTypes = mountModal({
++      selectedPlatforms: ['openai'],
++      selectedTypes: ['oauth', 'apikey']
++    })
++    expect(
++      mixedTypes.find('#bulk-edit-openai-ignore-default-service-tier-downgrade-enabled').exists()
++    ).toBe(false)
++    mixedTypes.unmount()
++
++    const enabledWrapper = mountModal({
++      selectedPlatforms: ['openai'],
++      selectedTypes: ['apikey']
++    })
++    await enabledWrapper
++      .get('#bulk-edit-openai-ignore-default-service-tier-downgrade-enabled')
++      .setValue(true)
++    await enabledWrapper
++      .get('[data-testid="bulk-edit-openai-ignore-default-service-tier-downgrade-toggle"]')
++      .trigger('click')
++    await enabledWrapper.get('#bulk-edit-account-form').trigger('submit.prevent')
++    await flushPromises()
++
++    expect(adminAPI.accounts.bulkUpdate).toHaveBeenLastCalledWith([1, 2], {
++      extra: {
++        openai_ignore_default_service_tier_downgrade: true
++      }
++    })
++    enabledWrapper.unmount()
++
++    vi.mocked(adminAPI.accounts.bulkUpdate).mockClear()
++    const disabledWrapper = mountModal({
++      selectedPlatforms: ['openai'],
++      selectedTypes: ['apikey']
++    })
++    await disabledWrapper
++      .get('#bulk-edit-openai-ignore-default-service-tier-downgrade-enabled')
++      .setValue(true)
++    await disabledWrapper.get('#bulk-edit-account-form').trigger('submit.prevent')
++    await flushPromises()
++
++    expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledWith([1, 2], {
++      extra: {
++        openai_ignore_default_service_tier_downgrade: false
++      }
++    })
++    disabledWrapper.unmount()
++  })
++
++  it('支持筛选结果批量编辑并能通过取消勾选或重新打开弹窗重置忽略上游 default 档位降级开关', async () => {
++    vi.mocked(adminAPI.accounts.bulkUpdate).mockClear()
++    const filteredWrapper = mountModal({
++      accountIds: [],
++      selectedPlatforms: [],
++      selectedTypes: [],
++      target: {
++        mode: 'filtered',
++        previewCount: 5,
++        filters: { platform: 'openai', type: 'apikey' },
++        selectedPlatforms: ['openai'],
++        selectedTypes: ['apikey']
++      }
++    })
++
++    await filteredWrapper
++      .get('#bulk-edit-openai-ignore-default-service-tier-downgrade-enabled')
++      .setValue(true)
++    await filteredWrapper
++      .get('[data-testid="bulk-edit-openai-ignore-default-service-tier-downgrade-toggle"]')
++      .trigger('click')
++    await filteredWrapper.get('#bulk-edit-account-form').trigger('submit.prevent')
++    await flushPromises()
++
++    expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledWith({
++      filters: {
++        platform: 'openai',
++        type: 'apikey'
++      },
++      extra: { openai_ignore_default_service_tier_downgrade: true }
++    })
++
++    // 关闭再重新打开后复选框与开关均应复位
++    await filteredWrapper.setProps({ show: false })
++    await filteredWrapper.setProps({ show: true })
++    expect(
++      (
++        filteredWrapper.get('#bulk-edit-openai-ignore-default-service-tier-downgrade-enabled')
++          .element as HTMLInputElement
++      ).checked
++    ).toBe(false)
++    expect(
++      filteredWrapper
++        .get('[data-testid="bulk-edit-openai-ignore-default-service-tier-downgrade-toggle"]')
++        .attributes('aria-checked')
++    ).toBe('false')
++
++    // 勾选后再取消勾选并仅修改状态时，不应提交该 extra 键
++    vi.mocked(adminAPI.accounts.bulkUpdate).mockClear()
++    await filteredWrapper
++      .get('#bulk-edit-openai-ignore-default-service-tier-downgrade-enabled')
++      .setValue(true)
++    await filteredWrapper
++      .get('[data-testid="bulk-edit-openai-ignore-default-service-tier-downgrade-toggle"]')
++      .trigger('click')
++    await filteredWrapper
++      .get('#bulk-edit-openai-ignore-default-service-tier-downgrade-enabled')
++      .setValue(false)
++    await filteredWrapper.get('#bulk-edit-status-enabled').setValue(true)
++    await filteredWrapper.get('#bulk-edit-account-form').trigger('submit.prevent')
++    await flushPromises()
++
++    expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledTimes(1)
++    expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledWith({
++      filters: {
++        platform: 'openai',
++        type: 'apikey'
++      },
++      status: 'active'
++    })
++    filteredWrapper.unmount()
++  })
+ })
+diff --git a/frontend/src/components/account/__tests__/CreateAccountModal.spec.ts b/frontend/src/components/account/__tests__/CreateAccountModal.spec.ts
+index 264891b47..9d2b7e0af 100644
+--- a/frontend/src/components/account/__tests__/CreateAccountModal.spec.ts
++++ b/frontend/src/components/account/__tests__/CreateAccountModal.spec.ts
+@@ -1370,3 +1370,124 @@ describe('CreateAccountModal Ollama Cloud protocol and quota mode', () => {
+     expect('api_base_urls' in credentials).toBe(false)
+   })
+ })
++
++describe('CreateAccountModal OpenAI ignore default service_tier downgrade', () => {
++  beforeEach(() => {
++    vi.clearAllMocks()
++    createAccountMock.mockResolvedValue({ id: 1 })
++  })
++
++  it('defaults OpenAI API key default-tier downgrade override to off and omits it from extra', async () => {
++    const wrapper = mountModal()
++    await selectButtonByText(wrapper, 'OpenAI')
++    await selectButtonByText(wrapper, 'API Key')
++
++    const toggle = wrapper.get('[data-testid="openai-ignore-default-service-tier-downgrade-toggle"]')
++    expect(toggle.attributes('disabled')).toBeDefined()
++    expect(toggle.attributes('aria-checked')).toBe('false')
++    expect(
++      wrapper.find('[data-testid="openai-ignore-default-service-tier-downgrade-custom-base-url-hint"]').exists()
++    ).toBe(false)
++
++    await wrapper.get('form#create-account-form input[type="text"]').setValue('Official OpenAI')
++    await wrapper.get('form#create-account-form input[type="password"]').setValue('sk-official')
++    await wrapper.get('form#create-account-form').trigger('submit.prevent')
++    await flushPromises()
++
++    expect(createAccountMock).toHaveBeenCalledTimes(1)
++    expect(createAccountMock.mock.calls[0]?.[0]?.extra).not.toHaveProperty(
++      'openai_ignore_default_service_tier_downgrade'
++    )
++  })
++
++  it('shows custom Base URL hint and submits openai_ignore_default_service_tier_downgrade when enabled', async () => {
++    const wrapper = mountModal()
++    await selectButtonByText(wrapper, 'OpenAI')
++    await selectButtonByText(wrapper, 'API Key')
++
++    await wrapper.get('input[placeholder="https://api.openai.com"]').setValue('http://127.0.0.1:8080/v1')
++    expect(
++      wrapper.find('[data-testid="openai-ignore-default-service-tier-downgrade-custom-base-url-hint"]').exists()
++    ).toBe(true)
++
++    const toggle = wrapper.get('[data-testid="openai-ignore-default-service-tier-downgrade-toggle"]')
++    await toggle.trigger('click')
++    expect(toggle.attributes('aria-checked')).toBe('true')
++    expect(
++      wrapper.find('[data-testid="openai-ignore-default-service-tier-downgrade-custom-base-url-hint"]').exists()
++    ).toBe(false)
++
++    await wrapper.get('form#create-account-form input[type="text"]').setValue('Codex Relay')
++    await wrapper.get('form#create-account-form input[type="password"]').setValue('sk-relay')
++    await wrapper.get('form#create-account-form').trigger('submit.prevent')
++    await flushPromises()
++
++    expect(createAccountMock).toHaveBeenCalledTimes(1)
++    expect(
++      createAccountMock.mock.calls[0]?.[0]?.extra?.openai_ignore_default_service_tier_downgrade
++    ).toBe(true)
++  })
++
++  it('hides default-tier downgrade override for OpenAI OAuth and non-OpenAI platforms and resets on platform switch', async () => {
++    const anthropicWrapper = mountModal()
++    expect(
++      anthropicWrapper.find('[data-testid="openai-ignore-default-service-tier-downgrade-toggle"]').exists()
++    ).toBe(false)
++    anthropicWrapper.unmount()
++
++    const wrapper = mountModal()
++    await selectButtonByText(wrapper, 'OpenAI')
++    expect(
++      wrapper.find('[data-testid="openai-ignore-default-service-tier-downgrade-toggle"]').exists()
++    ).toBe(false)
++
++    await selectButtonByText(wrapper, 'API Key')
++    await wrapper.get('input[placeholder="https://api.openai.com"]').setValue('https://relay.example/v1')
++    await wrapper.get('[data-testid="openai-ignore-default-service-tier-downgrade-toggle"]').trigger('click')
++    expect(
++      wrapper.get('[data-testid="openai-ignore-default-service-tier-downgrade-toggle"]').attributes('aria-checked')
++    ).toBe('true')
++
++    await selectButtonByText(wrapper, 'Kimi')
++    expect(
++      wrapper.find('[data-testid="openai-ignore-default-service-tier-downgrade-toggle"]').exists()
++    ).toBe(false)
++
++    await selectButtonByText(wrapper, 'OpenAI')
++    await selectButtonByText(wrapper, 'API Key')
++    expect(
++      wrapper.get('[data-testid="openai-ignore-default-service-tier-downgrade-toggle"]').attributes('aria-checked')
++    ).toBe('false')
++  })
++
++  it('resets and omits default-tier downgrade override when switching from OpenAI API Key to OAuth', async () => {
++    const wrapper = mountModal()
++    await selectButtonByText(wrapper, 'OpenAI')
++    await selectButtonByText(wrapper, 'API Key')
++    await wrapper.get('input[placeholder="https://api.openai.com"]').setValue('https://relay.example/v1')
++    await wrapper.get('[data-testid="openai-ignore-default-service-tier-downgrade-toggle"]').trigger('click')
++    expect(
++      wrapper.get('[data-testid="openai-ignore-default-service-tier-downgrade-toggle"]').attributes('aria-checked')
++    ).toBe('true')
++
++    await selectButtonByText(wrapper, 'OAuth')
++    expect(
++      wrapper.find('[data-testid="openai-ignore-default-service-tier-downgrade-toggle"]').exists()
++    ).toBe(false)
++
++    await selectButtonByText(wrapper, 'API Key')
++    expect(
++      wrapper.get('[data-testid="openai-ignore-default-service-tier-downgrade-toggle"]').attributes('aria-checked')
++    ).toBe('false')
++
++    await wrapper.get('form#create-account-form input[type="text"]').setValue('Reset Check')
++    await wrapper.get('form#create-account-form input[type="password"]').setValue('sk-reset')
++    await wrapper.get('form#create-account-form').trigger('submit.prevent')
++    await flushPromises()
++
++    expect(createAccountMock).toHaveBeenCalledTimes(1)
++    expect(createAccountMock.mock.calls[0]?.[0]?.extra).not.toHaveProperty(
++      'openai_ignore_default_service_tier_downgrade'
++    )
++  })
++})
+diff --git a/frontend/src/components/account/__tests__/EditAccountModal.spec.ts b/frontend/src/components/account/__tests__/EditAccountModal.spec.ts
+index 105e99790..3eae44952 100644
+--- a/frontend/src/components/account/__tests__/EditAccountModal.spec.ts
++++ b/frontend/src/components/account/__tests__/EditAccountModal.spec.ts
+@@ -2478,4 +2478,143 @@ describe('EditAccountModal ollama_cloud regressions', () => {
+     })
+     wrapper.unmount()
+   })
++
++  it('loads, toggles, and clears openai_ignore_default_service_tier_downgrade on OpenAI API key accounts', async () => {
++    const account = {
++      ...buildAccount(),
++      platform: 'openai',
++      type: 'apikey',
++      credentials: {
++        api_key: 'sk-relay',
++        base_url: 'http://127.0.0.1:8080/v1'
++      },
++      extra: {
++        openai_ignore_default_service_tier_downgrade: true
++      }
++    } as any
++    updateAccountMock.mockReset()
++    checkMixedChannelRiskMock.mockReset()
++    checkMixedChannelRiskMock.mockResolvedValue({ has_risk: false })
++    updateAccountMock.mockResolvedValue(account)
++
++    const wrapper = mountModal(account)
++    const toggle = wrapper.get('[data-testid="openai-ignore-default-service-tier-downgrade-toggle"]')
++    expect(toggle.attributes('aria-checked')).toBe('true')
++    expect(
++      wrapper.find('[data-testid="openai-ignore-default-service-tier-downgrade-custom-base-url-hint"]').exists()
++    ).toBe(false)
++
++    await toggle.trigger('click')
++    expect(toggle.attributes('aria-checked')).toBe('false')
++    expect(
++      wrapper.find('[data-testid="openai-ignore-default-service-tier-downgrade-custom-base-url-hint"]').exists()
++    ).toBe(true)
++
++    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
++    expect(updateAccountMock).toHaveBeenCalledTimes(1)
++    expect(updateAccountMock.mock.calls[0]?.[1]?.extra).not.toHaveProperty(
++      'openai_ignore_default_service_tier_downgrade'
++    )
++    wrapper.unmount()
++  })
++
++  it('enables openai_ignore_default_service_tier_downgrade and hides toggle on OpenAI OAuth', async () => {
++    const apiKeyAccount = {
++      ...buildAccount(),
++      platform: 'openai',
++      type: 'apikey',
++      credentials: {
++        api_key: 'sk-relay',
++        base_url: 'https://codex-relay.example.com/v1'
++      },
++      extra: {}
++    } as any
++    updateAccountMock.mockReset()
++    checkMixedChannelRiskMock.mockReset()
++    checkMixedChannelRiskMock.mockResolvedValue({ has_risk: false })
++    updateAccountMock.mockResolvedValue(apiKeyAccount)
++
++    const wrapper = mountModal(apiKeyAccount)
++    expect(
++      wrapper.find('[data-testid="openai-ignore-default-service-tier-downgrade-custom-base-url-hint"]').exists()
++    ).toBe(true)
++    await wrapper.get('[data-testid="openai-ignore-default-service-tier-downgrade-toggle"]').trigger('click')
++    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
++
++    expect(updateAccountMock).toHaveBeenCalledTimes(1)
++    expect(
++      updateAccountMock.mock.calls[0]?.[1]?.extra?.openai_ignore_default_service_tier_downgrade
++    ).toBe(true)
++    wrapper.unmount()
++
++    const oauthAccount = {
++      ...buildAccount(),
++      platform: 'openai',
++      type: 'oauth',
++      extra: {}
++    } as any
++    const oauthWrapper = mountModal(oauthAccount)
++    expect(
++      oauthWrapper.find('[data-testid="openai-ignore-default-service-tier-downgrade-toggle"]').exists()
++    ).toBe(false)
++    oauthWrapper.unmount()
++  })
++
++  it('切回官方地址时停用并清除中转档位设置', async () => {
++    const account = {
++      ...buildAccount(),
++      platform: 'openai' as const,
++      type: 'apikey' as const,
++      credentials: { api_key: 'sk-test', base_url: 'https://relay.example/v1' },
++      extra: { openai_ignore_default_service_tier_downgrade: true }
++    }
++    updateAccountMock.mockReset().mockResolvedValue(account)
++    checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
++    const wrapper = mountModal(account)
++    const toggle = wrapper.get('[data-testid="openai-ignore-default-service-tier-downgrade-toggle"]')
++    expect(toggle.attributes('aria-checked')).toBe('true')
++    await wrapper.get('input[placeholder="https://api.openai.com"]').setValue('https://api.openai.com/v1')
++    expect(toggle.attributes('disabled')).toBeDefined()
++    expect(toggle.attributes('aria-checked')).toBe('false')
++    await wrapper.get('input[placeholder="https://api.openai.com"]').setValue('https://another-relay.example/v1')
++    expect(toggle.attributes('disabled')).toBeUndefined()
++    expect(toggle.attributes('aria-checked')).toBe('false')
++    await wrapper.get('input[placeholder="https://api.openai.com"]').setValue('https://api.openai.com/v1')
++    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
++    expect(updateAccountMock).toHaveBeenCalledTimes(1)
++    expect(updateAccountMock.mock.calls[0]?.[1]?.extra).not.toHaveProperty(
++      'openai_ignore_default_service_tier_downgrade'
++    )
++    wrapper.unmount()
++  })
++
++  it('resyncs openai_ignore_default_service_tier_downgrade when switching account prop while mounted', async () => {
++    const enabledAccount = {
++      ...buildAccount(),
++      id: 101,
++      platform: 'openai',
++      type: 'apikey',
++      credentials: { api_key: 'sk-1', base_url: 'http://127.0.0.1:8080/v1' },
++      extra: { openai_ignore_default_service_tier_downgrade: true }
++    } as any
++    const disabledAccount = {
++      ...buildAccount(),
++      id: 102,
++      platform: 'openai',
++      type: 'apikey',
++      credentials: { api_key: 'sk-2', base_url: 'https://api.openai.com' },
++      extra: {}
++    } as any
++
++    const wrapper = mountModal(enabledAccount)
++    expect(
++      wrapper.get('[data-testid="openai-ignore-default-service-tier-downgrade-toggle"]').attributes('aria-checked')
++    ).toBe('true')
++
++    await wrapper.setProps({ account: disabledAccount })
++    expect(
++      wrapper.get('[data-testid="openai-ignore-default-service-tier-downgrade-toggle"]').attributes('aria-checked')
++    ).toBe('false')
++    wrapper.unmount()
++  })
+ })
+diff --git a/frontend/src/components/account/__tests__/openaiServiceTierBilling.spec.ts b/frontend/src/components/account/__tests__/openaiServiceTierBilling.spec.ts
+new file mode 100644
+index 000000000..fcbf053c4
+--- /dev/null
++++ b/frontend/src/components/account/__tests__/openaiServiceTierBilling.spec.ts
+@@ -0,0 +1,35 @@
++import { describe, expect, it } from 'vitest'
++import {
++  OPENAI_IGNORE_DEFAULT_SERVICE_TIER_DOWNGRADE_EXTRA_KEY,
++  isCustomOpenAIBaseUrl
++} from '../openaiServiceTierBilling'
++
++describe('openaiServiceTierBilling', () => {
++  it('exports the canonical snake_case extra key', () => {
++    expect(OPENAI_IGNORE_DEFAULT_SERVICE_TIER_DOWNGRADE_EXTRA_KEY).toBe(
++      'openai_ignore_default_service_tier_downgrade'
++    )
++  })
++
++  it.each([
++    ['', false],
++    ['   ', false],
++    [null, false],
++    [undefined, false],
++    ['https://api.openai.com', false],
++    ['https://api.openai.com/', false],
++    ['https://api.openai.com/v1', false],
++    ['HTTPS://API.OPENAI.COM/v1/', false],
++    ['https://api.openai.com./v1', false],
++    ['https://api.openai.com:443/v1', false],
++    ['http://127.0.0.1:8080', true],
++    ['http://[::1]:8080/v1', true],
++    ['http://localhost:8080/v1', true],
++    ['https://codex-relay.example.com/v1', true],
++    ['https://', false],
++    ['not-a-url', false],
++    ['ftp://relay.example.com', false]
++  ])('isCustomOpenAIBaseUrl(%j) === %s', (input, want) => {
++    expect(isCustomOpenAIBaseUrl(input)).toBe(want)
++  })
++})
+diff --git a/frontend/src/components/account/openaiServiceTierBilling.ts b/frontend/src/components/account/openaiServiceTierBilling.ts
+new file mode 100644
+index 000000000..662f383b7
+--- /dev/null
++++ b/frontend/src/components/account/openaiServiceTierBilling.ts
+@@ -0,0 +1,23 @@
++export const OPENAI_IGNORE_DEFAULT_SERVICE_TIER_DOWNGRADE_EXTRA_KEY =
++  'openai_ignore_default_service_tier_downgrade' as const
++
++const OFFICIAL_OPENAI_API_HOST = 'api.openai.com'
++
++/**
++ * Reports whether an OpenAI API-key base URL is a valid HTTP(S) URL whose host
++ * is not the official OpenAI API host (`api.openai.com`). Empty or unparseable
++ * values return false.
++ */
++export function isCustomOpenAIBaseUrl(raw: string | null | undefined): boolean {
++  const value = (raw ?? '').trim()
++  if (!value) return false
++  try {
++    const url = new URL(value)
++    if (url.protocol !== 'http:' && url.protocol !== 'https:') {
++      return false
++    }
++    return url.hostname.toLowerCase().replace(/\.$/, '') !== OFFICIAL_OPENAI_API_HOST
++  } catch {
++    return false
++  }
++}
+diff --git a/frontend/src/i18n/locales/en/admin/accounts.ts b/frontend/src/i18n/locales/en/admin/accounts.ts
+index a9fa5cdfb..fe4b213b0 100644
+--- a/frontend/src/i18n/locales/en/admin/accounts.ts
++++ b/frontend/src/i18n/locales/en/admin/accounts.ts
+@@ -681,6 +681,11 @@ export default {
+         longContextBilling: 'API long-context pricing',
+         longContextBillingDesc:
+           'Disabled by default. Enable only when this account\'s upstream charges OpenAI API long-context rates above the model threshold.',
++        ignoreDefaultServiceTierDowngrade: 'Ignore upstream default service tier downgrade',
++        ignoreDefaultServiceTierDowngradeDesc:
++          'Off by default. Only applies to custom URLs. For Codex relays that always return service_tier=default, retain outbound Fast / Ultrafast billing. Explicit flex downgrades and no-promotion rules still apply. Direct OpenAI API requests always honor actual downgrades.',
++        ignoreDefaultServiceTierDowngradeCustomBaseUrlHint:
++          'Custom Base URL detected: if this upstream is backed by a self-hosted or third-party Codex pool, enable this option to prevent Fast / Ultrafast requests from being billed as Standard.',
+         responsesWebsocketsV2: 'Responses WebSocket v2',
+         responsesWebsocketsV2Desc:
+           'Disabled by default. Enable to allow responses_websockets_v2 capability (still gated by global and account-type switches).',
+diff --git a/frontend/src/i18n/locales/zh/admin/accounts.ts b/frontend/src/i18n/locales/zh/admin/accounts.ts
+index 9bebeae2b..b2c799b16 100644
+--- a/frontend/src/i18n/locales/zh/admin/accounts.ts
++++ b/frontend/src/i18n/locales/zh/admin/accounts.ts
+@@ -810,6 +810,11 @@ export default {
+           '默认关闭：/responses 上的 namespace 工具声明原样转发，这正是 ChatGPT Codex 后端期望的形态。仅当该 OAuth 账号指向不认识 namespace 的兼容上游时才开启——摊平会把工具改名为 namespace__tool，使按 functions.<命名空间>.<工具> 寻址的模型（如 gpt-5.6 多智能体）无法调用。压缩（compact）请求不受该开关影响，始终摊平。',
+         longContextBilling: 'API 长上下文计费',
+         longContextBillingDesc: '默认关闭。仅当该账号的上游会按模型阈值收取 OpenAI API 长上下文费率时开启。',
++        ignoreDefaultServiceTierDowngrade: '忽略上游 default 档位降级',
++        ignoreDefaultServiceTierDowngradeDesc:
++          '默认关闭。仅对自定义地址生效。若 Codex 中转始终回显 service_tier=default，开启后按出站 Fast / Ultrafast 档位计费。仍接受显式 flex 降级，不会升档。直连 OpenAI 官方 API 时始终按实际档位结算。',
++        ignoreDefaultServiceTierDowngradeCustomBaseUrlHint:
++          '检测到自定义 Base URL：如果该上游后端为第三方或自建 Codex 账号池，建议开启此开关，避免 Fast / Ultrafast 请求被降级按 Standard 计费。',
+         responsesWebsocketsV2: 'Responses WebSocket v2',
+         responsesWebsocketsV2Desc:
+           '默认关闭。开启后可启用 responses_websockets_v2 协议能力（受网关全局开关与账号类型开关约束）。',

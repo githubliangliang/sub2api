@@ -76,7 +76,7 @@ func accountCodexToolCapabilities(account *Account, modelID string) map[string]j
 	parsed, err := url.Parse(baseURL)
 	official := err == nil && (strings.EqualFold(parsed.Hostname(), "api.openai.com") ||
 		(account.IsOpenAIOAuth() && strings.EqualFold(parsed.Hostname(), "chatgpt.com")))
-	if account.IsOpenAI() && (openai.GPT62ModelID(modelID) != "" || isOpenAIGPT6AstraModel(modelID) || openai.IsGPT61SolModelSpelling(modelID) || openai.IsGPT61TerraModelSpelling(modelID)) && official {
+	if account.IsOpenAI() && (openai.GPT63ModelID(modelID) != "" || openai.GPT62ModelID(modelID) != "" || isOpenAIGPT6AstraModel(modelID) || openai.IsGPT61SolModelSpelling(modelID) || openai.IsGPT61TerraModelSpelling(modelID)) && official {
 		defaults := map[string]json.RawMessage{
 			"supports_search_tool":  json.RawMessage("true"),
 			"apply_patch_tool_type": json.RawMessage(`"freeform"`),
@@ -97,9 +97,11 @@ func accountCodexToolCapabilities(account *Account, modelID string) map[string]j
 		}
 		if isOpenAIGPT6AstraModel(target) {
 			target = "gpt-6-astra"
+		} else if base := openai.GPT63ModelID(target); base != "" {
+			target = base
 		}
 		_, disabled := apiKeyCodexModelsWithoutResponsesLite[target]
-		if disabled && bytes.Equal(capabilities["use_responses_lite"], []byte("true")) {
+		if disabled {
 			capabilities["use_responses_lite"] = json.RawMessage("false")
 		}
 	}
@@ -218,13 +220,28 @@ func groupCodexModelMetadata(
 }
 
 func accountCodexModelSupportsAudioInput(account *Account, modelID string, modalities []string) bool {
-	if account == nil || !account.IsOpenAI() || shouldForwardOpenAIResponsesViaRawChatCompletions(account) {
+	if account == nil || !account.IsOpenAI() {
+		return false
+	}
+	if shouldForwardOpenAIResponsesViaRawChatCompletions(account) {
 		return false
 	}
 	if len(modalities) > 0 {
 		return stringSliceContains(modalities, "audio")
 	}
-	// Subscription capabilities do not imply support on the public API model.
+	// Bundled Codex subscription manifests declare audio for GPT-6.2 Sol
+	// (subscription-only) and GPT-6.3 Astra. Official OpenAI Responses API also
+	// supports native audio input for GPT-6.3 Astra.
+	if openai.GPT63ModelID(modelID) == "gpt-6.3-astra" {
+		if account.IsOpenAIOAuthLike() {
+			return true
+		}
+		baseURL := strings.TrimSpace(account.GetCredential("base_url"))
+		if baseURL == "" {
+			baseURL = account.GetOpenAIBaseURL()
+		}
+		return account.IsOpenAIApiKey() && isOfficialOpenAIModelsBaseURL(baseURL)
+	}
 	return account.IsOpenAIOAuthLike() && openai.GPT62ModelID(modelID) == "gpt-6.2-sol"
 }
 
@@ -441,6 +458,8 @@ func configuredCodexReasoningLevelDescription(level string) string {
 		return "Maximum reasoning depth for complex tasks"
 	case "ultra":
 		return "Maximum reasoning with automatic task delegation"
+	case "persistent":
+		return "Keep working on long-running tasks"
 	default:
 		return "Reasoning effort supported by the upstream model"
 	}

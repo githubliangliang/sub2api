@@ -4,7 +4,7 @@
 
 # Sub2API（SQLite 版）
 
-[![Go](https://img.shields.io/badge/Go-1.27.4-00ADD8.svg)](https://golang.org/)
+[![Go](https://img.shields.io/badge/Go-1.27.5-00ADD8.svg)](https://golang.org/)
 [![Vue](https://img.shields.io/badge/Vue-3.5+-4FC08D.svg)](https://vuejs.org/)
 [![SQLite](https://img.shields.io/badge/SQLite-Only-003B57.svg)](https://www.sqlite.org/)
 [![Docker](https://img.shields.io/badge/Docker-Ready-2496ED.svg)](https://www.docker.com/)
@@ -129,7 +129,7 @@ docker compose -f docker-compose.sqlite.yml --env-file .env.sqlite ps
 
 ### 方法 3：ソースからビルド
 
-Go `1.27.4`（`backend/go.mod` 参照）、Node.js `20+`（CI は Node 24）、**pnpm**（npm 不可）が必要です。
+Go `1.27.5`（`backend/go.mod` 参照）、Node.js `20+`（CI は Node 24）、**pnpm**（npm 不可）が必要です。
 
 ```bash
 git clone https://github.com/githubliangliang/sub2api.git
@@ -237,7 +237,7 @@ Linux の常駐サービスとして運用する場合の systemd ユニット�
 
 | コンポーネント | 技術 |
 |----------------|------|
-| バックエンド | Go 1.27.4、Gin、Ent、`modernc.org/sqlite`（純 Go、CGO 不要） |
+| バックエンド | Go 1.27.5、Gin、Ent、`modernc.org/sqlite`（純 Go、CGO 不要） |
 | フロントエンド | Vue 3、Vite、TailwindCSS（pnpm） |
 | データベース | **SQLite 専用**（`backend/migrations/*.sql` は SQLite 方言） |
 | キャッシュ | Redis は任意（`redis.enabled: false` でプロセス内組み込み Redis を使用） |

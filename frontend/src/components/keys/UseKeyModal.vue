@@ -1387,6 +1387,7 @@ function generateOpenCodeConfig(platform: string, baseUrl: string, apiKey: strin
       options: { store: false },
       variants: { none: {}, low: {}, medium: {}, high: {}, xhigh: {}, max: {} }
     },
+    'gpt-6.3-astra': { name: 'GPT-6.3 Astra', ...gpt62Options },
     'gpt-6.2-sol': { name: 'GPT-6.2 Sol', ...gpt62Options },
     'gpt-6.2-astra': { name: 'GPT-6.2 Astra', ...gpt62Options },
     'gpt-6.1-sol': {

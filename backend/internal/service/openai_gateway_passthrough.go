@@ -118,6 +118,19 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 	} else {
 		body = normalized
 	}
+	if next, err := normalizeGPT63ResponsesRequest(body, policyModel); err != nil {
+		return nil, err
+	} else {
+		body = next
+	}
+	if next, changed, err := enforceOpenAIGPT63PersistentCeilingFromContext(ctx, account, policyModel, body); err != nil {
+		if IsReasoningEffortPolicyDenied(err) {
+			writeOpenAIReasoningEffortPolicyDeniedResponse(c, err)
+		}
+		return nil, err
+	} else if changed {
+		body = next
+	}
 	updatedBody, policyErr := s.applyOpenAIFastPolicyToBody(ctx, account, policyModel, body)
 	if policyErr != nil {
 		var blocked *OpenAIFastBlockedError
@@ -281,7 +294,7 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 	imageCount := 0
 	var imageOutputSizes []string
 	if reqStream {
-		result, err := s.handleStreamingResponsePassthrough(ctx, resp, c, account, startTime, reqModel, upstreamPassthroughModel)
+		result, err := s.handleStreamingResponsePassthrough(ctx, resp, c, account, startTime, reqModel, policyModel)
 		if err != nil {
 			return nil, err
 		}
@@ -294,7 +307,7 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 		imageCount = result.imageCount
 		imageOutputSizes = result.imageOutputSizes
 	} else {
-		result, err := s.handleNonStreamingResponsePassthrough(ctx, resp, c, account, reqModel, upstreamPassthroughModel)
+		result, err := s.handleNonStreamingResponsePassthrough(ctx, resp, c, account, reqModel, policyModel)
 		if err != nil {
 			return nil, err
 		}

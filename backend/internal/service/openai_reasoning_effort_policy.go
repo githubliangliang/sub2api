@@ -1,11 +1,15 @@
 package service
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
 	"github.com/Wei-Shaw/sub2api/internal/domain"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 )
@@ -422,17 +426,55 @@ func sanitizeGroupReasoningEffortPolicy(group *Group) {
 // deny values above the ceiling. Omitted values remain untouched so upstream
 // defaults stay in control.
 func ApplyOpenAIReasoningEffortPolicy(body []byte, maxEffort string, mappings []ReasoningEffortMapping, overLimit string) ([]byte, bool, error) {
+	return applyReasoningEffortPolicy(body, "", maxEffort, mappings, overLimit, false)
+}
+
+func applyReasoningEffortPolicy(body []byte, modelOverride, maxEffort string, mappings []ReasoningEffortMapping, overLimit string, gpt63PersistentOnly bool) ([]byte, bool, error) {
 	maxRank, hasMax := reasoningEffortRank(maxEffort)
-	if len(body) == 0 || (!hasMax && len(mappings) == 0) {
+	if len(body) == 0 || (!hasMax && (gpt63PersistentOnly || len(mappings) == 0)) {
+		return body, false, nil
+	}
+	requestModel := strings.TrimSpace(modelOverride)
+	if requestModel == "" {
+		requestModel = strings.TrimSpace(gjson.GetBytes(body, "model").String())
+	}
+	if gpt63PersistentOnly && openai.GPT63ModelID(requestModel) == "" {
 		return body, false, nil
 	}
 	deny := hasMax && NormalizeMaxReasoningEffortOverLimit(overLimit) == ReasoningEffortOverLimitDeny
 	canonicalMax := NormalizeMaxReasoningEffort(maxEffort)
 
-	requestModel := strings.TrimSpace(gjson.GetBytes(body, "model").String())
+	evaluateEffort := func(original string) (string, bool, error) {
+		effective := original
+		if !gpt63PersistentOnly {
+			mappedVal, _ := mapReasoningEffort(original, mappings, requestModel)
+			effective = mappedVal
+
+		}
+		if isGPT63PersistentEffort(requestModel, effective) {
+			if hasMax {
+				if deny {
+					return "", false, &ReasoningEffortOverLimitError{Requested: "disabled", Max: canonicalMax}
+				}
+				effective = canonicalMax
+			}
+		} else if !gpt63PersistentOnly {
+			if currentRank, recognized := reasoningEffortRank(effective); recognized {
+				effective = NormalizeMaxReasoningEffort(effective)
+				if hasMax && currentRank > maxRank {
+					if deny {
+						return "", false, &ReasoningEffortOverLimitError{Requested: effective, Max: canonicalMax}
+					}
+					effective = canonicalMax
+				}
+			}
+		}
+		return effective, effective != original, nil
+	}
+
 	result := body
 	changed := false
-	for _, path := range []string{"reasoning.effort", "reasoning_effort"} {
+	for _, path := range []string{"reasoning.effort", "reasoning_effort", "output_config.effort"} {
 		field := gjson.GetBytes(result, path)
 		if !field.Exists() || field.Type != gjson.String {
 			continue
@@ -442,17 +484,11 @@ func ApplyOpenAIReasoningEffortPolicy(body []byte, maxEffort string, mappings []
 			continue
 		}
 
-		effective, _ := mapReasoningEffort(original, mappings, requestModel)
-		if currentRank, recognized := reasoningEffortRank(effective); recognized {
-			effective = NormalizeMaxReasoningEffort(effective)
-			if hasMax && currentRank > maxRank {
-				if deny {
-					return body, false, &ReasoningEffortOverLimitError{Requested: effective, Max: canonicalMax}
-				}
-				effective = canonicalMax
-			}
+		effective, mutated, err := evaluateEffort(original)
+		if err != nil {
+			return body, false, err
 		}
-		if effective == original {
+		if !mutated {
 			continue
 		}
 
@@ -463,6 +499,78 @@ func ApplyOpenAIReasoningEffortPolicy(body []byte, maxEffort string, mappings []
 		result = updated
 		changed = true
 	}
+
+	// 公开 Responses API 用独立的持久推理配置，降档时不能同时保留该配置和固定档位。
+	const persistentPath = "reasoning.experimental.persistent"
+	if hasMax && openai.GPT63ModelID(requestModel) != "" && gjson.GetBytes(result, persistentPath).IsObject() {
+		if deny {
+			return body, false, &ReasoningEffortOverLimitError{Requested: "persistent", Max: canonicalMax}
+		}
+		updated, err := sjson.DeleteBytes(result, persistentPath)
+		if err != nil {
+			return body, false, err
+		}
+		if len(gjson.GetBytes(updated, "reasoning.experimental").Map()) == 0 {
+			updated, err = sjson.DeleteBytes(updated, "reasoning.experimental")
+			if err != nil {
+				return body, false, err
+			}
+		}
+		result, err = sjson.SetBytes(updated, "reasoning.effort", canonicalMax)
+		if err != nil {
+			return body, false, err
+		}
+		changed = true
+	}
+
+	if bytes.Contains(result, []byte("configuration_update")) || bytes.Contains(result, []byte(`\u`)) {
+		input := parseRawJSONView(result).Get("input")
+		if input.IsArray() {
+			// Codex CLI durably appends configuration_update items to input[] across
+			// turns without removing prior updates until compaction. Evaluate only the
+			// latest recognized update so superseded historical entries neither lock
+			// out a compliant turn under deny nor mutate prompt-cache prefixes under
+			// downgrade, while trailing empty/unrecognized strings cannot shadow an
+			// active disallowed effort.
+			lastIdx := -1
+			lastEffort := ""
+			idx := 0
+			input.ForEach(func(_, item gjson.Result) bool {
+				curIdx := idx
+				idx++
+				if item.Get("type").Str != "configuration_update" {
+					return true
+				}
+				field := item.Get("reasoning.effort")
+				if !field.Exists() || field.Type != gjson.String {
+					return true
+				}
+				original := strings.TrimSpace(field.String())
+				if original == "" {
+					return true
+				}
+				if normalizeReasoningEffortMappingSource(original) != "" || isGPT63PersistentEffort(requestModel, original) {
+					lastIdx = curIdx
+					lastEffort = original
+				}
+				return true
+			})
+			if lastIdx >= 0 {
+				effective, mutated, err := evaluateEffort(lastEffort)
+				if err != nil {
+					return body, false, err
+				}
+				if mutated {
+					updated, err := sjson.SetBytes(result, fmt.Sprintf("input.%d.reasoning.effort", lastIdx), effective)
+					if err == nil {
+						result = updated
+						changed = true
+					}
+				}
+			}
+		}
+	}
+
 	return result, changed, nil
 }
 
@@ -478,4 +586,51 @@ func applyOpenAIWSReasoningEffortPolicy(payload []byte, hooks *OpenAIWSIngressHo
 		return capped, nil
 	}
 	return payload, nil
+}
+
+func enforceOpenAIWSGPT63PersistentCeiling(payload []byte, model string, hooks *OpenAIWSIngressHooks) ([]byte, error) {
+	normalized, err := normalizeGPT63ResponsesRequest(payload, model)
+	if err != nil {
+		return payload, err
+	}
+	payload = normalized
+	if hooks == nil || strings.TrimSpace(hooks.MaxReasoningEffort) == "" || openai.GPT63ModelID(model) == "" {
+		return payload, nil
+	}
+	capped, changed, err := applyReasoningEffortPolicy(payload, model, hooks.MaxReasoningEffort, nil, hooks.MaxReasoningEffortOverLimit, true)
+	if err != nil {
+		return payload, err
+	}
+	if changed {
+		return capped, nil
+	}
+	return payload, nil
+}
+
+func enforceOpenAIGPT63PersistentCeilingFromContext(ctx context.Context, account *Account, upstreamModel string, body []byte) ([]byte, bool, error) {
+	if account == nil || account.Platform != PlatformOpenAI || openai.GPT63ModelID(upstreamModel) == "" {
+		return body, false, nil
+	}
+	maxEffort, overLimit := "", ""
+	if ctx != nil {
+		if policy, ok := ctx.Value(openAIReasoningEffortPolicyContextKey{}).(openAIReasoningEffortPolicy); ok {
+			maxEffort, overLimit = policy.maxEffort, policy.overLimit
+		} else if group, _ := ctx.Value(ctxkey.Group).(*Group); IsGroupContextValid(group) &&
+			(group.Platform == PlatformOpenAI || group.Platform == PlatformComposite || group.Platform == PlatformAnthropic) {
+			maxEffort, overLimit = group.MaxReasoningEffort, group.MaxReasoningEffortOverLimit
+		}
+	}
+	if strings.TrimSpace(maxEffort) == "" {
+		return body, false, nil
+	}
+	return applyReasoningEffortPolicy(body, upstreamModel, maxEffort, nil, overLimit, true)
+}
+
+func isGPT63PersistentEffort(model, effort string) bool {
+	return openai.GPT63ModelID(model) != "" && strings.EqualFold(strings.TrimSpace(effort), "disabled")
+}
+
+func IsReasoningEffortPolicyDenied(err error) bool {
+	var target *ReasoningEffortOverLimitError
+	return errors.As(err, &target)
 }

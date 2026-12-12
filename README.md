@@ -4,7 +4,7 @@
 
 # Sub2API (SQLite Edition)
 
-[![Go](https://img.shields.io/badge/Go-1.27.4-00ADD8.svg)](https://golang.org/)
+[![Go](https://img.shields.io/badge/Go-1.27.5-00ADD8.svg)](https://golang.org/)
 [![Vue](https://img.shields.io/badge/Vue-3.5+-4FC08D.svg)](https://vuejs.org/)
 [![SQLite](https://img.shields.io/badge/SQLite-Only-003B57.svg)](https://www.sqlite.org/)
 [![Docker](https://img.shields.io/badge/Docker-Ready-2496ED.svg)](https://www.docker.com/)
@@ -129,7 +129,7 @@ docker compose -f docker-compose.sqlite.yml --env-file .env.sqlite ps
 
 ### Option 3: Build from Source
 
-Requires Go `1.27.4` (see `backend/go.mod`), Node.js `20+` (CI uses Node 24), and **pnpm** (do not use npm).
+Requires Go `1.27.5` (see `backend/go.mod`), Node.js `20+` (CI uses Node 24), and **pnpm** (do not use npm).
 
 ```bash
 git clone https://github.com/githubliangliang/sub2api.git
@@ -237,7 +237,7 @@ In `standard` mode, API calls require a positive balance:
 
 | Component | Technology |
 |-----------|------------|
-| Backend | Go 1.27.4, Gin, Ent, `modernc.org/sqlite` (pure Go, no CGO) |
+| Backend | Go 1.27.5, Gin, Ent, `modernc.org/sqlite` (pure Go, no CGO) |
 | Frontend | Vue 3, Vite, TailwindCSS (pnpm) |
 | Database | **SQLite only** (`backend/migrations/*.sql` in SQLite dialect) |
 | Cache | Optional Redis; embedded in-process Redis when `redis.enabled: false` |

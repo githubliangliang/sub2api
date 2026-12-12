@@ -21,6 +21,7 @@ func (usage OpenAIUsage) billingUsageTokens() UsageTokens {
 	return UsageTokens{
 		InputTokens:      max(usage.InputTokens-usage.CacheReadInputTokens-creation, 0),
 		ImageInputTokens: usage.ImageInputTokens, OutputTokens: usage.OutputTokens,
+		CacheCreation30mTokens: usage.CacheCreation30mInputTokens, CacheCreation12hTokens: usage.CacheCreation12hInputTokens,
 		CacheCreationTokens: creation, CacheReadTokens: usage.CacheReadInputTokens,
 		CacheCreation5mTokens: usage.CacheCreation5mTokens, CacheCreation1hTokens: usage.CacheCreation1hTokens,
 		ImageOutputTokens: usage.ImageOutputTokens,
@@ -66,6 +67,11 @@ func mergeOpenAICacheCreationUsage(node gjson.Result, dst *OpenAIUsage) {
 }
 
 func mergeOpenAIUsageSnapshot(dst *OpenAIUsage, src OpenAIUsage) {
+	if src.cacheCreationInputTokensPresent {
+		dst.CacheCreation30mInputTokens = src.CacheCreation30mInputTokens
+		dst.CacheCreation12hInputTokens = src.CacheCreation12hInputTokens
+	}
+
 	if src.InputTokens > 0 {
 		dst.InputTokens = src.InputTokens
 	}

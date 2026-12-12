@@ -1,5 +1,16 @@
 # 上游合并指南
 
+**v0.2.29 P0/P1 已实施验收（2026-12-12）。** GPT-6.3 Astra 为 P0，通用max、实际转发模型冷却、Go/HTTP2维护为P1。[实施记录](./implementation-0.2.29/README.md)保存全量Go unit55包11128/23444、串行integration49包6349/12959、race、实际TCP HTTP/SSE/WS、SQLite/独立成本/去重/固定窗口、前端2367通过及桌面/手机Chrome证据。[第一档4/4](../../openspec/changes/port-upstream-0.2.29-tier1/verification.md)、[第二档18/18](../../openspec/changes/port-upstream-0.2.29-tier2/verification.md)完成，来源baseline保持冻结。Go1.27.5/x/net v0.64.0，完整MVS9模块，Ent/Wire无变化，lint0/embed通过；VERSION1.1.31、SQLite230/auth21与资源默认不变。保留旧25变更681任务，新22任务完成后总27变更703任务。实现与评审证据随本次用户授权的本地提交保存，未推送/发布/归档/部署。下方评审保留当时时点。
+
+**最新评审（2026-12-12）：** [v0.2.29](./PORTING-0.2.29.md) / [完整决策](./evidence-0.2.29/decisions.md) / [证据](./evidence-0.2.29/MANIFEST.md)。基线 v1.1.31 / `e9c3fd9e8`，17非merge、5整PR+3直接提交，97文件态A1/C30/X58/N8。**用户要求 GPT-6.3 Astra 必须 P0**，纳入第二档 S01 全链路适配，复杂度分档不降低优先级。
+
+- [x] 官方 API/Git/模型页/Codex v0.177.3 核验，整PR冻结及先反后正检查。
+- [x] 当前后端16顶层/209含子例、前端44项通过；隔离探针7目标失败/1控制通过；临时modfile解析Go1.27.5/x/net闭包。
+- [x] [第一档 F01](../../openspec/changes/port-upstream-0.2.29-tier1/README.md)与[第二档 S01–S03](../../openspec/changes/port-upstream-0.2.29-tier2/README.md)严格校验通过，22项任务全未勾，实施证据为空；145旧实施哈希、25旧变更681任务保持。
+- [ ] 后续选定范围实施。Astra P0；通用max、实际转发模型冷却、Go/HTTP2维护P1。自动用卡窗口/自定义中转计费开关仍按需，支付排除。本次未实施或提交发布。
+
+本轮教训：P0优先级与第一/第二档工作性质分开；整PR包含关键后续修正；同名模型解析函数可能语义不同；API与Codex窗口/能力不可混用；modfile后续命令需显式选择新工具链。见[报告§9](./PORTING-0.2.29.md#9-本轮通用教训)。
+
 **v0.2.28 两档已实施并验收（2026-12-08）。** [第一档 14/14](../../openspec/changes/port-upstream-0.2.28-tier1/verification.md)和[第二档 15/15](../../openspec/changes/port-upstream-0.2.28-tier2/verification.md)选定 27 簇、35 个 PR。Go 全量 unit/integration、定向 race、lint/嵌入构建、前端 2,367 通过与 Chrome 桌面和移动端验证通过。[组合验收详情](./implementation-0.2.28/README.md)。
 
 **最新 Release 评估（2026-12-08）：** [v0.2.28 评估](./PORTING-0.2.28.md)覆盖 48 个整 PR、2 个直接提交。[完整决策](./evidence-0.2.28/decisions.md)列出 35 个选定 PR 和混合 PR 范围，[第一档](../../openspec/changes/port-upstream-0.2.28-tier1/README.md) 13 簇，[第二档](../../openspec/changes/port-upstream-0.2.28-tier2/README.md) 14 簇。冻结基线、行为探针和依赖可行性见[评估证据](./evidence-0.2.28/MANIFEST.md)。

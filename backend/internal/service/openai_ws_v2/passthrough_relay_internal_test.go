@@ -589,3 +589,12 @@ func TestRelayServiceTierIsTurnLocalAndKeepsLastValidObservation(t *testing.T) {
 	enrichResult(&result, state, time.Second)
 	require.Empty(t, result.ResponseServiceTier)
 }
+
+func TestGPT63RelayTTLTurnAndAggregate(t *testing.T) {
+	state := &relayState{}
+	payload := []byte(`{"type":"response.completed","response":{"usage":{"input_tokens":120,"output_tokens":10,"input_tokens_details":{"cached_tokens":30,"cache_write_tokens":60,"cache_write_tokens_details":{"ttl_30m_tokens":40,"ttl_12h_tokens":20}}}}}`)
+	got := parseUsageAndAccumulate(state, payload, "response.completed", nil)
+	require.Equal(t, 40, got.CacheCreation30mInputTokens)
+	require.Equal(t, 20, got.CacheCreation12hInputTokens)
+	require.Equal(t, got, state.usage)
+}

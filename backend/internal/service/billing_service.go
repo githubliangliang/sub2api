@@ -103,6 +103,7 @@ type ModelPricing struct {
 	OutputPricePerTokenPriority        float64 // priority service tier 下每token输出价格 (USD)
 	CacheCreationPricePerToken         float64 // 缓存创建每token价格 (USD)
 	CacheCreationPricePerTokenPriority float64 // priority service tier 下缓存创建每token价格 (USD)
+	CacheCreation12hMultiplier         float64 // Applied only to validated request-local OpenAI TTL details.
 	CacheCreationPriceExplicit         bool    // 是否由渠道/区间定价显式设定（为 true 时即使 == 0 也不回退）
 	CacheReadPricePerToken             float64 // 缓存读取每token价格 (USD)
 	CacheReadPricePerTokenPriority     float64 // priority service tier 下缓存读取每token价格 (USD)
@@ -160,14 +161,16 @@ func serviceTierCostMultiplier(serviceTier string) float64 {
 
 // UsageTokens 使用的token数量
 type UsageTokens struct {
-	InputTokens           int
-	ImageInputTokens      int
-	OutputTokens          int
-	CacheCreationTokens   int
-	CacheReadTokens       int
-	CacheCreation5mTokens int
-	CacheCreation1hTokens int
-	ImageOutputTokens     int
+	InputTokens            int
+	ImageInputTokens       int
+	OutputTokens           int
+	CacheCreationTokens    int
+	CacheReadTokens        int
+	CacheCreation5mTokens  int
+	CacheCreation1hTokens  int
+	CacheCreation30mTokens int
+	CacheCreation12hTokens int
+	ImageOutputTokens      int
 }
 
 // CostBreakdown 费用明细
@@ -429,6 +432,9 @@ func (s *BillingService) initFallbackPricing() {
 		LongContextOutputMultiplier:        1.5,
 	}
 	// GPT-6 Sol/Luna official rates, 2026-09-22.
+	// GPT-6.3 Astra shares the static token rates of 6.2 Astra ($8/$40 per 1M).
+	// Request-specific tier policies are applied to a copy after resolving the model.
+	s.fallbackPrices["gpt-6.3-astra"] = s.fallbackPrices["gpt-6.2-astra"]
 	s.fallbackPrices["gpt-6.1-sol"] = &ModelPricing{
 		InputPricePerToken:                 2e-6,
 		InputPricePerTokenPriority:         4e-6,
@@ -1015,7 +1021,7 @@ func (s *BillingService) getFallbackPricing(model string) *ModelPricing {
 	// OpenAI（GPT-5 / Codex 族）：仅匹配已知型号，避免未知 OpenAI 型号误计价。
 	if normalized := normalizeKnownOpenAICodexModel(modelLower); normalized != "" {
 		switch normalized {
-		case "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra", "gpt-6.1-sol", "gpt-6-sol", "gpt-6-luna":
+		case "gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra", "gpt-6.1-sol", "gpt-6-sol", "gpt-6-luna":
 			return s.fallbackPrices[normalized]
 		case "gpt-6-astra":
 			return s.fallbackPrices["gpt-6-astra"]
@@ -1185,7 +1191,7 @@ func (s *BillingService) getModelPricingAt(model string, at time.Time) (*ModelPr
 				InputPricePerTokenPriority:         litellmPricing.InputCostPerTokenPriority,
 				OutputPricePerToken:                litellmPricing.OutputCostPerToken,
 				OutputPricePerTokenPriority:        litellmPricing.OutputCostPerTokenPriority,
-				CacheCreationPriceExplicit:         (openai.GPT62ModelID(model) != "" || openai.IsGPT6SolOrLunaModelSpelling(model) || openai.IsGPT61SolModelSpelling(model) || openai.IsGPT61TerraModelSpelling(model)) && litellmPricing.CacheCreationInputTokenCostExplicit,
+				CacheCreationPriceExplicit:         ((openai.GPT63ModelID(model) != "" || openai.GPT62ModelID(model) != "") || openai.IsGPT6SolOrLunaModelSpelling(model) || openai.IsGPT61SolModelSpelling(model) || openai.IsGPT61TerraModelSpelling(model)) && litellmPricing.CacheCreationInputTokenCostExplicit,
 				CacheCreationPricePerToken:         litellmPricing.CacheCreationInputTokenCost,
 				CacheCreationPricePerTokenPriority: litellmPricing.CacheCreationInputTokenCostPriority,
 				CacheReadPricePerToken:             litellmPricing.CacheReadInputTokenCost,
@@ -1491,6 +1497,11 @@ func (s *BillingService) computeTokenBreakdown(
 // computeCacheCreationCost 计算缓存创建费用（支持 5m/1h 分类或标准计费）。
 // multiplier 用于长上下文等场景下的整体价格缩放（普通调用传 1.0 即可）。
 func (s *BillingService) computeCacheCreationCost(pricing *ModelPricing, tokens UsageTokens, price, multiplier float64) float64 {
+	if pricing.CacheCreation12hMultiplier > 0 && tokens.CacheCreation30mTokens >= 0 && tokens.CacheCreation12hTokens >= 0 &&
+		tokens.CacheCreation12hTokens <= tokens.CacheCreationTokens && tokens.CacheCreation30mTokens == tokens.CacheCreationTokens-tokens.CacheCreation12hTokens {
+		return (float64(tokens.CacheCreation30mTokens) + float64(tokens.CacheCreation12hTokens)*pricing.CacheCreation12hMultiplier) * price * multiplier
+	}
+
 	if pricing.SupportsCacheBreakdown && (pricing.CacheCreation5mPrice > 0 || pricing.CacheCreation1hPrice > 0) {
 		cacheCreation5mTokens, cacheCreation1hTokens := allocateCacheCreationBillingTokens(tokens)
 		return float64(cacheCreation5mTokens)*pricing.CacheCreation5mPrice*multiplier +
@@ -1615,13 +1626,16 @@ func (s *BillingService) applyModelSpecificPricingPolicy(model string, pricing *
 	needsCacheCreationPolicy := isGPT56OrAstra && !pricing.CacheCreationPriceExplicit && (pricing.CacheCreationPricePerToken <= 0 ||
 		(pricing.InputPricePerTokenPriority > 0 && pricing.CacheCreationPricePerTokenPriority <= 0))
 	// Explicit GPT-6.1/6.2 cache-write prices, including zero, apply to priority at 2x.
-	needsGPT61CachePriority := (openai.GPT62ModelID(normalized) != "" || openai.IsGPT61SolModelSpelling(normalized) || openai.IsGPT61TerraModelSpelling(normalized)) && pricing.CacheCreationPriceExplicit &&
+	needsGPT61CachePriority := ((openai.GPT63ModelID(normalized) != "" || openai.GPT62ModelID(normalized) != "") || openai.IsGPT61SolModelSpelling(normalized) || openai.IsGPT61TerraModelSpelling(normalized)) && pricing.CacheCreationPriceExplicit &&
 		pricing.CacheCreationPricePerTokenPriority != pricing.CacheCreationPricePerToken*2
 	fastRatio := openAIModelFastPricingRatio(normalized)
 	if !needsLongContextPolicy && !needsCacheCreationPolicy && !needsGPT61CachePriority && fastRatio <= 0 {
 		return pricing
 	}
 	cloned := *pricing
+	if openai.GPT63ModelID(normalized) != "" {
+		cloned.CacheCreation12hMultiplier = 2
+	}
 	if isOpenAIGPT6AstraModel(normalized) || normalized == "gpt-6.1-sol" || openai.GPT62ModelID(normalized) != "" {
 		cloned.UltrafastMultiplier = openAIUltrafastMultiplier(normalized, at)
 	}
@@ -2205,7 +2219,7 @@ func openAIUltrafastMultiplier(model string, at time.Time) float64 {
 
 func openAIModelFastPricingRatio(normalized string) float64 {
 	switch normalized {
-	case "gpt-5.4", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna", "gpt-6-astra", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra", "gpt-6.1-sol", "gpt-6-sol", "gpt-6-luna":
+	case "gpt-5.4", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna", "gpt-6-astra", "gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra", "gpt-6.1-sol", "gpt-6-sol", "gpt-6-luna":
 		return 2.0
 	case "gpt-5.5":
 		return 2.5

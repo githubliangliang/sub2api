@@ -24,7 +24,7 @@ func TestGPT62CodexMetadataAndDeclaredTiers(t *testing.T) {
 	for _, model := range []struct {
 		id                string
 		context, priority int
-	}{{"gpt-6.2-sol", 500_000, 1}, {"gpt-6.2-astra", 272_000, 2}} {
+	}{{"gpt-6.2-sol", 500_000, 2}, {"gpt-6.2-astra", 272_000, 3}} {
 		t.Run(model.id, func(t *testing.T) {
 			descriptor := newConfiguredCodexModelDescriptor(model.id)
 			require.EqualValues(t, model.context, descriptor.ContextWindow)

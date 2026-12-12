@@ -1,0 +1,1328 @@
+diff --git a/backend/internal/repository/scheduler_cache.go b/backend/internal/repository/scheduler_cache.go
+index dbefc2b69..b9dce0d10 100644
+--- a/backend/internal/repository/scheduler_cache.go
++++ b/backend/internal/repository/scheduler_cache.go
+@@ -1749,6 +1749,8 @@ func filterSchedulerExtra(extra map[string]any) map[string]any {
+ 		service.OpenAIAutoResetCreditEnabledExtraKey,
+ 		service.OpenAIAutoResetCredit5hThresholdExtraKey,
+ 		service.OpenAIAutoResetCredit7dThresholdExtraKey,
++		service.OpenAIAutoResetCredit5hDisabledExtraKey,
++		service.OpenAIAutoResetCredit7dDisabledExtraKey,
+ 		service.OpenAIAutoResetCreditStateExtraKey,
+ 		"model_rate_limits",
+ 		service.UpstreamBillingProbeExtraKey,
+diff --git a/backend/internal/repository/scheduler_cache_unit_test.go b/backend/internal/repository/scheduler_cache_unit_test.go
+index 3c682c365..7503e82e8 100644
+--- a/backend/internal/repository/scheduler_cache_unit_test.go
++++ b/backend/internal/repository/scheduler_cache_unit_test.go
+@@ -514,6 +514,8 @@ func TestSchedulerMetadataPayload_KeepsOpenAIAutoResetCreditFields(t *testing.T)
+ 			service.OpenAIAutoResetCreditEnabledExtraKey:     true,
+ 			service.OpenAIAutoResetCredit5hThresholdExtraKey: 0.95,
+ 			service.OpenAIAutoResetCredit7dThresholdExtraKey: 0.98,
++			service.OpenAIAutoResetCredit5hDisabledExtraKey:  true,
++			service.OpenAIAutoResetCredit7dDisabledExtraKey:  true,
+ 			service.OpenAIAutoResetCreditStateExtraKey: map[string]any{
+ 				"status":          service.OpenAIAutoResetStatusAvailable,
+ 				"available_count": 3,
+@@ -532,6 +534,8 @@ func TestSchedulerMetadataPayload_KeepsOpenAIAutoResetCreditFields(t *testing.T)
+ 	require.True(t, config.Enabled)
+ 	require.Equal(t, 0.95, config.Threshold5h)
+ 	require.Equal(t, 0.98, config.Threshold7d)
++	require.True(t, config.Disabled5h)
++	require.True(t, config.Disabled7d)
+ 
+ 	state, ok := cached.Extra[service.OpenAIAutoResetCreditStateExtraKey].(map[string]any)
+ 	require.True(t, ok, "卡状态必须进入调度投影")
+diff --git a/backend/internal/service/admin_account.go b/backend/internal/service/admin_account.go
+index 8d6e6582e..3082f52f7 100644
+--- a/backend/internal/service/admin_account.go
++++ b/backend/internal/service/admin_account.go
+@@ -861,6 +861,9 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
+ 			delete(account.Extra, OpenCodeGoUsageSnapshotExtraKey)
+ 		}
+ 	}
++	if account.Extra != nil && !isOpenAIAutoResetCreditAccount(account) {
++		stripOpenAIAutoResetCreditManagedExtra(account.Extra, true)
++	}
+ 	// 只在指针非 nil 时更新 Concurrency（支持设置为 0）
+ 	if input.Concurrency != nil {
+ 		account.Concurrency = normalizeAccountConcurrency(account.Platform, account.Type, *input.Concurrency)
+diff --git a/backend/internal/service/openai_gateway_scheduling.go b/backend/internal/service/openai_gateway_scheduling.go
+index 849d9cac3..bf48a0080 100644
+--- a/backend/internal/service/openai_gateway_scheduling.go
++++ b/backend/internal/service/openai_gateway_scheduling.go
+@@ -624,11 +624,11 @@ func shouldAutoPauseOpenAIAccountByQuota(ctx context.Context, account *Account)
+ 		now := time.Now()
+ 		utilization5h, has5h := resolveOpenAIQuotaUtilization(account.Extra, "5h", now)
+ 		utilization7d, has7d := resolveOpenAIQuotaUtilization(account.Extra, "7d", now)
+-		if has5h && utilization5h >= config.Threshold5h {
++		if !config.Disabled5h && has5h && utilization5h >= config.Threshold5h {
+ 			notifyOpenAIAutoResetFromScheduler(account.ID)
+ 			return true, openAIQuotaAutoPauseDecision{window: "5h", threshold: config.Threshold5h, utilization: utilization5h, reason: "quota_auto_reset_pending_5h"}
+ 		}
+-		if has7d && utilization7d >= config.Threshold7d {
++		if !config.Disabled7d && has7d && utilization7d >= config.Threshold7d {
+ 			notifyOpenAIAutoResetFromScheduler(account.ID)
+ 			return true, openAIQuotaAutoPauseDecision{window: "7d", threshold: config.Threshold7d, utilization: utilization7d, reason: "quota_auto_reset_pending_7d"}
+ 		}
+@@ -638,6 +638,12 @@ func shouldAutoPauseOpenAIAccountByQuota(ctx context.Context, account *Account)
+ 		pause5h, pause7d := resolveOpenAIQuotaAutoPauseThresholds(ctx, account)
+ 		pauseReached5h := !disabled5h && pause5h > 0 && has5h && utilization5h >= pause5h
+ 		pauseReached7d := !disabled7d && pause7d > 0 && has7d && utilization7d >= pause7d
++		if pauseReached5h && config.Disabled5h {
++			return true, openAIQuotaAutoPauseDecision{window: "5h", threshold: pause5h, utilization: utilization5h}
++		}
++		if pauseReached7d && config.Disabled7d {
++			return true, openAIQuotaAutoPauseDecision{window: "7d", threshold: pause7d, utilization: utilization7d}
++		}
+ 		if pauseReached5h || pauseReached7d {
+ 			state := openAIAutoResetStateFromExtra(account.Extra)
+ 			if state != nil && state.Status == OpenAIAutoResetStatusAvailable && state.AvailableCount > 0 && !openAIAutoResetStateStale(state, now) {
+@@ -649,6 +655,7 @@ func shouldAutoPauseOpenAIAccountByQuota(ctx context.Context, account *Account)
+ 			}
+ 			return true, openAIQuotaAutoPauseDecision{window: "7d", threshold: pause7d, utilization: utilization7d, reason: "quota_auto_reset_credit_check_7d"}
+ 		}
++		return false, openAIQuotaAutoPauseDecision{}
+ 	}
+ 	// Per-account explicit-disable flags must take precedence over the global default.
+ 	// Without these, leaving the account threshold blank means "use global default",
+diff --git a/backend/internal/service/openai_quota_auto_reset.go b/backend/internal/service/openai_quota_auto_reset.go
+index 0b264617b..0b9993f42 100644
+--- a/backend/internal/service/openai_quota_auto_reset.go
++++ b/backend/internal/service/openai_quota_auto_reset.go
+@@ -307,15 +307,17 @@ func (s *OpenAIQuotaAutoResetService) evaluateAccount(ctx context.Context, accou
+ 	}
+ 	if !needsQuery {
+ 		if !assessment.pauseReached && state != nil && state.TriggerWindow != "" {
+-			state.TriggerWindow = ""
+-			state.ErrorCode = ""
+-			state.CheckedAt = now.UTC().Format(time.RFC3339)
+-			if state.AvailableCount > 0 {
+-				state.Status = OpenAIAutoResetStatusAvailable
+-			} else {
+-				state.Status = OpenAIAutoResetStatusNoCredit
++			switch state.Status {
++			case OpenAIAutoResetStatusAvailable, OpenAIAutoResetStatusNoCredit, OpenAIAutoResetStatusSuccess:
++				state.TriggerWindow = ""
++				state.ErrorCode = ""
++				if state.AvailableCount > 0 {
++					state.Status = OpenAIAutoResetStatusAvailable
++				} else {
++					state.Status = OpenAIAutoResetStatusNoCredit
++				}
++				return s.persistState(ctx, accountID, state)
+ 			}
+-			return s.persistState(ctx, accountID, state)
+ 		}
+ 		return nil
+ 	}
+@@ -342,48 +344,74 @@ func (s *OpenAIQuotaAutoResetService) evaluateAccount(ctx context.Context, accou
+ 		return s.failState(ctx, accountID, checking, "RESET_CREDIT_DETAILS_UNAVAILABLE", nil)
+ 	}
+ 
+-	// 查询期间管理员可能关闭开关；消费前重新读取账号，确保尚未发出的任务可取消。
++	// 查询期间管理员可能关闭开关或调整触发窗口；消费前重新读取账号，确保尚未发出的任务可取消。
+ 	account, err = s.accountRepo.GetByID(ctx, accountID)
+ 	if err != nil || account == nil {
+ 		return err
+ 	}
+-	config = ResolveOpenAIAutoResetCreditConfig(account)
+-	if !config.Enabled {
++	if !isOpenAIAutoResetCreditAccount(account) {
+ 		return nil
+ 	}
+-	assessment = s.assessUsage(usage, account, config, now)
++	config = ResolveOpenAIAutoResetCreditConfig(account)
++	latestState := openAIAutoResetStateFromExtra(account.Extra)
+ 	available := usage.RateLimitResetCredits.AvailableCount
+-	if !assessment.resetReached {
++	finalizeWithoutRedeem := func(triggerWindow string) error {
++		if latestState != nil && (latestState.Status == OpenAIAutoResetStatusResetting || latestState.Status == OpenAIAutoResetStatusSuccess) {
++			return nil
++		}
+ 		status := OpenAIAutoResetStatusNoCredit
+ 		if available > 0 {
+ 			status = OpenAIAutoResetStatusAvailable
+ 		}
+-		return s.persistState(ctx, accountID, &OpenAIAutoResetCreditState{
++		next := &OpenAIAutoResetCreditState{
+ 			Status:         status,
+-			TriggerWindow:  assessment.triggerWindow,
++			TriggerWindow:  triggerWindow,
+ 			AvailableCount: available,
+ 			CheckedAt:      now.UTC().Format(time.RFC3339),
+-		})
++		}
++		copyOpenAIAutoResetAttempt(next, latestState)
++		return s.persistState(ctx, accountID, next)
++	}
++	if !config.Enabled || !account.IsActive() || !account.Schedulable {
++		return finalizeWithoutRedeem("")
++	}
++	assessment = s.assessUsage(usage, account, config, now)
++	if !assessment.resetReached {
++		return finalizeWithoutRedeem(assessment.triggerWindow)
+ 	}
+ 	if available <= 0 {
+-		return s.persistState(ctx, accountID, &OpenAIAutoResetCreditState{
++		if latestState != nil && (latestState.Status == OpenAIAutoResetStatusResetting || latestState.Status == OpenAIAutoResetStatusSuccess) {
++			return nil
++		}
++		noCredit := &OpenAIAutoResetCreditState{
+ 			Status:         OpenAIAutoResetStatusNoCredit,
+ 			TriggerWindow:  assessment.triggerWindow,
+ 			AvailableCount: 0,
+ 			CheckedAt:      now.UTC().Format(time.RFC3339),
+ 			LastResultAt:   now.UTC().Format(time.RFC3339),
+ 			ErrorCode:      "NO_RESET_CREDIT",
+-		})
++		}
++		copyOpenAIAutoResetAttempt(noCredit, latestState)
++		return s.persistState(ctx, accountID, noCredit)
+ 	}
+ 
+ 	cycleSeed := openAIAutoResetCycleSeed(usage)
+ 	cycleHash := shortOpenAIAutoResetHash(cycleSeed)
+-	candidate, selectErr := selectOpenAIAutoResetCandidate(usage.autoResetCandidates, available, state, cycleHash)
++	attemptState := latestState
++	if attemptState == nil {
++		attemptState = state
++	}
++	candidate, selectErr := selectOpenAIAutoResetCandidate(usage.autoResetCandidates, available, attemptState, cycleHash)
+ 	if selectErr != nil {
+-		failed := checking
+-		failed.AvailableCount = available
+-		failed.TriggerWindow = assessment.triggerWindow
+-		failed.AttemptCycleHash = cycleHash
++		if latestState != nil && (latestState.Status == OpenAIAutoResetStatusResetting || latestState.Status == OpenAIAutoResetStatusSuccess) {
++			return nil
++		}
++		failed := &OpenAIAutoResetCreditState{
++			TriggerWindow:  assessment.triggerWindow,
++			AvailableCount: available,
++			CheckedAt:      now.UTC().Format(time.RFC3339),
++		}
++		copyOpenAIAutoResetAttempt(failed, attemptState)
+ 		return s.failState(ctx, accountID, failed, infraerrors.Reason(selectErr), selectErr)
+ 	}
+ 	creditHash := shortOpenAIAutoResetHash(candidate.ID)
+@@ -400,11 +428,6 @@ func (s *OpenAIQuotaAutoResetService) evaluateAccount(ctx context.Context, accou
+ 	if err := s.persistState(ctx, accountID, resetting); err != nil {
+ 		return err
+ 	}
+-
+-	account, err = s.accountRepo.GetByID(ctx, accountID)
+-	if err != nil || account == nil || !ResolveOpenAIAutoResetCreditConfig(account).Enabled {
+-		return err
+-	}
+ 	result, err := s.idempotency.Execute(ctx, IdempotencyExecuteOptions{
+ 		Scope:          "openai_auto_reset_credit",
+ 		ActorScope:     fmt.Sprintf("account:%d", accountID),
+@@ -532,8 +555,8 @@ func (s *OpenAIQuotaAutoResetService) buildAssessment(account *Account, config O
+ 		threshold5h:   config.Threshold5h,
+ 		threshold7d:   config.Threshold7d,
+ 	}
+-	reset5h := utilization5h >= config.Threshold5h
+-	reset7d := utilization7d >= config.Threshold7d
++	reset5h := !config.Disabled5h && utilization5h >= config.Threshold5h
++	reset7d := !config.Disabled7d && utilization7d >= config.Threshold7d
+ 	assessment.resetReached = reset5h || reset7d
+ 	assessment.triggerWindow = joinOpenAIAutoResetWindows(reset5h, reset7d)
+ 
+@@ -544,8 +567,8 @@ func (s *OpenAIQuotaAutoResetService) buildAssessment(account *Account, config O
+ 			account,
+ 		)
+ 	}
+-	pauseReached5h := !resolveAccountExtraBool(account.Extra, "auto_pause_5h_disabled") && pause5h > 0 && utilization5h >= pause5h
+-	pauseReached7d := !resolveAccountExtraBool(account.Extra, "auto_pause_7d_disabled") && pause7d > 0 && utilization7d >= pause7d
++	pauseReached5h := !config.Disabled5h && !resolveAccountExtraBool(account.Extra, "auto_pause_5h_disabled") && pause5h > 0 && utilization5h >= pause5h
++	pauseReached7d := !config.Disabled7d && !resolveAccountExtraBool(account.Extra, "auto_pause_7d_disabled") && pause7d > 0 && utilization7d >= pause7d
+ 	assessment.pauseReached = pauseReached5h || pauseReached7d || assessment.resetReached
+ 	if assessment.triggerWindow == "" {
+ 		assessment.triggerWindow = joinOpenAIAutoResetWindows(pauseReached5h, pauseReached7d)
+diff --git a/backend/internal/service/openai_quota_auto_reset_config.go b/backend/internal/service/openai_quota_auto_reset_config.go
+index e89104979..28d9b48b9 100644
+--- a/backend/internal/service/openai_quota_auto_reset_config.go
++++ b/backend/internal/service/openai_quota_auto_reset_config.go
+@@ -14,6 +14,8 @@ const (
+ 	OpenAIAutoResetCreditEnabledExtraKey     = "auto_reset_credit_enabled"
+ 	OpenAIAutoResetCredit5hThresholdExtraKey = "auto_reset_credit_5h_threshold"
+ 	OpenAIAutoResetCredit7dThresholdExtraKey = "auto_reset_credit_7d_threshold"
++	OpenAIAutoResetCredit5hDisabledExtraKey  = "auto_reset_credit_5h_disabled"
++	OpenAIAutoResetCredit7dDisabledExtraKey  = "auto_reset_credit_7d_disabled"
+ 	OpenAIAutoResetCreditStateExtraKey       = "codex_auto_reset_credit_state"
+ 
+ 	openAIAutoResetCreditDefaultThreshold = 1.0
+@@ -26,6 +28,8 @@ type OpenAIAutoResetCreditConfig struct {
+ 	Enabled     bool
+ 	Threshold5h float64
+ 	Threshold7d float64
++	Disabled5h  bool
++	Disabled7d  bool
+ }
+ 
+ // ResolveOpenAIAutoResetCreditConfig 只接受 OpenAI OAuth 母账号；历史账号未配置时
+@@ -39,6 +43,8 @@ func ResolveOpenAIAutoResetCreditConfig(account *Account) OpenAIAutoResetCreditC
+ 		return config
+ 	}
+ 	config.Enabled = resolveAccountExtraBool(account.Extra, OpenAIAutoResetCreditEnabledExtraKey)
++	config.Disabled5h = resolveAccountExtraBool(account.Extra, OpenAIAutoResetCredit5hDisabledExtraKey)
++	config.Disabled7d = resolveAccountExtraBool(account.Extra, OpenAIAutoResetCredit7dDisabledExtraKey)
+ 	if value, ok := resolveAccountExtraNumber(account.Extra, OpenAIAutoResetCredit5hThresholdExtraKey); ok && isValidOpenAIAutoResetThreshold(value) {
+ 		config.Threshold5h = value
+ 	}
+@@ -53,7 +59,7 @@ func isOpenAIAutoResetCreditAccount(account *Account) bool {
+ }
+ 
+ // normalizeOpenAIAutoResetCreditExtra 校验管理请求中的配置并剥离服务运行态。
+-// enabled=true 时补齐两个 100% 默认阈值；关闭时保留已设置阈值，方便再次开启。
++// enabled=true 时补齐两个 100% 默认阈值；未配置条件的旧账号默认启用两个窗口。
+ func normalizeOpenAIAutoResetCreditExtra(platform, accountType string, isShadow bool, extra map[string]any) (map[string]any, error) {
+ 	if extra == nil {
+ 		return nil, nil
+@@ -64,7 +70,9 @@ func normalizeOpenAIAutoResetCreditExtra(platform, accountType string, isShadow
+ 	_, hasEnabled := normalized[OpenAIAutoResetCreditEnabledExtraKey]
+ 	_, has5h := normalized[OpenAIAutoResetCredit5hThresholdExtraKey]
+ 	_, has7d := normalized[OpenAIAutoResetCredit7dThresholdExtraKey]
+-	if !hasEnabled && !has5h && !has7d {
++	_, hasDisabled5h := normalized[OpenAIAutoResetCredit5hDisabledExtraKey]
++	_, hasDisabled7d := normalized[OpenAIAutoResetCredit7dDisabledExtraKey]
++	if !hasEnabled && !has5h && !has7d && !hasDisabled5h && !hasDisabled7d {
+ 		return normalized, nil
+ 	}
+ 	if platform != PlatformOpenAI || accountType != AccountTypeOAuth || isShadow {
+@@ -79,18 +87,32 @@ func normalizeOpenAIAutoResetCreditExtra(platform, accountType string, isShadow
+ 		}
+ 		enabled = value
+ 	}
+-	for key, present := range map[string]bool{
+-		OpenAIAutoResetCredit5hThresholdExtraKey: has5h,
+-		OpenAIAutoResetCredit7dThresholdExtraKey: has7d,
++	for _, key := range []string{
++		OpenAIAutoResetCredit5hDisabledExtraKey,
++		OpenAIAutoResetCredit7dDisabledExtraKey,
+ 	} {
+-		if !present {
++		if value, ok := normalized[key]; ok {
++			if _, valid := value.(bool); !valid {
++				return nil, infraerrors.Newf(http.StatusBadRequest, "OPENAI_AUTO_RESET_CREDIT_CONDITION_INVALID", "%s must be a boolean", key)
++			}
++		}
++	}
++	if enabled && normalized[OpenAIAutoResetCredit5hDisabledExtraKey] == true && normalized[OpenAIAutoResetCredit7dDisabledExtraKey] == true {
++		return nil, infraerrors.New(http.StatusBadRequest, "OPENAI_AUTO_RESET_CREDIT_CONDITION_REQUIRED", "at least one automatic reset credit condition must be selected")
++	}
++	for _, key := range []string{
++		OpenAIAutoResetCredit5hThresholdExtraKey,
++		OpenAIAutoResetCredit7dThresholdExtraKey,
++	} {
++		raw, ok := normalized[key]
++		if !ok {
+ 			if enabled {
+ 				normalized[key] = openAIAutoResetCreditDefaultThreshold
+ 			}
+ 			continue
+ 		}
+-		value, ok := parseOpenAIAutoResetThreshold(normalized[key])
+-		if !ok || !isValidOpenAIAutoResetThreshold(value) {
++		value, valid := parseOpenAIAutoResetThreshold(raw)
++		if !valid || !isValidOpenAIAutoResetThreshold(value) {
+ 			return nil, infraerrors.Newf(http.StatusBadRequest, "OPENAI_AUTO_RESET_CREDIT_THRESHOLD_INVALID", "%s must be between 0.001 and 1.0", key)
+ 		}
+ 		normalized[key] = value
+@@ -107,6 +129,8 @@ func stripOpenAIAutoResetCreditManagedExtra(extra map[string]any, stripConfig bo
+ 		delete(extra, OpenAIAutoResetCreditEnabledExtraKey)
+ 		delete(extra, OpenAIAutoResetCredit5hThresholdExtraKey)
+ 		delete(extra, OpenAIAutoResetCredit7dThresholdExtraKey)
++		delete(extra, OpenAIAutoResetCredit5hDisabledExtraKey)
++		delete(extra, OpenAIAutoResetCredit7dDisabledExtraKey)
+ 	}
+ 	return extra
+ }
+diff --git a/backend/internal/service/openai_quota_auto_reset_test.go b/backend/internal/service/openai_quota_auto_reset_test.go
+index 3860f0bec..176b95209 100644
+--- a/backend/internal/service/openai_quota_auto_reset_test.go
++++ b/backend/internal/service/openai_quota_auto_reset_test.go
+@@ -19,6 +19,8 @@ func TestNormalizeOpenAIAutoResetCreditExtra(t *testing.T) {
+ 		require.False(t, config.Enabled)
+ 		require.Equal(t, 1.0, config.Threshold5h)
+ 		require.Equal(t, 1.0, config.Threshold7d)
++		require.False(t, config.Disabled5h)
++		require.False(t, config.Disabled7d)
+ 	})
+ 
+ 	t.Run("开启时补齐两个百分百阈值并剥离运行态", func(t *testing.T) {
+@@ -32,6 +34,28 @@ func TestNormalizeOpenAIAutoResetCreditExtra(t *testing.T) {
+ 		require.NotContains(t, extra, OpenAIAutoResetCreditStateExtraKey)
+ 	})
+ 
++	t.Run("只选择7d触发条件", func(t *testing.T) {
++		extra, err := normalizeOpenAIAutoResetCreditExtra(PlatformOpenAI, AccountTypeOAuth, false, map[string]any{
++			OpenAIAutoResetCreditEnabledExtraKey:     true,
++			OpenAIAutoResetCredit5hDisabledExtraKey:  true,
++			OpenAIAutoResetCredit7dDisabledExtraKey:  false,
++			OpenAIAutoResetCredit7dThresholdExtraKey: 1.0,
++		})
++		require.NoError(t, err)
++		config := ResolveOpenAIAutoResetCreditConfig(&Account{Platform: PlatformOpenAI, Type: AccountTypeOAuth, Extra: extra})
++		require.True(t, config.Disabled5h)
++		require.False(t, config.Disabled7d)
++	})
++
++	t.Run("开启时必须选择至少一个条件", func(t *testing.T) {
++		_, err := normalizeOpenAIAutoResetCreditExtra(PlatformOpenAI, AccountTypeOAuth, false, map[string]any{
++			OpenAIAutoResetCreditEnabledExtraKey:    true,
++			OpenAIAutoResetCredit5hDisabledExtraKey: true,
++			OpenAIAutoResetCredit7dDisabledExtraKey: true,
++		})
++		require.Error(t, err)
++	})
++
+ 	t.Run("阈值和账号类型严格校验", func(t *testing.T) {
+ 		_, err := normalizeOpenAIAutoResetCreditExtra(PlatformOpenAI, AccountTypeOAuth, false, map[string]any{
+ 			OpenAIAutoResetCreditEnabledExtraKey:     true,
+@@ -43,6 +67,24 @@ func TestNormalizeOpenAIAutoResetCreditExtra(t *testing.T) {
+ 			OpenAIAutoResetCreditEnabledExtraKey: true,
+ 		})
+ 		require.Error(t, err)
++
++		_, err = normalizeOpenAIAutoResetCreditExtra(PlatformOpenAI, AccountTypeOAuth, false, map[string]any{
++			OpenAIAutoResetCredit5hDisabledExtraKey: "true",
++		})
++		require.Error(t, err)
++
++		_, err = normalizeOpenAIAutoResetCreditExtra(PlatformOpenAI, AccountTypeAPIKey, false, map[string]any{
++			OpenAIAutoResetCredit5hDisabledExtraKey: true,
++		})
++		require.Error(t, err)
++
++		disabledBoth, err := normalizeOpenAIAutoResetCreditExtra(PlatformOpenAI, AccountTypeOAuth, false, map[string]any{
++			OpenAIAutoResetCreditEnabledExtraKey:    false,
++			OpenAIAutoResetCredit5hDisabledExtraKey: true,
++			OpenAIAutoResetCredit7dDisabledExtraKey: true,
++		})
++		require.NoError(t, err)
++		require.Empty(t, stripOpenAIAutoResetCreditManagedExtra(disabledBoth, true))
+ 	})
+ }
+ 
+@@ -88,6 +130,74 @@ func TestShouldAutoPauseOpenAIAccountByQuota_AutoResetCreditStates(t *testing.T)
+ 		require.Equal(t, "quota_auto_reset_pending_5h", decision.reason)
+ 	})
+ 
++	t.Run("只选7d时5h满额不触发自动用卡", func(t *testing.T) {
++		extra := cloneOpenAIAutoResetExtra(baseExtra)
++		extra[OpenAIAutoResetCredit5hDisabledExtraKey] = true
++		extra["auto_pause_5h_disabled"] = true
++		extra["codex_5h_used_percent"] = 100.0
++		extra[OpenAIAutoResetCreditStateExtraKey] = OpenAIAutoResetCreditState{
++			Status: OpenAIAutoResetStatusAvailable, AvailableCount: 1, CheckedAt: now.Format(time.RFC3339),
++		}
++		account := &Account{ID: 5, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Extra: extra}
++		paused, decision := shouldAutoPauseOpenAIAccountByQuota(context.Background(), account)
++		require.False(t, paused)
++		require.Empty(t, decision.reason)
++	})
++
++	t.Run("只选7d且双窗都达普通暂停阈值时仍保留5h普通暂停", func(t *testing.T) {
++		extra := cloneOpenAIAutoResetExtra(baseExtra)
++		extra[OpenAIAutoResetCredit5hDisabledExtraKey] = true
++		extra["auto_pause_5h_threshold"] = 0.8
++		extra["auto_pause_7d_disabled"] = false
++		extra["auto_pause_7d_threshold"] = 0.8
++		extra["codex_5h_used_percent"] = 95.0
++		extra["codex_7d_used_percent"] = 85.0
++		extra["codex_7d_reset_at"] = now.Add(24 * time.Hour).Format(time.RFC3339)
++		extra[OpenAIAutoResetCreditStateExtraKey] = OpenAIAutoResetCreditState{
++			Status: OpenAIAutoResetStatusAvailable, AvailableCount: 1, CheckedAt: now.Format(time.RFC3339),
++		}
++		account := &Account{ID: 6, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Extra: extra}
++		paused, decision := shouldAutoPauseOpenAIAccountByQuota(context.Background(), account)
++		require.True(t, paused)
++		require.Equal(t, "5h", decision.window)
++		require.Empty(t, decision.reason)
++	})
++
++	t.Run("只选5h且双窗都达普通暂停阈值时仍保留7d普通暂停", func(t *testing.T) {
++		extra := cloneOpenAIAutoResetExtra(baseExtra)
++		extra[OpenAIAutoResetCredit7dDisabledExtraKey] = true
++		extra["auto_pause_5h_threshold"] = 0.8
++		extra["auto_pause_7d_disabled"] = false
++		extra["auto_pause_7d_threshold"] = 0.8
++		extra["codex_5h_used_percent"] = 85.0
++		extra["codex_7d_used_percent"] = 95.0
++		extra["codex_7d_reset_at"] = now.Add(24 * time.Hour).Format(time.RFC3339)
++		extra[OpenAIAutoResetCreditStateExtraKey] = OpenAIAutoResetCreditState{
++			Status: OpenAIAutoResetStatusAvailable, AvailableCount: 1, CheckedAt: now.Format(time.RFC3339),
++		}
++		account := &Account{ID: 7, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Extra: extra}
++		paused, decision := shouldAutoPauseOpenAIAccountByQuota(context.Background(), account)
++		require.True(t, paused)
++		require.Equal(t, "7d", decision.window)
++		require.Empty(t, decision.reason)
++	})
++
++	t.Run("只选7d且5h与7d均满额时按7d触发自动用卡", func(t *testing.T) {
++		extra := cloneOpenAIAutoResetExtra(baseExtra)
++		extra[OpenAIAutoResetCredit5hDisabledExtraKey] = true
++		extra["auto_pause_5h_threshold"] = 0.8
++		extra["auto_pause_7d_disabled"] = false
++		extra["auto_pause_7d_threshold"] = 0.8
++		extra["codex_5h_used_percent"] = 100.0
++		extra["codex_7d_used_percent"] = 100.0
++		extra["codex_7d_reset_at"] = now.Add(24 * time.Hour).Format(time.RFC3339)
++		account := &Account{ID: 8, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Extra: extra}
++		paused, decision := shouldAutoPauseOpenAIAccountByQuota(context.Background(), account)
++		require.True(t, paused)
++		require.Equal(t, "7d", decision.window)
++		require.Equal(t, "quota_auto_reset_pending_7d", decision.reason)
++	})
++
+ 	t.Run("自然窗口重置后清除动态阻塞", func(t *testing.T) {
+ 		extra := cloneOpenAIAutoResetExtra(baseExtra)
+ 		extra["codex_5h_used_percent"] = 100.0
+@@ -182,6 +292,22 @@ func TestOpenAIQuotaAutoResetService_AssessesIndependentWindows(t *testing.T) {
+ 			require.Equal(t, test.wantWindow, assessment.triggerWindow)
+ 		})
+ 	}
++
++	config.Disabled5h = true
++	assessment := service.buildAssessment(account, config, 1.0, 0.5)
++	require.False(t, assessment.resetReached)
++	assessment = service.buildAssessment(account, config, 1.0, 0.9)
++	require.True(t, assessment.resetReached)
++	require.Equal(t, "7d", assessment.triggerWindow)
++
++	pauseAccount := &Account{Extra: map[string]any{
++		"auto_pause_5h_threshold": 0.8,
++		"auto_pause_7d_threshold": 0.8,
++	}}
++	pauseAssessment := service.buildAssessment(pauseAccount, config, 0.9, 0.2)
++	require.False(t, pauseAssessment.resetReached)
++	require.False(t, pauseAssessment.pauseReached)
++	require.Empty(t, pauseAssessment.triggerWindow)
+ }
+ 
+ type autoResetTestAccountRepo struct {
+@@ -198,6 +324,19 @@ func (r *autoResetTestAccountRepo) GetByID(_ context.Context, id int64) (*Accoun
+ 	return &copy, nil
+ }
+ 
++func (r *autoResetTestAccountRepo) Update(_ context.Context, account *Account) error {
++	r.mu.Lock()
++	defer r.mu.Unlock()
++	copied := *account
++	copied.Extra = cloneOpenAIAutoResetExtra(account.Extra)
++	r.account = &copied
++	return nil
++}
++
++func (r *autoResetTestAccountRepo) ListShadowsByParent(_ context.Context, _ int64) ([]*Account, error) {
++	return nil, nil
++}
++
+ func (r *autoResetTestAccountRepo) UpdateExtra(_ context.Context, id int64, updates map[string]any) error {
+ 	r.mu.Lock()
+ 	defer r.mu.Unlock()
+@@ -221,10 +360,14 @@ type autoResetTestQuota struct {
+ 	failFirst    bool
+ 	queryCalls   atomic.Int32
+ 	queryErr     error
++	onQueryUsage func()
+ }
+ 
+ func (q *autoResetTestQuota) QueryUsage(context.Context, int64) (*OpenAIQuotaUsage, error) {
+ 	q.queryCalls.Add(1)
++	if q.onQueryUsage != nil {
++		q.onQueryUsage()
++	}
+ 	if q.queryErr != nil {
+ 		return nil, q.queryErr
+ 	}
+@@ -475,3 +618,432 @@ func TestOpenAIQuotaAutoResetService_QueryFailureBacksOffBeforeRetry(t *testing.
+ 	require.Equal(t, int32(2), quota.queryCalls.Load(), "重试间隔过后应恢复查询")
+ 	require.Equal(t, OpenAIAutoResetStatusNoCredit, repo.stateForTest().Status)
+ }
++
++func TestOpenAIQuotaAutoResetService_CancelsRedeemWhenTriggerWindowDisabledMidFlight(t *testing.T) {
++	newFixture := func() (*OpenAIQuotaAutoResetService, *autoResetTestAccountRepo, *autoResetTestQuota) {
++		now := time.Now().UTC()
++		expiresAt := now.Add(48 * time.Hour).Format(time.RFC3339)
++		account := &Account{
++			ID: 502, Platform: PlatformOpenAI, Type: AccountTypeOAuth,
++			Status: StatusActive, Schedulable: true,
++			Extra: map[string]any{
++				OpenAIAutoResetCreditEnabledExtraKey:     true,
++				OpenAIAutoResetCredit5hThresholdExtraKey: 1.0,
++				OpenAIAutoResetCredit7dThresholdExtraKey: 1.0,
++				"codex_5h_used_percent":                  100.0,
++				"codex_7d_used_percent":                  20.0,
++				"codex_usage_updated_at":                 now.Format(time.RFC3339),
++				"codex_5h_reset_at":                      now.Add(time.Hour).Format(time.RFC3339),
++				"codex_7d_reset_at":                      now.Add(48 * time.Hour).Format(time.RFC3339),
++			},
++		}
++		repo := &autoResetTestAccountRepo{account: account}
++		quota := &autoResetTestQuota{usage: &OpenAIQuotaUsage{
++			FetchedAt: now.Unix(),
++			RateLimit: &OpenAIRateLimit{
++				PrimaryWindow:   &OpenAIRateLimitWindow{UsedPercent: 100, LimitWindowSeconds: 5 * 60 * 60, ResetAfterSeconds: 3600, ResetAt: now.Add(time.Hour).Unix()},
++				SecondaryWindow: &OpenAIRateLimitWindow{UsedPercent: 20, LimitWindowSeconds: 7 * 24 * 60 * 60, ResetAfterSeconds: 48 * 3600, ResetAt: now.Add(48 * time.Hour).Unix()},
++			},
++			RateLimitResetCredits: &OpenAIRateLimitResetCredits{
++				AvailableCount: 1,
++				Credits:        []OpenAIRateLimitResetCreditDetail{{ExpiresAt: expiresAt}},
++			},
++			autoResetCandidates: []openAIAutoResetCreditCandidate{{ID: "credit-1", ExpiresAt: expiresAt}},
++		}}
++		idempotencyConfig := DefaultIdempotencyConfig()
++		idempotencyConfig.ObserveOnly = false
++		service := NewOpenAIQuotaAutoResetService(repo, quota, autoResetTestRecoverer{},
++			NewIdempotencyCoordinator(newInMemoryIdempotencyRepo(), idempotencyConfig), nil, nil, nil)
++		return service, repo, quota
++	}
++
++	t.Run("查询期间关闭5h时取消兑换且不残留Attempt指纹", func(t *testing.T) {
++		service, repo, quota := newFixture()
++		quota.onQueryUsage = func() {
++			repo.setExtraForTest(OpenAIAutoResetCredit5hDisabledExtraKey, true)
++		}
++		require.NoError(t, service.evaluateAccount(context.Background(), 502))
++		require.Zero(t, quota.resetCalls.Load())
++		state := repo.stateForTest()
++		require.NotNil(t, state)
++		require.Equal(t, OpenAIAutoResetStatusAvailable, state.Status)
++		require.Equal(t, 1, state.AvailableCount)
++		require.Empty(t, state.TriggerWindow)
++		require.Empty(t, state.AttemptCreditHash)
++		require.Empty(t, state.AttemptCycleHash)
++	})
++
++	t.Run("查询期间另一实例已成功兑换且管理员关闭5h时不得覆写成功态", func(t *testing.T) {
++		service, repo, quota := newFixture()
++		quota.onQueryUsage = func() {
++			repo.setExtraForTest(OpenAIAutoResetCredit5hDisabledExtraKey, true)
++			repo.setExtraForTest(OpenAIAutoResetCreditStateExtraKey, &OpenAIAutoResetCreditState{
++				Status:            OpenAIAutoResetStatusSuccess,
++				TriggerWindow:     "5h",
++				AvailableCount:    0,
++				CheckedAt:         time.Now().UTC().Format(time.RFC3339),
++				AttemptCycleHash:  "cycle-a",
++				AttemptCreditHash: "credit-a",
++			})
++		}
++		require.NoError(t, service.evaluateAccount(context.Background(), 502))
++		require.Zero(t, quota.resetCalls.Load())
++		state := repo.stateForTest()
++		require.Equal(t, OpenAIAutoResetStatusSuccess, state.Status)
++		require.Zero(t, state.AvailableCount)
++		require.Equal(t, "credit-a", state.AttemptCreditHash)
++	})
++
++	t.Run("查询期间另一实例进入resetting且管理员关闭5h时不得抹除原卡指纹", func(t *testing.T) {
++		service, repo, quota := newFixture()
++		quota.onQueryUsage = func() {
++			repo.setExtraForTest(OpenAIAutoResetCredit5hDisabledExtraKey, true)
++			repo.setExtraForTest(OpenAIAutoResetCreditStateExtraKey, &OpenAIAutoResetCreditState{
++				Status:            OpenAIAutoResetStatusResetting,
++				TriggerWindow:     "5h",
++				AvailableCount:    2,
++				CheckedAt:         time.Now().UTC().Format(time.RFC3339),
++				AttemptCycleHash:  "cycle-a",
++				AttemptCreditHash: "credit-a",
++			})
++		}
++		require.NoError(t, service.evaluateAccount(context.Background(), 502))
++		require.Zero(t, quota.resetCalls.Load())
++		state := repo.stateForTest()
++		require.Equal(t, OpenAIAutoResetStatusResetting, state.Status)
++		require.Equal(t, "credit-a", state.AttemptCreditHash)
++	})
++
++	t.Run("查询期间关闭总开关时取消兑换并收尾状态不滞留checking", func(t *testing.T) {
++		service, repo, quota := newFixture()
++		quota.onQueryUsage = func() {
++			repo.setExtraForTest(OpenAIAutoResetCreditEnabledExtraKey, false)
++		}
++		require.NoError(t, service.evaluateAccount(context.Background(), 502))
++		require.Zero(t, quota.resetCalls.Load())
++		state := repo.stateForTest()
++		require.NotNil(t, state)
++		require.Equal(t, OpenAIAutoResetStatusAvailable, state.Status)
++		require.Equal(t, 1, state.AvailableCount)
++		require.Empty(t, state.TriggerWindow)
++		require.Empty(t, state.AttemptCreditHash)
++	})
++
++	t.Run("查询期间关闭调度时取消兑换并收尾状态不滞留checking", func(t *testing.T) {
++		service, repo, quota := newFixture()
++		quota.onQueryUsage = func() {
++			repo.mu.Lock()
++			repo.account.Schedulable = false
++			repo.mu.Unlock()
++		}
++		require.NoError(t, service.evaluateAccount(context.Background(), 502))
++		require.Zero(t, quota.resetCalls.Load())
++		state := repo.stateForTest()
++		require.NotNil(t, state)
++		require.Equal(t, OpenAIAutoResetStatusAvailable, state.Status)
++		require.Empty(t, state.TriggerWindow)
++		require.Empty(t, state.AttemptCreditHash)
++	})
++
++	t.Run("无可用卡写入no_credit时仍保留已有Attempt指纹", func(t *testing.T) {
++		service, repo, quota := newFixture()
++		repo.setExtraForTest(OpenAIAutoResetCreditStateExtraKey, &OpenAIAutoResetCreditState{
++			Status:            OpenAIAutoResetStatusFailed,
++			TriggerWindow:     "5h",
++			AvailableCount:    1,
++			CheckedAt:         time.Now().UTC().Add(-2 * time.Minute).Format(time.RFC3339),
++			LastResultAt:      time.Now().UTC().Add(-2 * time.Minute).Format(time.RFC3339),
++			ErrorCode:         "OPENAI_AUTO_RESET_FAILED",
++			AttemptCycleHash:  "cycle-prev",
++			AttemptCreditHash: "credit-prev",
++		})
++		quota.usage.RateLimitResetCredits.AvailableCount = 0
++		quota.usage.RateLimitResetCredits.Credits = nil
++		quota.usage.autoResetCandidates = nil
++		require.NoError(t, service.evaluateAccount(context.Background(), 502))
++		require.Zero(t, quota.resetCalls.Load())
++		state := repo.stateForTest()
++		require.Equal(t, OpenAIAutoResetStatusNoCredit, state.Status)
++		require.Equal(t, "cycle-prev", state.AttemptCycleHash)
++		require.Equal(t, "credit-prev", state.AttemptCreditHash)
++	})
++
++	t.Run("查询期间账号切离OAuth后不回写自动用卡运行态", func(t *testing.T) {
++		service, repo, quota := newFixture()
++		quota.onQueryUsage = func() {
++			repo.mu.Lock()
++			repo.account.Type = AccountTypeAPIKey
++			stripOpenAIAutoResetCreditManagedExtra(repo.account.Extra, true)
++			repo.mu.Unlock()
++		}
++		require.NoError(t, service.evaluateAccount(context.Background(), 502))
++		require.Zero(t, quota.resetCalls.Load())
++		require.Nil(t, repo.stateForTest())
++	})
++
++	t.Run("选卡失败遇到并发resetting时不覆写状态与原卡指纹", func(t *testing.T) {
++		service, repo, quota := newFixture()
++		cycleHash := shortOpenAIAutoResetHash(openAIAutoResetCycleSeed(quota.usage))
++		credit1Hash := shortOpenAIAutoResetHash("credit-other")
++		quota.onQueryUsage = func() {
++			repo.setExtraForTest(OpenAIAutoResetCreditStateExtraKey, &OpenAIAutoResetCreditState{
++				Status:            OpenAIAutoResetStatusResetting,
++				TriggerWindow:     "5h",
++				AvailableCount:    1,
++				CheckedAt:         time.Now().UTC().Format(time.RFC3339),
++				AttemptCycleHash:  cycleHash,
++				AttemptCreditHash: credit1Hash,
++			})
++		}
++		require.NoError(t, service.evaluateAccount(context.Background(), 502))
++		require.Zero(t, quota.resetCalls.Load())
++		state := repo.stateForTest()
++		require.Equal(t, OpenAIAutoResetStatusResetting, state.Status)
++		require.Equal(t, credit1Hash, state.AttemptCreditHash)
++	})
++
++	t.Run("选卡失败遇到并发failed原卡指纹时不擦除指纹并继续拒绝切卡", func(t *testing.T) {
++		service, repo, quota := newFixture()
++		cycleHash := shortOpenAIAutoResetHash(openAIAutoResetCycleSeed(quota.usage))
++		credit1Hash := shortOpenAIAutoResetHash("credit-other")
++		quota.onQueryUsage = func() {
++			repo.setExtraForTest(OpenAIAutoResetCreditStateExtraKey, &OpenAIAutoResetCreditState{
++				Status:            OpenAIAutoResetStatusFailed,
++				TriggerWindow:     "5h",
++				AvailableCount:    1,
++				CheckedAt:         time.Now().UTC().Format(time.RFC3339),
++				LastResultAt:      time.Now().UTC().Format(time.RFC3339),
++				ErrorCode:         "OPENAI_AUTO_RESET_FAILED",
++				AttemptCycleHash:  cycleHash,
++				AttemptCreditHash: credit1Hash,
++			})
++		}
++		require.Error(t, service.evaluateAccount(context.Background(), 502))
++		state := repo.stateForTest()
++		require.Equal(t, OpenAIAutoResetStatusFailed, state.Status)
++		require.Equal(t, cycleHash, state.AttemptCycleHash)
++		require.Equal(t, credit1Hash, state.AttemptCreditHash)
++
++		// 下一轮评估不得因指纹丢失而切到另一张卡 credit-1。
++		quota.onQueryUsage = nil
++		require.Error(t, service.evaluateAccount(context.Background(), 502))
++		require.Zero(t, quota.resetCalls.Load())
++	})
++
++	t.Run("新周期瞬态详情缺失不污染AttemptCycleHash恢复后正常换卡", func(t *testing.T) {
++		service, repo, quota := newFixture()
++		oldCycleHash := shortOpenAIAutoResetHash("5h:1|7d:1")
++		oldCreditHash := shortOpenAIAutoResetHash("credit-old")
++		repo.setExtraForTest(OpenAIAutoResetCreditStateExtraKey, &OpenAIAutoResetCreditState{
++			Status:            OpenAIAutoResetStatusSuccess,
++			TriggerWindow:     "5h",
++			AvailableCount:    1,
++			CheckedAt:         time.Now().UTC().Format(time.RFC3339),
++			AttemptCycleHash:  oldCycleHash,
++			AttemptCreditHash: oldCreditHash,
++		})
++		savedCandidates := quota.usage.autoResetCandidates
++		quota.usage.autoResetCandidates = nil
++
++		require.Error(t, service.evaluateAccount(context.Background(), 502))
++		state := repo.stateForTest()
++		require.Equal(t, OpenAIAutoResetStatusFailed, state.Status)
++		require.Equal(t, oldCycleHash, state.AttemptCycleHash, "不得将旧卡指纹绑定到新周期哈希")
++		require.Equal(t, oldCreditHash, state.AttemptCreditHash)
++
++		quota.usage.autoResetCandidates = savedCandidates
++		require.NoError(t, service.evaluateAccount(context.Background(), 502))
++		require.Equal(t, int32(1), quota.resetCalls.Load())
++		require.Equal(t, OpenAIAutoResetStatusSuccess, repo.stateForTest().Status)
++	})
++}
++
++func TestOpenAIQuotaAutoResetService_DisablingFailedWindowDoesNotMarkFreshNoCredit(t *testing.T) {
++	now := time.Now().UTC()
++	expiresAt := now.Add(48 * time.Hour).Format(time.RFC3339)
++	account := &Account{
++		ID: 503, Platform: PlatformOpenAI, Type: AccountTypeOAuth,
++		Status: StatusActive, Schedulable: true,
++		Extra: map[string]any{
++			OpenAIAutoResetCreditEnabledExtraKey:     true,
++			OpenAIAutoResetCredit5hDisabledExtraKey:  true,
++			OpenAIAutoResetCredit5hThresholdExtraKey: 1.0,
++			OpenAIAutoResetCredit7dThresholdExtraKey: 1.0,
++			"codex_5h_used_percent":                  100.0,
++			"codex_7d_used_percent":                  95.0,
++			"codex_usage_updated_at":                 now.Format(time.RFC3339),
++			"codex_5h_reset_at":                      now.Add(time.Hour).Format(time.RFC3339),
++			"codex_7d_reset_at":                      now.Add(48 * time.Hour).Format(time.RFC3339),
++			OpenAIAutoResetCreditStateExtraKey: &OpenAIAutoResetCreditState{
++				Status:         OpenAIAutoResetStatusFailed,
++				TriggerWindow:  "5h",
++				AvailableCount: 0,
++				CheckedAt:      now.Add(-2 * time.Minute).Format(time.RFC3339),
++				LastResultAt:   now.Add(-2 * time.Minute).Format(time.RFC3339),
++				ErrorCode:      "RESET_CREDIT_QUERY_FAILED",
++			},
++		},
++	}
++	repo := &autoResetTestAccountRepo{account: account}
++	quota := &autoResetTestQuota{usage: &OpenAIQuotaUsage{
++		FetchedAt: now.Unix(),
++		RateLimit: &OpenAIRateLimit{
++			PrimaryWindow:   &OpenAIRateLimitWindow{UsedPercent: 100, LimitWindowSeconds: 5 * 60 * 60, ResetAfterSeconds: 3600, ResetAt: now.Add(time.Hour).Unix()},
++			SecondaryWindow: &OpenAIRateLimitWindow{UsedPercent: 100, LimitWindowSeconds: 7 * 24 * 60 * 60, ResetAfterSeconds: 48 * 3600, ResetAt: now.Add(48 * time.Hour).Unix()},
++		},
++		RateLimitResetCredits: &OpenAIRateLimitResetCredits{
++			AvailableCount: 1,
++			Credits:        []OpenAIRateLimitResetCreditDetail{{ExpiresAt: expiresAt}},
++		},
++		autoResetCandidates: []openAIAutoResetCreditCandidate{{ID: "credit-7d", ExpiresAt: expiresAt}},
++	}}
++	idempotencyConfig := DefaultIdempotencyConfig()
++	idempotencyConfig.ObserveOnly = false
++	service := NewOpenAIQuotaAutoResetService(repo, quota, autoResetTestRecoverer{},
++		NewIdempotencyCoordinator(newInMemoryIdempotencyRepo(), idempotencyConfig), nil, nil, nil)
++
++	// 5h 已关闭、7d 未满：不应将未确认无卡的 failed 伪造成新鲜 no_credit。
++	require.NoError(t, service.evaluateAccount(context.Background(), 503))
++	require.Zero(t, quota.queryCalls.Load())
++	require.Equal(t, OpenAIAutoResetStatusFailed, repo.stateForTest().Status)
++
++	// 7d 达到 100% 后必须立即查询并兑换重置卡（消费前查询 1 次 + 消费后刷新 1 次）。
++	repo.setExtraForTest("codex_7d_used_percent", 100.0)
++	repo.setExtraForTest("codex_usage_updated_at", now.Format(time.RFC3339))
++	require.NoError(t, service.evaluateAccount(context.Background(), 503))
++	require.Equal(t, int32(2), quota.queryCalls.Load())
++	require.Equal(t, int32(1), quota.resetCalls.Load())
++	require.Equal(t, OpenAIAutoResetStatusSuccess, repo.stateForTest().Status)
++	require.Equal(t, "7d", repo.stateForTest().TriggerWindow)
++}
++
++func TestOpenAIQuotaAutoResetService_Only7dEndToEnd(t *testing.T) {
++	now := time.Now().UTC()
++	expiresAt := now.Add(48 * time.Hour).Format(time.RFC3339)
++	account := &Account{
++		ID: 504, Platform: PlatformOpenAI, Type: AccountTypeOAuth,
++		Status: StatusActive, Schedulable: true,
++		Extra: map[string]any{
++			OpenAIAutoResetCreditEnabledExtraKey:     true,
++			OpenAIAutoResetCredit5hDisabledExtraKey:  true,
++			OpenAIAutoResetCredit5hThresholdExtraKey: 1.0,
++			OpenAIAutoResetCredit7dThresholdExtraKey: 1.0,
++			"codex_5h_used_percent":                  100.0,
++			"codex_7d_used_percent":                  50.0,
++			"codex_usage_updated_at":                 now.Add(-time.Hour).Format(time.RFC3339),
++			"codex_5h_reset_at":                      now.Add(time.Hour).Format(time.RFC3339),
++			"codex_7d_reset_at":                      now.Add(48 * time.Hour).Format(time.RFC3339),
++		},
++	}
++	repo := &autoResetTestAccountRepo{account: account}
++	quota := &autoResetTestQuota{usage: &OpenAIQuotaUsage{
++		FetchedAt: now.Unix(),
++		RateLimit: &OpenAIRateLimit{
++			PrimaryWindow:   &OpenAIRateLimitWindow{UsedPercent: 100, LimitWindowSeconds: 5 * 60 * 60, ResetAfterSeconds: 3600, ResetAt: now.Add(time.Hour).Unix()},
++			SecondaryWindow: &OpenAIRateLimitWindow{UsedPercent: 50, LimitWindowSeconds: 7 * 24 * 60 * 60, ResetAfterSeconds: 48 * 3600, ResetAt: now.Add(48 * time.Hour).Unix()},
++		},
++		RateLimitResetCredits: &OpenAIRateLimitResetCredits{
++			AvailableCount: 1,
++			Credits:        []OpenAIRateLimitResetCreditDetail{{ExpiresAt: expiresAt}},
++		},
++		autoResetCandidates: []openAIAutoResetCreditCandidate{{ID: "credit-only-7d", ExpiresAt: expiresAt}},
++	}}
++	idempotencyConfig := DefaultIdempotencyConfig()
++	idempotencyConfig.ObserveOnly = false
++	service := NewOpenAIQuotaAutoResetService(repo, quota, autoResetTestRecoverer{},
++		NewIdempotencyCoordinator(newInMemoryIdempotencyRepo(), idempotencyConfig), nil, nil, nil)
++
++	require.NoError(t, service.evaluateAccount(context.Background(), 504))
++	require.Zero(t, quota.resetCalls.Load(), "仅选 7d 时 5h 满额不得用卡")
++	require.Equal(t, OpenAIAutoResetStatusAvailable, repo.stateForTest().Status)
++
++	quota.usage.RateLimit.SecondaryWindow.UsedPercent = 100
++	repo.setExtraForTest("codex_7d_used_percent", 100.0)
++	require.NoError(t, service.evaluateAccount(context.Background(), 504))
++	require.Equal(t, int32(1), quota.resetCalls.Load(), "7d 满额后即使 5h 已满也应兑换一张卡")
++	require.Equal(t, OpenAIAutoResetStatusSuccess, repo.stateForTest().Status)
++	require.Equal(t, "7d", repo.stateForTest().TriggerWindow)
++}
++
++func TestOpenAIQuotaAutoResetService_Only5hEndToEnd(t *testing.T) {
++	now := time.Now().UTC()
++	expiresAt := now.Add(48 * time.Hour).Format(time.RFC3339)
++	account := &Account{
++		ID: 505, Platform: PlatformOpenAI, Type: AccountTypeOAuth,
++		Status: StatusActive, Schedulable: true,
++		Extra: map[string]any{
++			OpenAIAutoResetCreditEnabledExtraKey:     true,
++			OpenAIAutoResetCredit7dDisabledExtraKey:  true,
++			OpenAIAutoResetCredit5hThresholdExtraKey: 1.0,
++			OpenAIAutoResetCredit7dThresholdExtraKey: 1.0,
++			"codex_5h_used_percent":                  50.0,
++			"codex_7d_used_percent":                  100.0,
++			"codex_usage_updated_at":                 now.Add(-time.Hour).Format(time.RFC3339),
++			"codex_5h_reset_at":                      now.Add(time.Hour).Format(time.RFC3339),
++			"codex_7d_reset_at":                      now.Add(48 * time.Hour).Format(time.RFC3339),
++		},
++	}
++	repo := &autoResetTestAccountRepo{account: account}
++	quota := &autoResetTestQuota{usage: &OpenAIQuotaUsage{
++		FetchedAt: now.Unix(),
++		RateLimit: &OpenAIRateLimit{
++			PrimaryWindow:   &OpenAIRateLimitWindow{UsedPercent: 50, LimitWindowSeconds: 5 * 60 * 60, ResetAfterSeconds: 3600, ResetAt: now.Add(time.Hour).Unix()},
++			SecondaryWindow: &OpenAIRateLimitWindow{UsedPercent: 100, LimitWindowSeconds: 7 * 24 * 60 * 60, ResetAfterSeconds: 48 * 3600, ResetAt: now.Add(48 * time.Hour).Unix()},
++		},
++		RateLimitResetCredits: &OpenAIRateLimitResetCredits{
++			AvailableCount: 1,
++			Credits:        []OpenAIRateLimitResetCreditDetail{{ExpiresAt: expiresAt}},
++		},
++		autoResetCandidates: []openAIAutoResetCreditCandidate{{ID: "credit-only-5h", ExpiresAt: expiresAt}},
++	}}
++	idempotencyConfig := DefaultIdempotencyConfig()
++	idempotencyConfig.ObserveOnly = false
++	service := NewOpenAIQuotaAutoResetService(repo, quota, autoResetTestRecoverer{},
++		NewIdempotencyCoordinator(newInMemoryIdempotencyRepo(), idempotencyConfig), nil, nil, nil)
++
++	require.NoError(t, service.evaluateAccount(context.Background(), 505))
++	require.Zero(t, quota.resetCalls.Load(), "仅选 5h 时 7d 满额不得用卡")
++	require.Equal(t, OpenAIAutoResetStatusAvailable, repo.stateForTest().Status)
++
++	quota.usage.RateLimit.PrimaryWindow.UsedPercent = 100
++	repo.setExtraForTest("codex_5h_used_percent", 100.0)
++	require.NoError(t, service.evaluateAccount(context.Background(), 505))
++	require.Equal(t, int32(1), quota.resetCalls.Load(), "5h 满额后即使 7d 已满也应兑换一张卡")
++	require.Equal(t, OpenAIAutoResetStatusSuccess, repo.stateForTest().Status)
++	require.Equal(t, "5h", repo.stateForTest().TriggerWindow)
++}
++
++func TestAdminUpdateAccount_StripsAutoResetCreditKeysWhenTypeChangesOffOAuth(t *testing.T) {
++	account := &Account{
++		ID: 506, Name: "openai-oauth", Platform: PlatformOpenAI, Type: AccountTypeOAuth,
++		Status: StatusActive, Schedulable: true,
++		Extra: map[string]any{
++			OpenAIAutoResetCreditEnabledExtraKey:     true,
++			OpenAIAutoResetCredit5hDisabledExtraKey:  true,
++			OpenAIAutoResetCredit7dDisabledExtraKey:  false,
++			OpenAIAutoResetCredit5hThresholdExtraKey: 0.9,
++			OpenAIAutoResetCredit7dThresholdExtraKey: 1.0,
++			OpenAIAutoResetCreditStateExtraKey:       map[string]any{"status": OpenAIAutoResetStatusAvailable},
++			"custom_keep":                            "ok",
++		},
++	}
++	repo := &autoResetTestAccountRepo{account: account}
++	adminSvc := &adminServiceImpl{accountRepo: repo}
++
++	updated, err := adminSvc.UpdateAccount(context.Background(), 506, &UpdateAccountInput{
++		Type: AccountTypeAPIKey,
++	})
++	require.NoError(t, err)
++	require.Equal(t, AccountTypeAPIKey, updated.Type)
++	require.Equal(t, "ok", updated.Extra["custom_keep"])
++	for _, key := range []string{
++		OpenAIAutoResetCreditEnabledExtraKey,
++		OpenAIAutoResetCredit5hDisabledExtraKey,
++		OpenAIAutoResetCredit7dDisabledExtraKey,
++		OpenAIAutoResetCredit5hThresholdExtraKey,
++		OpenAIAutoResetCredit7dThresholdExtraKey,
++		OpenAIAutoResetCreditStateExtraKey,
++	} {
++		require.NotContains(t, updated.Extra, key)
++	}
++}
+diff --git a/frontend/src/components/account/EditAccountModal.vue b/frontend/src/components/account/EditAccountModal.vue
+index 513bc27f2..61a586332 100644
+--- a/frontend/src/components/account/EditAccountModal.vue
++++ b/frontend/src/components/account/EditAccountModal.vue
+@@ -2925,6 +2925,16 @@
+         </div>
+         <div class="grid gap-4 sm:grid-cols-2">
+           <div>
++            <label class="mb-2 flex items-center gap-2 text-sm text-gray-700 dark:text-gray-300">
++              <input
++                v-model="autoResetCredit5hSelected"
++                type="checkbox"
++                class="h-4 w-4 rounded border-gray-300 text-primary-600 focus:ring-primary-500 dark:border-dark-500"
++                :disabled="!autoResetCreditEnabled"
++                data-testid="auto-reset-credit-5h-condition"
++              />
++              {{ t('admin.accounts.autoResetCredit.condition5h') }}
++            </label>
+             <label class="input-label">{{ t('admin.accounts.autoResetCredit.threshold5h') }}</label>
+             <input
+               v-model.number="autoResetCredit5hThreshold"
+@@ -2933,11 +2943,21 @@
+               max="100"
+               step="0.1"
+               class="input"
+-              :disabled="!autoResetCreditEnabled"
++              :disabled="!autoResetCreditEnabled || !autoResetCredit5hSelected"
+               data-testid="auto-reset-credit-5h-threshold"
+             />
+           </div>
+           <div>
++            <label class="mb-2 flex items-center gap-2 text-sm text-gray-700 dark:text-gray-300">
++              <input
++                v-model="autoResetCredit7dSelected"
++                type="checkbox"
++                class="h-4 w-4 rounded border-gray-300 text-primary-600 focus:ring-primary-500 dark:border-dark-500"
++                :disabled="!autoResetCreditEnabled"
++                data-testid="auto-reset-credit-7d-condition"
++              />
++              {{ t('admin.accounts.autoResetCredit.condition7d') }}
++            </label>
+             <label class="input-label">{{ t('admin.accounts.autoResetCredit.threshold7d') }}</label>
+             <input
+               v-model.number="autoResetCredit7dThreshold"
+@@ -2946,7 +2966,7 @@
+               max="100"
+               step="0.1"
+               class="input"
+-              :disabled="!autoResetCreditEnabled"
++              :disabled="!autoResetCreditEnabled || !autoResetCredit7dSelected"
+               data-testid="auto-reset-credit-7d-threshold"
+             />
+           </div>
+@@ -4174,8 +4194,11 @@ const autoPause7dThreshold = ref<number | null>(null)
+ const autoPause5hDisabled = ref(false)
+ const autoPause7dDisabled = ref(false)
+ const autoResetCreditEnabled = ref(false)
++const autoResetCredit5hSelected = ref(true)
++const autoResetCredit7dSelected = ref(true)
+ const autoResetCredit5hThreshold = ref(100)
+ const autoResetCredit7dThreshold = ref(100)
++const isValidAutoResetThreshold = (value: number) => Number.isFinite(value) && value >= 0.1 && value <= 100
+ const upstreamGroupSyncEnabled = ref(false)
+ function setUpstreamGroupSync(enabled: boolean) {
+   upstreamGroupSyncEnabled.value = enabled
+@@ -4760,6 +4783,8 @@ const syncFormFromAccount = (newAccount: Account | null) => {
+ 	autoPause5hDisabled.value = extra?.auto_pause_5h_disabled === true
+ 	autoPause7dDisabled.value = extra?.auto_pause_7d_disabled === true
+ 	autoResetCreditEnabled.value = extra?.auto_reset_credit_enabled === true
++	autoResetCredit5hSelected.value = extra?.auto_reset_credit_5h_disabled !== true
++	autoResetCredit7dSelected.value = extra?.auto_reset_credit_7d_disabled !== true
+ 	autoResetCredit5hThreshold.value =
+ 		typeof extra?.auto_reset_credit_5h_threshold === 'number' ? extra.auto_reset_credit_5h_threshold * 100 : 100
+ 	autoResetCredit7dThreshold.value =
+@@ -5793,13 +5818,24 @@ const handleSubmit = async () => {
+     appStore.showError(t('admin.accounts.pleaseSelectStatus'))
+     return
+   }
+-	if (autoResetCreditEnabled.value) {
+-		const thresholds = [autoResetCredit5hThreshold.value, autoResetCredit7dThreshold.value]
+-		if (thresholds.some((value) => !Number.isFinite(value) || value < 0.1 || value > 100)) {
+-			appStore.showError(t('admin.accounts.autoResetCredit.thresholdInvalid'))
+-			return
+-		}
+-	}
++  if (
++    props.account.platform === 'openai' &&
++    props.account.type === 'oauth' &&
++    !isSparkShadow.value &&
++    autoResetCreditEnabled.value
++  ) {
++    if (!autoResetCredit5hSelected.value && !autoResetCredit7dSelected.value) {
++      appStore.showError(t('admin.accounts.autoResetCredit.conditionRequired'))
++      return
++    }
++    if (
++      (autoResetCredit5hSelected.value && !isValidAutoResetThreshold(autoResetCredit5hThreshold.value)) ||
++      (autoResetCredit7dSelected.value && !isValidAutoResetThreshold(autoResetCredit7dThreshold.value))
++    ) {
++      appStore.showError(t('admin.accounts.autoResetCredit.thresholdInvalid'))
++      return
++    }
++  }
+ 
+   const ollamaMonthlyCreditUsd = isOllamaCreditsAccount.value
+     ? parseOllamaMonthlyCreditUsd(editOllamaMonthlyCreditUsd.value)
+@@ -6451,8 +6487,23 @@ const handleSubmit = async () => {
+ 		}
+ 		if (props.account.type === 'oauth' && !isSparkShadow.value) {
+ 			newExtra.auto_reset_credit_enabled = autoResetCreditEnabled.value
+-			newExtra.auto_reset_credit_5h_threshold = autoResetCredit5hThreshold.value / 100
+-			newExtra.auto_reset_credit_7d_threshold = autoResetCredit7dThreshold.value / 100
++			newExtra.auto_reset_credit_5h_disabled = !autoResetCredit5hSelected.value
++			newExtra.auto_reset_credit_7d_disabled = !autoResetCredit7dSelected.value
++			const assignAutoResetThreshold = (
++				key: 'auto_reset_credit_5h_threshold' | 'auto_reset_credit_7d_threshold',
++				draft: number
++			) => {
++				const saved = props.account?.extra?.[key]
++				if (isValidAutoResetThreshold(draft)) {
++					newExtra[key] = draft / 100
++				} else if (typeof saved === 'number' && isValidAutoResetThreshold(saved * 100)) {
++					newExtra[key] = saved
++				} else {
++					delete newExtra[key]
++				}
++			}
++			assignAutoResetThreshold('auto_reset_credit_5h_threshold', autoResetCredit5hThreshold.value)
++			assignAutoResetThreshold('auto_reset_credit_7d_threshold', autoResetCredit7dThreshold.value)
+ 		}
+ 		// 运行态只允许后端服务更新，账号编辑不得回写旧状态。
+ 		delete newExtra.codex_auto_reset_credit_state
+@@ -6591,6 +6642,20 @@ const handleSubmit = async () => {
+       updatePayload.extra = newExtra
+     }
+ 
++    if (
++      updatePayload.extra &&
++      typeof updatePayload.extra === 'object' &&
++      !(props.account.platform === 'openai' && props.account.type === 'oauth' && !isSparkShadow.value)
++    ) {
++      const sanitizedExtra = updatePayload.extra as Record<string, unknown>
++      delete sanitizedExtra.auto_reset_credit_enabled
++      delete sanitizedExtra.auto_reset_credit_5h_disabled
++      delete sanitizedExtra.auto_reset_credit_7d_disabled
++      delete sanitizedExtra.auto_reset_credit_5h_threshold
++      delete sanitizedExtra.auto_reset_credit_7d_threshold
++      delete sanitizedExtra.codex_auto_reset_credit_state
++    }
++
+     const canContinue = await ensureAntigravityMixedChannelConfirmed(async () => {
+       await submitUpdateAccount(accountID, updatePayload)
+     })
+diff --git a/frontend/src/components/account/__tests__/EditAccountModal.spec.ts b/frontend/src/components/account/__tests__/EditAccountModal.spec.ts
+index 25b5a6dcd..105e99790 100644
+--- a/frontend/src/components/account/__tests__/EditAccountModal.spec.ts
++++ b/frontend/src/components/account/__tests__/EditAccountModal.spec.ts
+@@ -2076,6 +2076,8 @@ describe('EditAccountModal OpenAI 自动使用重置卡', () => {
+     expect(parent.find('[data-testid="auto-reset-credit-settings"]').exists()).toBe(true)
+     expect((parent.get('[data-testid="auto-reset-credit-5h-threshold"]').element as HTMLInputElement).value).toBe('100')
+     expect((parent.get('[data-testid="auto-reset-credit-7d-threshold"]').element as HTMLInputElement).value).toBe('100')
++    expect((parent.get('[data-testid="auto-reset-credit-5h-condition"]').element as HTMLInputElement).checked).toBe(true)
++    expect((parent.get('[data-testid="auto-reset-credit-7d-condition"]').element as HTMLInputElement).checked).toBe(true)
+     expect(parent.get('[data-testid="auto-reset-credit-5h-threshold"]').attributes('disabled')).toBeDefined()
+     parent.unmount()
+ 
+@@ -2107,6 +2109,8 @@ describe('EditAccountModal OpenAI 自动使用重置卡', () => {
+     const extra = updateAccountMock.mock.calls[0]?.[1]?.extra
+     expect(extra).toMatchObject({
+       auto_reset_credit_enabled: true,
++      auto_reset_credit_5h_disabled: false,
++      auto_reset_credit_7d_disabled: false,
+       auto_reset_credit_5h_threshold: 0.755,
+       auto_reset_credit_7d_threshold: 0.92
+     })
+@@ -2114,6 +2118,34 @@ describe('EditAccountModal OpenAI 自动使用重置卡', () => {
+     wrapper.unmount()
+   })
+ 
++  it('只选择 7d 时保存触发条件并禁用 5h 阈值', async () => {
++    const account = buildOpenAIOAuthParentAccount()
++    updateAccountMock.mockResolvedValue(account)
++    const wrapper = mountModal(account)
++    await wrapper.get('[data-testid="auto-reset-credit-enabled"]').trigger('click')
++    await wrapper.get('[data-testid="auto-reset-credit-5h-condition"]').setValue(false)
++    expect(wrapper.get('[data-testid="auto-reset-credit-5h-threshold"]').attributes('disabled')).toBeDefined()
++    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
++
++    expect(updateAccountMock.mock.calls[0]?.[1]?.extra).toMatchObject({
++      auto_reset_credit_enabled: true,
++      auto_reset_credit_5h_disabled: true,
++      auto_reset_credit_7d_disabled: false,
++      auto_reset_credit_7d_threshold: 1
++    })
++    wrapper.unmount()
++  })
++
++  it('开启后不能取消所有触发条件', async () => {
++    const wrapper = mountModal(buildOpenAIOAuthParentAccount())
++    await wrapper.get('[data-testid="auto-reset-credit-enabled"]').trigger('click')
++    await wrapper.get('[data-testid="auto-reset-credit-5h-condition"]').setValue(false)
++    await wrapper.get('[data-testid="auto-reset-credit-7d-condition"]').setValue(false)
++    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
++    expect(updateAccountMock).not.toHaveBeenCalled()
++    wrapper.unmount()
++  })
++
+   it('开启后拒绝超出 0.1–100 范围的任一阈值', async () => {
+     const wrapper = mountModal(buildOpenAIOAuthParentAccount())
+     await wrapper.get('[data-testid="auto-reset-credit-enabled"]').trigger('click')
+@@ -2122,6 +2154,94 @@ describe('EditAccountModal OpenAI 自动使用重置卡', () => {
+     expect(updateAccountMock).not.toHaveBeenCalled()
+     wrapper.unmount()
+   })
++
++  it('取消勾选 5h 时忽略已禁用的 5h 无效草稿并保留原有阈值', async () => {
++    const account = buildOpenAIOAuthParentAccount()
++    account.extra = {
++      auto_reset_credit_enabled: true,
++      auto_reset_credit_5h_threshold: 0.85,
++      auto_reset_credit_7d_threshold: 0.95
++    }
++    updateAccountMock.mockResolvedValue(account)
++    const wrapper = mountModal(account)
++    await wrapper.get('[data-testid="auto-reset-credit-5h-threshold"]').setValue('0')
++    await wrapper.get('[data-testid="auto-reset-credit-5h-condition"]').setValue(false)
++    await wrapper.get('[data-testid="auto-reset-credit-7d-threshold"]').setValue('100')
++    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
++
++    expect(updateAccountMock).toHaveBeenCalledTimes(1)
++    expect(updateAccountMock.mock.calls[0]?.[1]?.extra).toMatchObject({
++      auto_reset_credit_enabled: true,
++      auto_reset_credit_5h_disabled: true,
++      auto_reset_credit_7d_disabled: false,
++      auto_reset_credit_5h_threshold: 0.85,
++      auto_reset_credit_7d_threshold: 1
++    })
++    wrapper.unmount()
++  })
++
++  it('无历史阈值时取消勾选 5h 省略无效草稿，关闭总开关允许保存且切换账号同步勾选态', async () => {
++    const account = buildOpenAIOAuthParentAccount()
++    updateAccountMock.mockResolvedValue(account)
++    const wrapper = mountModal(account)
++    await wrapper.get('[data-testid="auto-reset-credit-enabled"]').trigger('click')
++    await wrapper.get('[data-testid="auto-reset-credit-5h-threshold"]').setValue('0')
++    await wrapper.get('[data-testid="auto-reset-credit-5h-condition"]').setValue(false)
++    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
++
++    expect(updateAccountMock).toHaveBeenCalledTimes(1)
++    const firstExtra = updateAccountMock.mock.calls[0]?.[1]?.extra
++    expect(firstExtra).toMatchObject({
++      auto_reset_credit_enabled: true,
++      auto_reset_credit_5h_disabled: true,
++      auto_reset_credit_7d_disabled: false,
++      auto_reset_credit_7d_threshold: 1
++    })
++    expect(firstExtra).not.toHaveProperty('auto_reset_credit_5h_threshold')
++
++    // 关闭总开关后即使双条件都取消勾选也允许保存
++    await wrapper.get('[data-testid="auto-reset-credit-7d-condition"]').setValue(false)
++    await wrapper.get('[data-testid="auto-reset-credit-enabled"]').trigger('click')
++    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
++    expect(updateAccountMock).toHaveBeenCalledTimes(2)
++    expect(updateAccountMock.mock.calls[1]?.[1]?.extra).toMatchObject({
++      auto_reset_credit_enabled: false,
++      auto_reset_credit_5h_disabled: true,
++      auto_reset_credit_7d_disabled: true
++    })
++
++    // 切换回无 *_disabled 字段的存量账号时默认双选
++    await wrapper.setProps({ account: { ...buildOpenAIOAuthParentAccount(), id: 88, extra: {} } })
++    expect((wrapper.get('[data-testid="auto-reset-credit-5h-condition"]').element as HTMLInputElement).checked).toBe(true)
++    expect((wrapper.get('[data-testid="auto-reset-credit-7d-condition"]').element as HTMLInputElement).checked).toBe(true)
++    wrapper.unmount()
++  })
++
++  it('非 OpenAI OAuth 母账号即使残留历史自动用卡脏字段也不阻塞提交且剥离脏键', async () => {
++    for (const account of [buildAccount(), buildOpenAISparkShadowAccount()]) {
++      updateAccountMock.mockReset().mockResolvedValue(account)
++      account.extra = {
++        ...account.extra,
++        auto_reset_credit_enabled: true,
++        auto_reset_credit_5h_disabled: true,
++        auto_reset_credit_7d_disabled: true,
++        auto_reset_credit_5h_threshold: 0.8,
++        auto_reset_credit_7d_threshold: 0.9,
++        codex_auto_reset_credit_state: { status: 'available', available_count: 1 }
++      }
++      const wrapper = mountModal(account)
++      await wrapper.get('form#edit-account-form').trigger('submit.prevent')
++      expect(updateAccountMock).toHaveBeenCalledTimes(1)
++      const submittedExtra = updateAccountMock.mock.calls[0]?.[1]?.extra
++      expect(submittedExtra).not.toHaveProperty('auto_reset_credit_enabled')
++      expect(submittedExtra).not.toHaveProperty('auto_reset_credit_5h_disabled')
++      expect(submittedExtra).not.toHaveProperty('auto_reset_credit_7d_disabled')
++      expect(submittedExtra).not.toHaveProperty('auto_reset_credit_5h_threshold')
++      expect(submittedExtra).not.toHaveProperty('auto_reset_credit_7d_threshold')
++      expect(submittedExtra).not.toHaveProperty('codex_auto_reset_credit_state')
++      wrapper.unmount()
++    }
++  })
+ })
+ 
+ describe('EditAccountModal gemini explicit cache upstream switch', () => {
+diff --git a/frontend/src/i18n/locales/en/admin/accounts.ts b/frontend/src/i18n/locales/en/admin/accounts.ts
+index f0c6c8260..a9fa5cdfb 100644
+--- a/frontend/src/i18n/locales/en/admin/accounts.ts
++++ b/frontend/src/i18n/locales/en/admin/accounts.ts
+@@ -1115,9 +1115,12 @@ export default {
+       autoResetCredit: {
+ 	    title: 'Automatically use reset credits',
+ 	    hint: 'Uses the earliest-expiring available credit only when actual usage reaches a threshold. Off by default; the account remains paused if no credit is available or reset fails.',
++	    condition5h: 'Trigger on 5h',
++	    condition7d: 'Trigger on 7d',
++	    conditionRequired: 'Select at least one automatic reset condition.',
+ 	    threshold5h: '5h auto-reset threshold (%)',
+ 	    threshold7d: '7d auto-reset threshold (%)',
+-	    thresholdHint: 'Each window is evaluated independently. Enter 0.1–100; both default to 100.',
++	    thresholdHint: 'Selected windows are evaluated independently. Enter 0.1–100; both default to 100.',
+ 	    thresholdInvalid: 'Automatic reset-credit thresholds must be between 0.1% and 100%.'
+ 	  },
+       // Quota control (Anthropic OAuth/SetupToken only)
+diff --git a/frontend/src/i18n/locales/zh/admin/accounts.ts b/frontend/src/i18n/locales/zh/admin/accounts.ts
+index 9616c8bb4..9bebeae2b 100644
+--- a/frontend/src/i18n/locales/zh/admin/accounts.ts
++++ b/frontend/src/i18n/locales/zh/admin/accounts.ts
+@@ -1228,9 +1228,12 @@ export default {
+       autoResetCredit: {
+ 	    title: '自动使用重置卡',
+ 	    hint: '仅在实际用量达到阈值时使用最早到期的可用卡；默认关闭。无卡或失败时账号保持暂停。',
++	    condition5h: '5h 触发',
++	    condition7d: '7d 触发',
++	    conditionRequired: '请至少选择一个自动用卡触发条件。',
+ 	    threshold5h: '5h 自动用卡阈值(%)',
+ 	    threshold7d: '7d 自动用卡阈值(%)',
+-	    thresholdHint: '两个窗口独立判断，任一达到自身阈值即触发。可填写 0.1–100，默认均为 100。',
++	    thresholdHint: '勾选的窗口独立判断，任一达到自身阈值即触发。可填写 0.1–100，默认均为 100。',
+ 	    thresholdInvalid: '自动使用重置卡阈值必须在 0.1% 到 100% 之间。'
+ 	  },
+       // Quota control (Anthropic OAuth/SetupToken only)
+diff --git a/frontend/src/types/index.ts b/frontend/src/types/index.ts
+index 31f874e5a..5a5dae6eb 100644
+--- a/frontend/src/types/index.ts
++++ b/frontend/src/types/index.ts
+@@ -1309,6 +1309,8 @@ export interface Account {
+     }
+     codex_referral_snapshot?: import('./openaiReferrals').OpenAIReferralEligibility | null
+     auto_reset_credit_enabled?: boolean
++    auto_reset_credit_5h_disabled?: boolean
++    auto_reset_credit_7d_disabled?: boolean
+     auto_reset_credit_5h_threshold?: number
+     auto_reset_credit_7d_threshold?: number
+     codex_auto_reset_credit_state?: {

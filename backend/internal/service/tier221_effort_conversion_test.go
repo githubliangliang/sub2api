@@ -37,7 +37,7 @@ func TestMessagesConvertedEffortPolicyAndFinalValidation(t *testing.T) {
 			{name: "DeepSeek empty", model: "deepseek-v4-pro", fields: `,"output_config":{}`, want: "high"},
 			{name: "DeepSeek low", model: "deepseek-v4-flash", fields: `,"output_config":{"effort":"low"}`, want: "low"},
 			{name: "DeepSeek high", model: "deepseek-v4-flash", fields: `,"output_config":{"effort":"high"}`, want: "high"},
-			{name: "DeepSeek max spelling", model: "deepseek-v4-flash", fields: `,"output_config":{"effort":"max"}`, want: "xhigh"},
+			{name: "DeepSeek max spelling", model: "deepseek-v4-flash", fields: `,"output_config":{"effort":"max"}`, want: "max"},
 			{name: "DeepSeek disabled", model: "deepseek-v4-flash", fields: `,"thinking":{"type":"disabled"}`, want: "none"},
 		} {
 			t.Run(fmt.Sprintf("%s/chat=%t", tc.name, chat), func(t *testing.T) {
