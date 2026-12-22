@@ -50,11 +50,15 @@ func (r *geminiDeclaredAccounts) GetByID(_ context.Context, id int64) (*service.
 type geminiDeclaredUpstream struct {
 	calls       int
 	lastRequest *http.Request
+	byAccount   map[int64]string
 }
 
-func (u *geminiDeclaredUpstream) Do(req *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
+func (u *geminiDeclaredUpstream) Do(req *http.Request, _ string, accountID int64, _ int) (*http.Response, error) {
 	u.calls++
 	u.lastRequest = req
+	if body, ok := u.byAccount[accountID]; ok {
+		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(strings.NewReader(body))}, nil
+	}
 	body := `{"models":[{"name":"models/from-upstream"}],"nextPageToken":"next"}`
 	if !strings.HasSuffix(req.URL.Path, "/models") {
 		body = `{"name":"models/from-upstream"}`
@@ -211,4 +215,52 @@ func TestGeminiNativeModelListForwardsOnlyPagination(t *testing.T) {
 		require.Equal(t, http.StatusBadRequest, request(query).Code)
 	}
 	require.Equal(t, 1, upstream.calls)
+}
+
+func TestGeminiNativeModelsMixedMappingsUseUnrestrictedSource(t *testing.T) {
+	// The first upstream also offers a tier that its local mapping omits.
+	mapped := service.Account{
+		ID: 1, Platform: service.PlatformGemini, Type: service.AccountTypeAPIKey, Status: service.StatusActive, Schedulable: true, Priority: 1,
+		Credentials: map[string]any{"api_key": "a", "base_url": "https://models.example.test", "model_mapping": map[string]any{"gemini-4-carbon": "gemini-4-carbon"}},
+	}
+	unmapped := service.Account{
+		ID: 2, Platform: service.PlatformGemini, Type: service.AccountTypeAPIKey, Status: service.StatusActive, Schedulable: true, Priority: 2,
+		Credentials: map[string]any{"api_key": "b", "base_url": "https://models.example.test"},
+	}
+	for _, tc := range []struct {
+		name     string
+		accounts []service.Account
+		calls    int
+	}{
+		{"mapped only", []service.Account{mapped}, 0},
+		{"mixed", []service.Account{mapped, unmapped}, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gin.SetMode(gin.TestMode)
+			repo := &geminiDeclaredAccounts{accounts: tc.accounts}
+			upstream := &geminiDeclaredUpstream{
+				byAccount: map[int64]string{
+					1: `{"models":[{"name":"models/gemini-4-carbon"},{"name":"models/gemini-4-carbon-high"}]}`,
+					2: `{"models":[{"name":"models/gemini-4-carbon"}]}`,
+				},
+			}
+			svc := service.NewGeminiMessagesCompatService(repo, nil, nil, nil, nil, nil, upstream, nil, &config.Config{})
+			group := &service.Group{ID: 1, Platform: service.PlatformGemini, Status: service.StatusActive}
+			key := &service.APIKey{ID: 1, GroupID: &group.ID, Group: group}
+			h := &GatewayHandler{geminiCompatService: svc}
+
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodGet, "/v1beta/models?pageSize=1000", nil)
+			c.Set(string(middleware.ContextKeyAPIKey), key)
+			h.GeminiV1BetaListModels(c)
+
+			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+			require.Equal(t, tc.calls, upstream.calls)
+			var got gemini.ModelsListResponse
+			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &got))
+			require.Len(t, got.Models, 1)
+			require.Equal(t, "models/gemini-4-carbon", got.Models[0].Name)
+		})
+	}
 }

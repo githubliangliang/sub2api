@@ -31,7 +31,7 @@ func read024Buffered(t *testing.T, account *Account, events ...string) *apicompa
 	resp, err := server.Client().Do(req)
 	require.NoError(t, err)
 	defer resp.Body.Close()
-	final, _, acc, _, err := (&OpenAIGatewayService{}).readOpenAICompatBufferedTerminal(resp, account, "test", "req")
+	final, _, acc, _, _, _, err := (&OpenAIGatewayService{}).readOpenAICompatBufferedTerminal(resp, account, "test", "req")
 	require.NoError(t, err)
 	require.NotNil(t, final)
 	if final.Status != "failed" {

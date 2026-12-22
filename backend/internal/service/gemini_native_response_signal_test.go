@@ -515,7 +515,8 @@ func TestCollectGeminiSSERetainsLastObservedCounters(t *testing.T) {
 		{"empty metadata", `{"usageMetadata":{}}`, 8, 7, 4},
 		{"null metadata", `{"usageMetadata":null}`, 8, 7, 4},
 		{"non-object metadata", `{"usageMetadata":[]}`, 8, 7, 4},
-		{"explicit zero", `{"usageMetadata":{"promptTokenCount":0,"candidatesTokenCount":0}}`, 0, 0, 0},
+		{"partial zero retains omitted counters", `{"usageMetadata":{"promptTokenCount":0,"candidatesTokenCount":0}}`, 0, 2, 4},
+		{"explicit zero", `{"usageMetadata":{"promptTokenCount":0,"cachedContentTokenCount":0,"candidatesTokenCount":0,"thoughtsTokenCount":0}}`, 0, 0, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			merged, usage, err := collectGeminiSSE(strings.NewReader(stream+"data: "+tc.final+"\n\n"), false)

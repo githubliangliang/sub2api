@@ -4,6 +4,7 @@ import { defineComponent } from 'vue'
 
 import AccountsView from '../AccountsView.vue'
 import { adminAPI } from '@/api/admin'
+import * as accountApi from '@/api/admin/accounts'
 import AccountActionMenu from '@/components/admin/account/AccountActionMenu.vue'
 import AccountTableFilters from '@/components/admin/account/AccountTableFilters.vue'
 import AccountBulkActionsBar from '@/components/admin/account/AccountBulkActionsBar.vue'
@@ -82,6 +83,8 @@ const DataTableStub = defineComponent({
   template: `
     <div>
       <div v-for="row in (loading ? [] : data)" :key="row.id" :data-account-name="row.name">
+        <slot name="cell-status" :row="row" />
+        <slot name="cell-schedulable" :row="row" />
         <slot name="cell-groups" :row="row" />
         <slot name="cell-usage" :row="row" />
         <slot name="cell-actions" :row="row" />
@@ -139,7 +142,7 @@ function mountView(stubActionMenu = true, realEditor = false, realUsageCell = fa
         BulkEditAccountModal: true,
         PlatformTypeBadge: true,
         AccountCapacityCell: true,
-        AccountStatusIndicator: true,
+        AccountStatusIndicator: !realUsageCell,
         AccountTodayStatsCell: true,
         AccountGroupsCell: AccountGroupsCellStub,
         AccountUsageCell: !realUsageCell,
@@ -199,6 +202,39 @@ describe('admin AccountsView lite account list', () => {
   afterEach(() => {
     vi.useRealTimers()
     vi.restoreAllMocks()
+  })
+
+  it.each([
+    {},
+    { rate_limit_reset_at: '2099-01-01T00:00:00Z' },
+    { overload_until: '2099-01-01T00:00:00Z' },
+    { temp_unschedulable_until: '2099-01-01T00:00:00Z' }
+  ])('shows the error and disables scheduling immediately on count query revocation %j', async (previousState) => {
+    vi.useFakeTimers()
+    listAccounts.mockResolvedValue({ items: [{ ...listRow, type: 'oauth', ...previousState }], total: 1, page: 1, page_size: 20, pages: 1 })
+    const message = 'Token revoked (401)'
+    const refresh = vi.spyOn(accountApi, 'refreshOpenAIQuota').mockRejectedValue({
+      status: 401, reason: 'OPENAI_QUOTA_UPSTREAM_ERROR', message, metadata: { account_error_id: '42' }
+    })
+    const wrapper = mountView(true, false, true)
+    await flushPromises()
+    await vi.advanceTimersByTimeAsync(1)
+    await flushPromises()
+    expect(wrapper.find('button[title="admin.accounts.schedulableEnabled"]').exists()).toBe(true)
+    await wrapper.get('button[title="admin.accounts.openaiQuotaReset.countTooltipLoad"]').trigger('click')
+    await flushPromises()
+
+    expect(refresh).toHaveBeenCalledTimes(1)
+    expect(refresh).toHaveBeenCalledWith(42)
+    expect(wrapper.findComponent({ name: 'AccountUsageCell' }).props('account')).toMatchObject({
+      id: 42, status: 'error', schedulable: false, error_message: message
+    })
+    expect(wrapper.text()).toContain('admin.accounts.needsReauth')
+    expect(wrapper.get('.badge-danger').text()).toBe('admin.accounts.status.error')
+    expect(wrapper.find('button[title="admin.accounts.schedulableDisabled"]').exists()).toBe(true)
+    expect(listAccounts).toHaveBeenCalledTimes(1)
+    expect(getById).not.toHaveBeenCalled()
+    wrapper.unmount()
   })
 
   it.each([

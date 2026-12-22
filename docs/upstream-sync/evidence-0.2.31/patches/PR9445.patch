@@ -1,0 +1,461 @@
+diff --git a/backend/internal/handler/gateway_compat_effort_policy_test.go b/backend/internal/handler/gateway_compat_effort_policy_test.go
+index f9e419431..2bf0301b2 100644
+--- a/backend/internal/handler/gateway_compat_effort_policy_test.go
++++ b/backend/internal/handler/gateway_compat_effort_policy_test.go
+@@ -25,12 +25,43 @@ import (
+ )
+ 
+ func TestOpenAIResponsesUsageReportsConfigurationUpdateEffort(t *testing.T) {
+-	const input = `[{"role":"user","content":"hello"},{"type":"configuration_update","reasoning":{"effort":"high"}}]`
+-	const body = `{"model":"gpt-6.1-sol","input":` + input + `,"reasoning":{"effort":"medium"}}`
++	for _, tc := range []struct {
++		name, model, pinned, requested, ceiling, forwarded string
++	}{
++		{"current turn", "gpt-6.1-sol", "medium", "high", "", "high"},
++		{"Astra Max", "gpt-6.3-astra", "xhigh", "max", "", "max"},
++		{"Astra capped", "gpt-6.3-astra", "low", "max", "high", "high"},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			const input = `[{"role":"user","content":"hello"},{"type":"configuration_update","reasoning":{"effort":%q}}]`
++			body := fmt.Sprintf(`{"model":%q,"input":%s,"reasoning":{"effort":%q}}`, tc.model, fmt.Sprintf(input, tc.requested), tc.pinned)
++			wire, usage := captureResponsesEffortUsage(t, tc.model, body, tc.ceiling)
++			require.Equal(t, tc.pinned, gjson.GetBytes(wire, "reasoning.effort").String())
++			require.JSONEq(t, fmt.Sprintf(input, tc.forwarded), gjson.GetBytes(wire, "input").Raw)
++			require.NotNil(t, usage.RequestedReasoningEffort)
++			require.Equal(t, tc.requested, *usage.RequestedReasoningEffort)
++			require.NotNil(t, usage.ReasoningEffort)
++			require.Equal(t, tc.forwarded, *usage.ReasoningEffort)
++			user := dto.UsageLogFromService(usage)
++			require.NotNil(t, user.ReasoningEffort)
++			require.Equal(t, tc.requested, *user.ReasoningEffort)
++			admin := dto.UsageLogFromServiceAdmin(usage)
++			if tc.requested == tc.forwarded {
++				require.Nil(t, admin.UpstreamReasoningEffort)
++			} else {
++				require.NotNil(t, admin.UpstreamReasoningEffort)
++				require.Equal(t, tc.forwarded, *admin.UpstreamReasoningEffort)
++			}
++		})
++	}
++}
++
++func captureResponsesEffortUsage(t *testing.T, model, body, ceiling string) ([]byte, *service.UsageLog) {
++	t.Helper()
+ 	upstream := newAstraProCapturedUpstream(&http.Response{
+ 		StatusCode: http.StatusOK,
+ 		Header:     http.Header{"Content-Type": []string{"application/json"}},
+-		Body:       io.NopCloser(strings.NewReader(`{"id":"resp_effort","model":"gpt-6.1-sol","status":"completed","output":[],"usage":{"input_tokens":10,"output_tokens":1}}`)),
++		Body:       io.NopCloser(strings.NewReader(fmt.Sprintf(`{"id":"resp_effort","model":%q,"status":"completed","output":[],"usage":{"input_tokens":10,"output_tokens":1}}`, model))),
+ 	})
+ 	account := service.Account{
+ 		ID: 1, Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey,
+@@ -48,17 +79,15 @@ func TestOpenAIResponsesUsageReportsConfigurationUpdateEffort(t *testing.T) {
+ 	h := NewOpenAIGatewayHandler(gateway, service.NewConcurrencyService(nil), billing,
+ 		service.NewAPIKeyService(nil, nil, nil, nil, nil, nil, cfg), nil, nil, nil, nil, cfg)
+ 	c, rec := newAstraProFailoverContext(t, body)
++	key := c.MustGet(string(middleware.ContextKeyAPIKey)).(*service.APIKey)
++	key.Group.MaxReasoningEffort = ceiling
+ 	h.Responses(c)
+ 
+ 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+ 	_, _, bodies := upstream.snapshot()
+ 	require.Len(t, bodies, 1)
+-	require.Equal(t, "medium", gjson.GetBytes(bodies[0], "reasoning.effort").String())
+-	require.JSONEq(t, input, gjson.GetBytes(bodies[0], "input").Raw)
+ 	require.Len(t, usageRepo.created, 1)
+-	log := dto.UsageLogFromService(<-usageRepo.created)
+-	require.NotNil(t, log.ReasoningEffort)
+-	require.Equal(t, "high", *log.ReasoningEffort)
++	return bodies[0], <-usageRepo.created
+ }
+ 
+ type compatEffortPolicyUpstream struct {
+diff --git a/backend/internal/service/openai_gateway_request_body.go b/backend/internal/service/openai_gateway_request_body.go
+index 14bf971a3..4bccd15ce 100644
+--- a/backend/internal/service/openai_gateway_request_body.go
++++ b/backend/internal/service/openai_gateway_request_body.go
+@@ -1155,6 +1155,10 @@ func getOpenAIReasoningEffortFromReqBody(reqBody map[string]any, requestedModel
+ 		return "", false
+ 	}
+ 
++	if effort := latestResponsesInputEffortFromMap(reqBody, recognizedResponsesEffort(requestedModel)); effort != "" {
++		return normalizeOpenAIReasoningEffortForModel(effort, requestedModel), true
++	}
++
+ 	// Primary: reasoning.effort
+ 	if reasoning, ok := reqBody["reasoning"].(map[string]any); ok {
+ 		if effort, ok := reasoning["effort"].(string); ok {
+@@ -2197,12 +2201,16 @@ func isOpenAICodexModel(model string) bool {
+ }
+ 
+ func extractOpenAIReasoningEffortFromView(view openAIRequestView, modelCandidates ...string) *string {
+-	reasoningEffort := view.ReasoningEffort
++	model := firstNonEmpty(modelCandidates...)
++	_, reasoningEffort := latestResponsesInputEffort(view.body, recognizedResponsesEffort(model))
++	if reasoningEffort == "" {
++		reasoningEffort = view.ReasoningEffort
++	}
+ 	if reasoningEffort == "" {
+ 		reasoningEffort = view.ReasoningEffortTop
+ 	}
+ 	if reasoningEffort != "" {
+-		normalized := normalizeOpenAIReasoningEffortForModel(reasoningEffort, firstNonEmpty(modelCandidates...))
++		normalized := normalizeOpenAIReasoningEffortForModel(reasoningEffort, model)
+ 		if normalized == "" {
+ 			return nil
+ 		}
+@@ -2221,12 +2229,16 @@ func extractOpenAIReasoningEffortFromView(view openAIRequestView, modelCandidate
+ // 非空候选；body 未携带 effort 时的模型后缀推导依次尝试每个候选——OAuth 的
+ // normalizeCodexModel 会剥掉 upstreamModel 的 effort 后缀，只有原始模型名还留着。
+ func extractOpenAIReasoningEffortFromBody(body []byte, modelCandidates ...string) *string {
+-	reasoningEffort := strings.TrimSpace(gjson.GetBytes(body, "reasoning.effort").String())
++	model := firstNonEmpty(modelCandidates...)
++	_, reasoningEffort := latestResponsesInputEffort(body, recognizedResponsesEffort(model))
++	if reasoningEffort == "" {
++		reasoningEffort = strings.TrimSpace(gjson.GetBytes(body, "reasoning.effort").String())
++	}
+ 	if reasoningEffort == "" {
+ 		reasoningEffort = strings.TrimSpace(gjson.GetBytes(body, "reasoning_effort").String())
+ 	}
+ 	if reasoningEffort != "" {
+-		normalized := normalizeOpenAIReasoningEffortForModel(reasoningEffort, firstNonEmpty(modelCandidates...))
++		normalized := normalizeOpenAIReasoningEffortForModel(reasoningEffort, model)
+ 		if normalized == "" {
+ 			return nil
+ 		}
+@@ -2242,30 +2254,40 @@ func extractOpenAIReasoningEffortFromBody(body []byte, modelCandidates ...string
+ 
+ const responsesConfigurationUpdate = "configuration_update"
+ 
+-// Responses clients can keep the top-level effort fixed for prompt caching.
+-// Each input update takes effect from its position until another sets effort.
+-func latestResponsesInputEffort(body []byte) string {
++// The policy and forwarded usage must select the same turn. A trailing unknown
++// update cannot hide a recognized effort. Requested usage keeps the raw choice.
++func recognizedResponsesEffort(model string) func(string) bool {
++	return func(effort string) bool {
++		return normalizeReasoningEffortMappingSource(effort) != "" || isGPT63PersistentEffort(model, effort)
++	}
++}
++
++// Responses clients can pin the top-level effort for prompt caching. Return the
++// index as well so policy only rewrites the active update, leaving history intact.
++func latestResponsesInputEffort(body []byte, accept func(string) bool) (int, string) {
+ 	if !bytes.Contains(body, []byte(responsesConfigurationUpdate)) && !JSONMayEscapePlainASCII(body) {
+-		return ""
++		return -1, ""
+ 	}
+ 	input := parseRawJSONView(body).Get("input")
+ 	if !input.IsArray() {
+-		return ""
++		return -1, ""
+ 	}
++	idx, lastIdx := 0, -1
+ 	var latest string
+ 	input.ForEach(func(_, item gjson.Result) bool {
+ 		if item.Get("type").Str == responsesConfigurationUpdate {
+-			if effort := strings.TrimSpace(item.Get("reasoning.effort").Str); effort != "" {
+-				latest = effort
++			if effort := strings.TrimSpace(item.Get("reasoning.effort").Str); effort != "" && (accept == nil || accept(effort)) {
++				lastIdx, latest = idx, effort
+ 			}
+ 		}
++		idx++
+ 		return true
+ 	})
+-	return latest
++	return lastIdx, latest
+ }
+ 
+ func explicitRequestedReasoningEffortFromBody(body []byte) string {
+-	if latest := latestResponsesInputEffort(body); latest != "" {
++	if _, latest := latestResponsesInputEffort(body, nil); latest != "" {
+ 		return latest
+ 	}
+ 	if !bytes.Contains(body, []byte("reasoning")) && !bytes.Contains(body, []byte("output_config")) && !JSONMayEscapePlainASCII(body) {
+@@ -2325,7 +2347,7 @@ func explicitRequestedReasoningEffortFromBody(body []byte) string {
+ // CanonicalRequestedReasoningEffortWithFields 与 CanonicalRequestedReasoningEffort 语义一致，
+ // 直接消费入口单次扫描已提取的顶层 effort 字段与模型名，避免对大请求体重复扫描。
+ func CanonicalRequestedReasoningEffortWithFields(body []byte, reasoningEffort, reasoningEffortTop, outputConfigEffort string, modelCandidates ...string) *string {
+-	raw := latestResponsesInputEffort(body)
++	_, raw := latestResponsesInputEffort(body, nil)
+ 	if raw == "" {
+ 		raw = strings.TrimSpace(reasoningEffort)
+ 	}
+@@ -3310,16 +3332,8 @@ func CanonicalRequestedReasoningEffortFromReqBody(reqBody map[string]any, modelC
+ 			raw = strings.TrimSpace(effort)
+ 		}
+ 	}
+-	items, _ := reqBody["input"].([]any)
+-	for i := len(items) - 1; i >= 0; i-- {
+-		item, _ := items[i].(map[string]any)
+-		if item["type"] == responsesConfigurationUpdate {
+-			reasoning, _ := item["reasoning"].(map[string]any)
+-			if effort, _ := reasoning["effort"].(string); strings.TrimSpace(effort) != "" {
+-				raw = effort
+-				break
+-			}
+-		}
++	if latest := latestResponsesInputEffortFromMap(reqBody, nil); latest != "" {
++		raw = latest
+ 	}
+ 	if raw != "" {
+ 		return optionalTrimmedStringPtr(normalizeReasoningEffortMappingSource(raw))
+@@ -3327,6 +3341,22 @@ func CanonicalRequestedReasoningEffortFromReqBody(reqBody map[string]any, modelC
+ 	return CanonicalRequestedReasoningEffort(nil, modelCandidates...)
+ }
+ 
++func latestResponsesInputEffortFromMap(reqBody map[string]any, accept func(string) bool) string {
++	items, _ := reqBody["input"].([]any)
++	for i := len(items) - 1; i >= 0; i-- {
++		item, _ := items[i].(map[string]any)
++		if item["type"] != responsesConfigurationUpdate {
++			continue
++		}
++		reasoning, _ := item["reasoning"].(map[string]any)
++		raw, _ := reasoning["effort"].(string)
++		if effort := strings.TrimSpace(raw); effort != "" && (accept == nil || accept(effort)) {
++			return effort
++		}
++	}
++	return ""
++}
++
+ func normalizeOpenAIReasoningEffortForModel(raw, model string) string {
+ 	effort := normalizeReasoningEffortMappingSource(raw)
+ 	if effort == "max" && usesLegacyOpenAIMaxEffort(model) {
+diff --git a/backend/internal/service/openai_gateway_responses_chat_fallback.go b/backend/internal/service/openai_gateway_responses_chat_fallback.go
+index 2c4b2cbce..2fbbfff91 100644
+--- a/backend/internal/service/openai_gateway_responses_chat_fallback.go
++++ b/backend/internal/service/openai_gateway_responses_chat_fallback.go
+@@ -107,9 +107,6 @@ func (s *OpenAIGatewayService) forwardResponsesViaRawChatCompletions(
+ 		return nil, fmt.Errorf("convert responses to chat completions: %w", err)
+ 	}
+ 
+-	reasoningEffort := extractOpenAIReasoningEffortFromBody(body, upstreamModel, billingModel, originalModel)
+-	// 国产模型默认 effort 补充：需要 mappedModel 判定，推迟到 billingModel 算出之后。
+-	reasoningEffort = ApplyThinkingEnabledFallback(reasoningEffort, body, billingModel)
+ 	chatReq.Model = upstreamModel
+ 	if openai.GPT62ModelID(upstreamModel) != "" || openai.GPT63ModelID(upstreamModel) != "" {
+ 		chatReq.Temperature = nil
+@@ -137,6 +134,10 @@ func (s *OpenAIGatewayService) forwardResponsesViaRawChatCompletions(
+ 	// reasoning_content → reasoning）再 clamp max_tokens。
+ 	chatBody = applyRawChatCompletionsReasoningCompatRequest(account, upstreamModel, chatBody)
+ 	chatBody = clampOllamaCloudUpstreamMaxTokens(account, chatBody)
++	// Responses configuration_update items do not survive the Chat conversion.
++	// Read the serialized effort, retaining the original thinking hint for providers that use it.
++	reasoningEffort := extractOpenAIReasoningEffortFromBody(chatBody, upstreamModel, billingModel, originalModel)
++	reasoningEffort = ApplyThinkingEnabledFallback(reasoningEffort, body, billingModel)
+ 	// Keep the final outbound tier for usage-time reconciliation. A policy
+ 	// filter that removes the field therefore leaves this nil.
+ 	serviceTier := extractOpenAIServiceTierFromBody(chatBody)
+diff --git a/backend/internal/service/openai_gateway_responses_chat_fallback_test.go b/backend/internal/service/openai_gateway_responses_chat_fallback_test.go
+index 0cc999c57..af0d4679a 100644
+--- a/backend/internal/service/openai_gateway_responses_chat_fallback_test.go
++++ b/backend/internal/service/openai_gateway_responses_chat_fallback_test.go
+@@ -89,6 +89,59 @@ func TestForwardResponses_ForceChatCompletionsRoutesNonStreamingToChatCompletion
+ 	require.False(t, result.Stream)
+ }
+ 
++func TestForwardResponses_ChatFallbackRecordsSerializedReasoningEffort(t *testing.T) {
++	forward := func(t *testing.T, model string, stream bool, body []byte) (gjson.Result, *string) {
++		t.Helper()
++		c, _ := gin.CreateTestContext(httptest.NewRecorder())
++		c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(body))
++		upstream := &httpUpstreamRecorder{resp: chatObservationResponse(t, stream, model, false, false, false)}
++		svc := &OpenAIGatewayService{cfg: rawChatCompletionsTestConfig(), httpUpstream: upstream}
++		result, err := svc.Forward(context.Background(), c, forceChatResponsesFallbackAccount(), body)
++		require.NoError(t, err)
++		require.NotNil(t, result)
++		require.Equal(t, "/v1/chat/completions", upstream.lastReq.URL.Path)
++		return gjson.GetBytes(upstream.lastBody, "reasoning_effort"), result.ReasoningEffort
++	}
++
++	for _, model := range []string{"gpt-5.4", "gpt-6.3-astra"} {
++		for _, stream := range []bool{false, true} {
++			for _, tc := range []struct{ pinned, update string }{
++				{"low", "high"},
++				{"high", "low"},
++				{"low", "low"},
++				{"high", ""},
++			} {
++				t.Run(fmt.Sprintf("%s/stream=%t/pinned=%s/update=%s", model, stream, tc.pinned, tc.update), func(t *testing.T) {
++					input := `{"role":"user","content":"hello"}`
++					if tc.update != "" {
++						input += fmt.Sprintf(`,{"type":"configuration_update","reasoning":{"effort":%q}}`, tc.update)
++					}
++					body := []byte(fmt.Sprintf(`{"model":%q,"stream":%t,"reasoning":{"effort":%q},"input":[%s]}`, model, stream, tc.pinned, input))
++					sent, recorded := forward(t, model, stream, body)
++					require.Equal(t, tc.pinned, sent.String())
++					require.NotNil(t, recorded)
++					require.Equal(t, sent.String(), *recorded)
++				})
++			}
++		}
++	}
++
++	t.Run("update without a pinned effort", func(t *testing.T) {
++		body := []byte(`{"model":"gpt-6.3-astra","input":[{"role":"user","content":"hello"},{"type":"configuration_update","reasoning":{"effort":"max"}}]}`)
++		sent, recorded := forward(t, "gpt-6.3-astra", false, body)
++		require.False(t, sent.Exists())
++		require.Nil(t, recorded)
++	})
++
++	t.Run("preserve provider thinking default", func(t *testing.T) {
++		body := []byte(`{"model":"kimi-k2-thinking","input":"hello","thinking":{"type":"enabled"}}`)
++		sent, recorded := forward(t, "kimi-k2-thinking", false, body)
++		require.False(t, sent.Exists())
++		require.NotNil(t, recorded)
++		require.Equal(t, "high", *recorded)
++	})
++}
++
+ // Scenario: 第三方无推理模型不收到兼容档位。
+ func TestForwardResponses_ForceChatCompletionsOmitsNoneReasoningEffort(t *testing.T) {
+ 	gin.SetMode(gin.TestMode)
+diff --git a/backend/internal/service/openai_gpt63_test.go b/backend/internal/service/openai_gpt63_test.go
+index 5c81b458f..8526231fc 100644
+--- a/backend/internal/service/openai_gpt63_test.go
++++ b/backend/internal/service/openai_gpt63_test.go
+@@ -808,6 +808,9 @@ func TestGPT63CodexCatalogPriorityAudioAndCapabilities(t *testing.T) {
+ 
+ 	// Audio input modality preservation across group manifest and API-key manifest completion.
+ 	oauthAcct := Account{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeOAuth}
++	mappedOAuth := func(id int64) Account {
++		return Account{ID: id, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Credentials: map[string]any{"model_mapping": map[string]any{model: model}}}
++	}
+ 	officialAPIKey := Account{ID: 2, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Credentials: map[string]any{"base_url": "https://api.openai.com/v1"}}
+ 	officialChatBridge := Account{ID: 3, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Credentials: map[string]any{"base_url": "https://api.openai.com/v1"}, Extra: map[string]any{"openai_responses_mode": "force_chat_completions"}}
+ 	officialProbedFallback := Account{ID: 6, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Credentials: map[string]any{"base_url": "https://api.openai.com/v1"}, Extra: map[string]any{"openai_responses_supported": false}}
+@@ -826,6 +829,7 @@ func TestGPT63CodexCatalogPriorityAudioAndCapabilities(t *testing.T) {
+ 		wantLite  bool
+ 	}{
+ 		{"OAuth subscription preserves bundled audio", []Account{oauthAcct}, true, true},
++		{"mapped OAuth group preserves Astra presets", []Account{mappedOAuth(9), mappedOAuth(10)}, true, true},
+ 		{"official OpenAI API key preserves audio on Responses", []Account{officialAPIKey}, true, false},
+ 		{"official OpenAI API key strips audio on Chat bridge", []Account{officialChatBridge}, false, false},
+ 		{"official OpenAI API key strips audio on probed Chat fallback", []Account{officialProbedFallback}, false, false},
+@@ -845,6 +849,9 @@ func TestGPT63CodexCatalogPriorityAudioAndCapabilities(t *testing.T) {
+ 			}
+ 			require.Equal(t, want, models[0]["input_modalities"])
+ 			requireGPT63Instructions(t, models[0])
++			require.Contains(t, effortsFromManifestModel(t, models[0]), "ultra")
++			require.Equal(t, "xhigh", models[0]["multi_agent_reasoning_effort"])
++			require.Equal(t, "v2", models[0]["multi_agent_version"])
+ 			require.Equal(t, tc.wantLite, models[0]["use_responses_lite"])
+ 			tiers, ok := models[0]["service_tiers"].([]any)
+ 			require.True(t, ok)
+diff --git a/backend/internal/service/openai_reasoning_effort_policy.go b/backend/internal/service/openai_reasoning_effort_policy.go
+index bfa745b47..ff06a1c13 100644
+--- a/backend/internal/service/openai_reasoning_effort_policy.go
++++ b/backend/internal/service/openai_reasoning_effort_policy.go
+@@ -1,7 +1,6 @@
+ package service
+ 
+ import (
+-	"bytes"
+ 	"context"
+ 	"errors"
+ 	"fmt"
+@@ -628,50 +627,17 @@ func applyReasoningEffortPolicy(body []byte, modelOverride, maxEffort string, ma
+ 		changed = true
+ 	}
+ 
+-	if bytes.Contains(result, []byte(responsesConfigurationUpdate)) || JSONMayEscapePlainASCII(result) {
+-		input := parseRawJSONView(result).Get("input")
+-		if input.IsArray() {
+-			// Codex CLI durably appends configuration_update items to input[] across
+-			// turns without removing prior updates until compaction. Evaluate only the
+-			// latest recognized update so superseded historical entries neither lock
+-			// out a compliant turn under deny nor mutate prompt-cache prefixes under
+-			// downgrade, while trailing empty/unrecognized strings cannot shadow an
+-			// active disallowed effort.
+-			lastIdx := -1
+-			lastEffort := ""
+-			idx := 0
+-			input.ForEach(func(_, item gjson.Result) bool {
+-				curIdx := idx
+-				idx++
+-				if item.Get("type").Str != responsesConfigurationUpdate {
+-					return true
+-				}
+-				field := item.Get("reasoning.effort")
+-				if !field.Exists() || field.Type != gjson.String {
+-					return true
+-				}
+-				original := strings.TrimSpace(field.String())
+-				if original == "" {
+-					return true
+-				}
+-				if normalizeReasoningEffortMappingSource(original) != "" || isGPT63PersistentEffort(requestModel, original) {
+-					lastIdx = curIdx
+-					lastEffort = original
+-				}
+-				return true
+-			})
+-			if lastIdx >= 0 {
+-				effective, mutated, err := evaluateEffort(lastEffort)
+-				if err != nil {
+-					return body, false, err
+-				}
+-				if mutated {
+-					updated, err := sjson.SetBytes(result, fmt.Sprintf("input.%d.reasoning.effort", lastIdx), effective)
+-					if err == nil {
+-						result = updated
+-						changed = true
+-					}
+-				}
++	// Inspect only the active turn. Earlier updates belong to the prompt-cache prefix.
++	if lastIdx, lastEffort := latestResponsesInputEffort(result, recognizedResponsesEffort(requestModel)); lastIdx >= 0 {
++		effective, mutated, err := evaluateEffort(lastEffort)
++		if err != nil {
++			return body, false, err
++		}
++		if mutated {
++			updated, err := sjson.SetBytes(result, fmt.Sprintf("input.%d.reasoning.effort", lastIdx), effective)
++			if err == nil {
++				result = updated
++				changed = true
+ 			}
+ 		}
+ 	}
+diff --git a/backend/internal/service/openai_reasoning_effort_policy_test.go b/backend/internal/service/openai_reasoning_effort_policy_test.go
+index da7ff56b6..c25951093 100644
+--- a/backend/internal/service/openai_reasoning_effort_policy_test.go
++++ b/backend/internal/service/openai_reasoning_effort_policy_test.go
+@@ -82,6 +82,35 @@ func TestCanonicalRequestedReasoningEffortFromConfigurationUpdates(t *testing.T)
+ 	}
+ }
+ 
++func TestForwardedReasoningEffortFromConfigurationUpdates(t *testing.T) {
++	const astra = "gpt-6.3-astra"
++	for _, tc := range []struct{ name, model, input, want string }{
++		{"latest known effort", astra, `[{"type":"configuration_update","reasoning":{"effort":"high"}},{"type":"configuration_update","reasoning":{"effort":"max"}},{"type":"configuration_update","reasoning":{"effort":"unknown"}}]`, "max"},
++		{"back to xhigh", astra, `[{"type":"configuration_update","reasoning":{"effort":"max"}},{"type":"configuration\u005fupdate","reasoning":{"effort":"xhigh"}},{"type":"configuration_update","text":{"verbosity":"low"}}]`, "xhigh"},
++		{"legacy max", "gpt-5.5", `[{"type":"configuration_update","reasoning":{"effort":"max"}}]`, "xhigh"},
++		{"persistent has no fixed effort", astra, `[{"type":"configuration_update","reasoning":{"effort":"disabled"}}]`, ""},
++		{"ignore nested update", astra, `[{"role":"user","content":[{"type":"configuration_update","reasoning":{"effort":"max"}}]}]`, "low"},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			body := []byte(fmt.Sprintf(`{"model":%q,"reasoning":{"effort":"low"},"input":%s}`, tc.model, tc.input))
++			var parsed map[string]any
++			require.NoError(t, json.Unmarshal(body, &parsed))
++			for _, got := range []*string{
++				extractOpenAIReasoningEffortFromView(newOpenAIRequestView(body), tc.model),
++				extractOpenAIReasoningEffortFromBody(body, tc.model),
++				extractOpenAIReasoningEffort(parsed, tc.model),
++			} {
++				if tc.want == "" {
++					require.Nil(t, got)
++				} else {
++					require.NotNil(t, got)
++					require.Equal(t, tc.want, *got)
++				}
++			}
++		})
++	}
++}
++
+ func TestRequestedReasoningEffortContext(t *testing.T) {
+ 	t.Parallel()
+ 

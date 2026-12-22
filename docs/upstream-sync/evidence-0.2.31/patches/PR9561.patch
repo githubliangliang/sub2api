@@ -1,0 +1,1063 @@
+diff --git a/backend/internal/handler/gateway_handler.go b/backend/internal/handler/gateway_handler.go
+index b0b1f1dda..972cf0dee 100644
+--- a/backend/internal/handler/gateway_handler.go
++++ b/backend/internal/handler/gateway_handler.go
+@@ -1436,8 +1436,10 @@ func (h *GatewayHandler) Models(c *gin.Context) {
+ 		groupID = &apiKey.Group.ID
+ 		platform = apiKey.Group.Platform
+ 	}
++	ctx := c.Request.Context()
+ 	if forcedPlatform, ok := middleware2.GetForcePlatformFromContext(c); ok && strings.TrimSpace(forcedPlatform) != "" {
+-		platform = forcedPlatform
++		platform = strings.TrimSpace(forcedPlatform)
++		ctx = context.WithValue(ctx, ctxkey.ForcePlatform, platform)
+ 	}
+ 
+ 	if platform == service.PlatformOpenAI && apiKey != nil && apiKey.Group != nil &&
+@@ -1446,21 +1448,16 @@ func (h *GatewayHandler) Models(c *gin.Context) {
+ 		return
+ 	}
+ 
++	filter := h.gatewayService.ChannelModelFilter(ctx, groupID)
+ 	if platform == service.PlatformComposite {
+-		availableModels := h.compositeAvailableModels(c.Request.Context(), groupID, "", true)
+-		if apiKey != nil && apiKey.Group != nil && apiKey.Group.ModelAllowlistEnabled() {
+-			source := availableModels
+-			if len(source) == 0 {
+-				source = defaultModelIDsForPlatform(service.PlatformComposite)
+-			}
+-			writeAllowlistedModelsList(c, service.PlatformComposite, apiKey.Group.ModelAllowlist.FilterForListing(source))
+-			return
++		models := h.compositeAvailableModels(c.Request.Context(), groupID, "", true)
++		if len(models) == 0 {
++			models = defaultModelIDsForPlatform(platform)
+ 		}
+-		if len(availableModels) > 0 {
+-			writeModelsList(c, service.PlatformComposite, availableModels)
+-			return
++		if apiKey != nil && apiKey.Group != nil && apiKey.Group.ModelAllowlistEnabled() {
++			models = apiKey.Group.ModelAllowlist.FilterForListing(models)
+ 		}
+-		writeModelsList(c, service.PlatformComposite, defaultModelIDsForPlatform(service.PlatformComposite))
++		writeModelsList(c, platform, filter.FilterIDs(models))
+ 		return
+ 	}
+ 
+@@ -1484,42 +1481,56 @@ func (h *GatewayHandler) Models(c *gin.Context) {
+ 	}
+ 	if apiKey != nil && apiKey.Group != nil && apiKey.Group.ModelAllowlistEnabled() {
+ 		source := modelListingSource(platform, availableModels, defaultModelIDsForPlatform(platform))
+-		writeAllowlistedModelsList(c, platform, apiKey.Group.ModelAllowlist.FilterForListing(source))
++		writeAllowlistedModelsList(c, platform, filter.FilterIDs(apiKey.Group.ModelAllowlist.FilterForListing(source)))
+ 		return
+ 	}
+ 
+ 	if len(availableModels) > 0 || (platform == service.PlatformOpenAI && availableModels != nil) {
+-		writeModelsList(c, platform, availableModels)
++		writeModelsList(c, platform, filter.FilterIDs(availableModels))
+ 		return
+ 	}
+ 
+ 	// Fallback to default models
+ 	if platform == service.PlatformOpenAI {
+-		writeModelsListResponse(c, openai.DefaultModels)
++		writeModelsListResponse(c, filterDefaultModels(openai.DefaultModels, filter, func(m openai.Model) string { return m.ID }))
+ 		return
+ 	}
+ 
+ 	if platform == service.PlatformGemini {
+-		writeModelsListResponse(c, geminicli.DefaultModels)
++		writeModelsListResponse(c, filterDefaultModels(geminicli.DefaultModels, filter, func(m geminicli.Model) string { return m.ID }))
+ 		return
+ 	}
+ 	if platform == service.PlatformGrok {
+-		writeGrokModelsList(c, xai.DefaultModelIDs())
++		writeGrokModelsList(c, filter.FilterIDs(xai.DefaultModelIDs()))
+ 		return
+ 	}
+ 	if platform == service.PlatformTypeSafe {
+-		writeModelsList(c, platform, []string{typesafe.JevLatestModel})
++		writeModelsList(c, platform, filter.FilterIDs([]string{typesafe.JevLatestModel}))
+ 		return
+ 	}
+ 
+ 	// ollama_cloud 账号侧清单缺失时回落实测默认目录（DefaultOllamaCloudModelIDs），
+ 	// 不得回落 Claude 默认模型。
+ 	if platform == service.PlatformOllamaCloud {
+-		writeModelsList(c, platform, service.DefaultOllamaCloudModelIDs())
++		writeModelsList(c, platform, filter.FilterIDs(service.DefaultOllamaCloudModelIDs()))
+ 		return
+ 	}
+ 
+-	writeModelsListResponse(c, claude.DefaultModels)
++	writeModelsListResponse(c, filterDefaultModels(claude.DefaultModels, filter, func(m claude.Model) string { return m.ID }))
++}
++
++// Keep platform metadata intact and leave the shared default catalog untouched.
++func filterDefaultModels[T any](models []T, filter service.ChannelModelFilter, id func(T) string) []T {
++	if filter == nil {
++		return models
++	}
++	out := make([]T, 0, len(models))
++	for _, model := range models {
++		if filter(id(model)) {
++			out = append(out, model)
++		}
++	}
++	return out
+ }
+ 
+ // CodexModels returns the effective group model list using the manifest shape
+@@ -1532,14 +1543,19 @@ func (h *GatewayHandler) CodexModels(c *gin.Context) {
+ 		return
+ 	}
+ 
++	ctx := c.Request.Context()
+ 	forcedPlatform := ""
+ 	if value, exists := middleware2.GetForcePlatformFromContext(c); exists {
+ 		forcedPlatform = strings.TrimSpace(value)
++		if forcedPlatform != "" {
++			ctx = context.WithValue(ctx, ctxkey.ForcePlatform, forcedPlatform)
++		}
+ 	}
+-	modelIDs := h.codexModelIDsForGroup(c.Request.Context(), apiKey.Group, forcedPlatform)
++	modelIDs := h.codexModelIDsForGroup(ctx, apiKey.Group, forcedPlatform)
+ 	modelIDs = service.FilterCodexModelIDsForGroup(modelIDs, apiKey.Group)
++	modelIDs = h.gatewayService.CodexChannelModelFilter(ctx, &apiKey.Group.ID).FilterIDs(modelIDs)
+ 	body, err := h.gatewayService.BuildCodexModelsManifestForGroup(
+-		c.Request.Context(),
++		ctx,
+ 		apiKey.Group,
+ 		forcedPlatform,
+ 		modelIDs,
+diff --git a/backend/internal/handler/gateway_models_channel_test.go b/backend/internal/handler/gateway_models_channel_test.go
+new file mode 100644
+index 000000000..2b85ea338
+--- /dev/null
++++ b/backend/internal/handler/gateway_models_channel_test.go
+@@ -0,0 +1,400 @@
++package handler
++
++import (
++	"context"
++	"encoding/json"
++	"net/http"
++	"net/http/httptest"
++	"testing"
++
++	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
++	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
++	"github.com/Wei-Shaw/sub2api/internal/service"
++	"github.com/gin-gonic/gin"
++	"github.com/stretchr/testify/require"
++)
++
++func TestGatewayModelsChannelRestriction(t *testing.T) {
++	const groupID int64 = 42
++	const platform = service.PlatformDeepseek
++	repo := &gatewayModelsAccountRepoStub{byGroup: map[int64][]service.Account{
++		groupID: {{ID: 1, Platform: platform, Type: service.AccountTypeAPIKey, Credentials: map[string]any{
++			"model_mapping": map[string]any{"alias": "internal", "priced": "priced", "provider/unpriced": "unpriced"},
++		}}},
++	}}
++	for _, tc := range []struct {
++		name, source string
++		unrestricted bool
++		allowlist    []string
++		want         []string
++	}{
++		{"按渠道映射命中通配定价并保留别名", service.BillingModelSourceChannelMapped, false, nil, []string{"alias", "priced"}},
++		{"按请求名计费不使用映射目标", service.BillingModelSourceRequested, false, nil, []string{"priced"}},
++		{"按响应模型计费时沿用调度前检查", service.BillingModelSourceResponse, false, nil, []string{"alias", "priced"}},
++		{"取分组白名单与渠道限制的交集", service.BillingModelSourceChannelMapped, false, []string{"provider/*", "alias"}, []string{"alias"}},
++		{"空交集不回退到默认目录", service.BillingModelSourceRequested, false, []string{"alias"}, []string{}},
++		{"按上游模型计费时不根据公开名误删别名", service.BillingModelSourceUpstream, false, nil, []string{"alias", "priced", "provider/unpriced"}},
++		{"关闭渠道限制时保留原目录", service.BillingModelSourceChannelMapped, true, nil, []string{"alias", "priced", "provider/unpriced"}},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			channel := service.Channel{
++				ID: 1, Status: service.StatusActive, GroupIDs: []int64{groupID},
++				RestrictModels: !tc.unrestricted, BillingModelSource: tc.source,
++				ModelMapping: map[string]map[string]string{platform: {"alias": "public-target"}},
++				ModelPricing: []service.ChannelModelPricing{{Platform: platform, Models: []string{"public-*", "priced"}}},
++			}
++			channels := service.NewChannelService(&poolAttemptFakeChannelRepo{
++				channels: []service.Channel{channel}, platforms: map[int64]string{groupID: platform},
++			}, nil, nil, nil, nil)
++			h := newGatewayModelsHandlerWithChannel(repo, channels)
++			group := &service.Group{
++				ID: groupID, Platform: platform,
++				ModelAllowlist: service.GroupModelAllowlist{Enabled: tc.allowlist != nil, Models: tc.allowlist},
++			}
++			for _, codex := range []bool{false, true} {
++				rec := httptest.NewRecorder()
++				c, _ := gin.CreateTestContext(rec)
++				c.Request = httptest.NewRequest(http.MethodGet, "/v1/models", nil)
++				c.Set(string(middleware.ContextKeyAPIKey), &service.APIKey{Group: group})
++				if codex {
++					h.CodexModels(c)
++					require.Equal(t, http.StatusOK, rec.Code)
++					var got codexModelsResponseForTest
++					require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &got))
++					require.ElementsMatch(t, tc.want, codexModelSlugsForTest(got.Models))
++				} else {
++					h.Models(c)
++					require.Equal(t, http.StatusOK, rec.Code)
++					var got gatewayModelsResponseForTest
++					require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &got))
++					require.NotNil(t, got.Data)
++					require.ElementsMatch(t, tc.want, modelIDsForTest(got.Data))
++				}
++			}
++		})
++	}
++}
++
++func TestGatewayModelsChannelDefaultAndRetrieve(t *testing.T) {
++	const groupID int64 = 45
++	group := &service.Group{ID: groupID, Platform: service.PlatformOpenAI}
++	allowed := openai.DefaultModels[0]
++	channel := service.Channel{
++		ID: 1, Status: service.StatusActive, GroupIDs: []int64{groupID}, RestrictModels: true,
++		ModelPricing: []service.ChannelModelPricing{{Platform: group.Platform, Models: []string{allowed.ID}}},
++	}
++	channels := service.NewChannelService(&poolAttemptFakeChannelRepo{
++		channels: []service.Channel{channel}, platforms: map[int64]string{groupID: group.Platform},
++	}, nil, nil, nil, nil)
++	// Several default IDs may share a billing name. Compare with the channel check.
++	original := append([]openai.Model(nil), openai.DefaultModels...)
++	var want []openai.Model
++	var blocked string
++	for _, m := range original {
++		if channels.IsModelRestricted(context.Background(), groupID, m.ID) {
++			blocked = m.ID
++			continue
++		}
++		want = append(want, m)
++	}
++	require.NotEmpty(t, blocked)
++	h := newGatewayModelsHandlerWithChannel(&gatewayModelsAccountRepoStub{}, channels)
++	get := func(id string) *httptest.ResponseRecorder {
++		rec := httptest.NewRecorder()
++		c, _ := gin.CreateTestContext(rec)
++		c.Request = httptest.NewRequest(http.MethodGet, "/v1/models", nil)
++		if id != "" {
++			c.Params = gin.Params{{Key: "model", Value: id}}
++		}
++		c.Set(string(middleware.ContextKeyAPIKey), &service.APIKey{Group: group})
++		h.Models(c)
++		return rec
++	}
++	rec := get("")
++	require.Equal(t, http.StatusOK, rec.Code)
++	var list struct{ Data []openai.Model }
++	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &list))
++	require.Equal(t, want, list.Data)
++	require.Equal(t, http.StatusNotFound, get(blocked).Code)
++	single := get(allowed.ID)
++	require.Equal(t, http.StatusOK, single.Code)
++	var got openai.Model
++	require.NoError(t, json.Unmarshal(single.Body.Bytes(), &got))
++	require.Equal(t, allowed, got)
++	require.Equal(t, original, openai.DefaultModels)
++}
++
++func TestGatewayModelsCompositeChannelRestriction(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++	const groupID int64 = 46
++
++	repo := &gatewayModelsAccountRepoStub{byGroup: map[int64][]service.Account{
++		groupID: {
++			{
++				ID: 1, Platform: service.PlatformDeepseek, Type: service.AccountTypeAPIKey,
++				Credentials: map[string]any{
++					"model_mapping": map[string]any{
++						"shared-alias":   "ds-internal",
++						"unpriced-on-ds": "ds-unpriced",
++						"pool-allowed":   "ds-pool-ok",
++						"pool-blocked":   "ds-pool-deny",
++					},
++				},
++			},
++			{
++				ID: 2, Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey,
++				Credentials: map[string]any{
++					"model_mapping": map[string]any{
++						"pool-allowed": "oa-pool-unpriced",
++						"pool-blocked": "oa-pool-deny",
++					},
++				},
++			},
++		},
++	}}
++
++	routes := &gatewayModelsRouteRepoStub{routes: []service.CompositeModelRoute{
++		{
++			ID: 1, GroupID: groupID, PublicModel: "rewritten-route",
++			MatchType: service.CompositeRouteMatchExact, TargetPlatform: service.PlatformOpenAI,
++			UpstreamModel: "gpt-5.4", Endpoint: service.CompositeRouteEndpointAny, Enabled: true,
++		},
++		{
++			ID: 2, GroupID: groupID, PublicModel: "blocked-route",
++			MatchType: service.CompositeRouteMatchExact, TargetPlatform: service.PlatformOpenAI,
++			UpstreamModel: "gpt-unpriced", Endpoint: service.CompositeRouteEndpointAny, Enabled: true,
++		},
++		{
++			ID: 3, GroupID: groupID, PublicModel: "chat-only-route",
++			MatchType: service.CompositeRouteMatchExact, TargetPlatform: service.PlatformOpenAI,
++			UpstreamModel: "gpt-5.4", Endpoint: service.CompositeRouteEndpointChatCompletions, Enabled: true,
++		},
++		{
++			ID: 4, GroupID: groupID, PublicModel: "split-ep-route",
++			MatchType: service.CompositeRouteMatchExact, TargetPlatform: service.PlatformAnthropic,
++			UpstreamModel: "claude-priced", Endpoint: service.CompositeRouteEndpointMessages, Enabled: true,
++		},
++		{
++			ID: 5, GroupID: groupID, PublicModel: "split-ep-route",
++			MatchType: service.CompositeRouteMatchExact, TargetPlatform: service.PlatformDeepseek,
++			UpstreamModel: "ds-route-unpriced", Endpoint: service.CompositeRouteEndpointResponses, Enabled: true,
++		},
++	}}
++
++	channel := service.Channel{
++		ID:                 1,
++		Status:             service.StatusActive,
++		GroupIDs:           []int64{groupID},
++		RestrictModels:     true,
++		BillingModelSource: service.BillingModelSourceChannelMapped,
++		// 高优先级平台 anthropic 的同名映射指向未定价目标，不得跨平台遮蔽 deepseek 账号归属的 shared-alias。
++		ModelMapping: map[string]map[string]string{
++			service.PlatformAnthropic: {"shared-alias": "anthropic-unpriced"},
++		},
++		ModelPricing: []service.ChannelModelPricing{
++			// openai 给 unpriced-on-ds 配了定价，但该模型在分组内归属 deepseek，不得跨平台漏放。
++			{Platform: service.PlatformOpenAI, Models: []string{"gpt-5.4", "unpriced-on-ds"}},
++			{Platform: service.PlatformDeepseek, Models: []string{"shared-alias", "pool-allowed"}},
++			{Platform: service.PlatformAnthropic, Models: []string{"claude-priced"}},
++		},
++	}
++
++	channels := service.NewChannelService(&poolAttemptFakeChannelRepo{
++		channels:  []service.Channel{channel},
++		platforms: map[int64]string{groupID: service.PlatformComposite},
++	}, nil, nil, nil, nil)
++	h := newGatewayModelsHandlerWithChannel(repo, channels, routes)
++	group := &service.Group{ID: groupID, Platform: service.PlatformComposite}
++
++	// 1. GET /v1/models：保留显式路由改写、未被跨平台映射遮蔽的别名、任一候选平台放行的池模型、可调用端点路由。
++	rec := httptest.NewRecorder()
++	c, _ := gin.CreateTestContext(rec)
++	c.Request = httptest.NewRequest(http.MethodGet, "/v1/models", nil)
++	c.Set(string(middleware.ContextKeyAPIKey), &service.APIKey{Group: group})
++	h.Models(c)
++	require.Equal(t, http.StatusOK, rec.Code)
++	var modelsResp gatewayModelsResponseForTest
++	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &modelsResp))
++	require.ElementsMatch(t, []string{
++		"rewritten-route",
++		"shared-alias",
++		"pool-allowed",
++		"chat-only-route",
++		"split-ep-route",
++	}, modelIDsForTest(modelsResp.Data))
++
++	// 2. GET /v1/models/:model：显式路由改写模型返回 200，受限模型返回 404。
++	retrieve := func(modelID string) int {
++		r := httptest.NewRecorder()
++		ctx, _ := gin.CreateTestContext(r)
++		ctx.Request = httptest.NewRequest(http.MethodGet, "/v1/models/"+modelID, nil)
++		ctx.Params = gin.Params{{Key: "model", Value: modelID}}
++		ctx.Set(string(middleware.ContextKeyAPIKey), &service.APIKey{Group: group})
++		h.Models(ctx)
++		return r.Code
++	}
++	require.Equal(t, http.StatusOK, retrieve("rewritten-route"))
++	require.Equal(t, http.StatusNotFound, retrieve("blocked-route"))
++	require.Equal(t, http.StatusNotFound, retrieve("unpriced-on-ds"))
++
++	// 3. CodexModels（Responses 端点作用域）：split-ep-route 在 responses 端点指向未定价模型，应被过滤；chat-only-route 本身不在 responses 目录中。
++	codexRec := httptest.NewRecorder()
++	codexCtx, _ := gin.CreateTestContext(codexRec)
++	codexCtx.Request = httptest.NewRequest(http.MethodGet, "/v1/models?format=codex", nil)
++	codexCtx.Set(string(middleware.ContextKeyAPIKey), &service.APIKey{Group: group})
++	h.CodexModels(codexCtx)
++	require.Equal(t, http.StatusOK, codexRec.Code)
++	var codexResp codexModelsResponseForTest
++	require.NoError(t, json.Unmarshal(codexRec.Body.Bytes(), &codexResp))
++	require.ElementsMatch(t, []string{
++		"rewritten-route",
++		"shared-alias",
++		"pool-allowed",
++	}, codexModelSlugsForTest(codexResp.Models))
++
++	// 4. BillingModelSourceUpstream：选号前无法静态决定账号映射后的上游模型，保留目录不误删。
++	upstreamChannel := channel
++	upstreamChannel.BillingModelSource = service.BillingModelSourceUpstream
++	upstreamChannels := service.NewChannelService(&poolAttemptFakeChannelRepo{
++		channels:  []service.Channel{upstreamChannel},
++		platforms: map[int64]string{groupID: service.PlatformComposite},
++	}, nil, nil, nil, nil)
++	upstreamHandler := newGatewayModelsHandlerWithChannel(repo, upstreamChannels, routes)
++	upRec := httptest.NewRecorder()
++	upCtx, _ := gin.CreateTestContext(upRec)
++	upCtx.Request = httptest.NewRequest(http.MethodGet, "/v1/models", nil)
++	upCtx.Set(string(middleware.ContextKeyAPIKey), &service.APIKey{Group: group})
++	upstreamHandler.Models(upCtx)
++	require.Equal(t, http.StatusOK, upRec.Code)
++	var upResp gatewayModelsResponseForTest
++	require.NoError(t, json.Unmarshal(upRec.Body.Bytes(), &upResp))
++	require.Contains(t, modelIDsForTest(upResp.Data), "unpriced-on-ds")
++	require.Contains(t, modelIDsForTest(upResp.Data), "blocked-route")
++
++	// 5. ForcePlatform 仅设置在 gin.Context 时，Handler 与渠道过滤平台作用域依然对齐。
++	forceRec := httptest.NewRecorder()
++	forceCtx, _ := gin.CreateTestContext(forceRec)
++	forceCtx.Request = httptest.NewRequest(http.MethodGet, "/v1/models", nil)
++	forceCtx.Set(string(middleware.ContextKeyAPIKey), &service.APIKey{Group: group})
++	forceCtx.Set(string(middleware.ContextKeyForcePlatform), service.PlatformOpenAI)
++	h.Models(forceCtx)
++	require.Equal(t, http.StatusOK, forceRec.Code)
++	var forceResp gatewayModelsResponseForTest
++	require.NoError(t, json.Unmarshal(forceRec.Body.Bytes(), &forceResp))
++	// repo 中 ID=2 的 OpenAI 账号仅声明了 pool-allowed / pool-blocked，均未在 openai 定价列表中。
++	require.Empty(t, modelIDsForTest(forceResp.Data))
++}
++
++func TestGatewayModelsCompositeEdgeCases(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++	const groupID int64 = 47
++
++	t.Run("exact any 路由遮蔽特定端点 prefix 路由且无对应平台账号不误放行", func(t *testing.T) {
++		repo := &gatewayModelsAccountRepoStub{byGroup: map[int64][]service.Account{
++			groupID: {{
++				ID: 1, Platform: service.PlatformDeepseek, Type: service.AccountTypeAPIKey,
++				Credentials: map[string]any{"model_mapping": map[string]any{"ds-ok": "ds-ok"}},
++			}},
++		}}
++		routes := &gatewayModelsRouteRepoStub{routes: []service.CompositeModelRoute{
++			// Exact any 路由（未定价）优先级高于特定端点的 prefix 路由（已定价），不应被 prefix 误放行。
++			{
++				ID: 1, GroupID: groupID, PublicModel: "team-exact",
++				MatchType: service.CompositeRouteMatchExact, TargetPlatform: service.PlatformDeepseek,
++				UpstreamModel: "ds-unpriced", Endpoint: service.CompositeRouteEndpointAny, Enabled: true,
++			},
++			{
++				ID: 2, GroupID: groupID, PublicModel: "team-",
++				MatchType: service.CompositeRouteMatchPrefix, TargetPlatform: service.PlatformOpenAI,
++				UpstreamModel: "gpt-5.4", Endpoint: service.CompositeRouteEndpointChatCompletions, Enabled: true,
++			},
++			// 组内无 openai 账号，responses 路由将 gpt-5.4 指向未定价 deepseek 模型，通用目录不应因 openai 渠道价误放行。
++			{
++				ID: 3, GroupID: groupID, PublicModel: "gpt-5.4",
++				MatchType: service.CompositeRouteMatchExact, TargetPlatform: service.PlatformDeepseek,
++				UpstreamModel: "ds-unpriced", Endpoint: service.CompositeRouteEndpointResponses, Enabled: true,
++			},
++		}}
++		channel := service.Channel{
++			ID: 1, Status: service.StatusActive, GroupIDs: []int64{groupID}, RestrictModels: true,
++			ModelPricing: []service.ChannelModelPricing{
++				{Platform: service.PlatformOpenAI, Models: []string{"gpt-5.4"}},
++				{Platform: service.PlatformDeepseek, Models: []string{"ds-ok"}},
++			},
++		}
++		channels := service.NewChannelService(&poolAttemptFakeChannelRepo{
++			channels: []service.Channel{channel}, platforms: map[int64]string{groupID: service.PlatformComposite},
++		}, nil, nil, nil, nil)
++		h := newGatewayModelsHandlerWithChannel(repo, channels, routes)
++		group := &service.Group{ID: groupID, Platform: service.PlatformComposite}
++
++		rec := httptest.NewRecorder()
++		c, _ := gin.CreateTestContext(rec)
++		c.Request = httptest.NewRequest(http.MethodGet, "/v1/models", nil)
++		c.Set(string(middleware.ContextKeyAPIKey), &service.APIKey{Group: group})
++		h.Models(c)
++		require.Equal(t, http.StatusOK, rec.Code)
++		var resp gatewayModelsResponseForTest
++		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
++		require.Equal(t, []string{"ds-ok"}, modelIDsForTest(resp.Data))
++	})
++
++	t.Run("空账号 composite 默认目录与混合调度 Antigravity 按探测器平台过滤", func(t *testing.T) {
++		allowedOpenAI := openai.DefaultModels[0].ID
++		channel := service.Channel{
++			ID: 1, Status: service.StatusActive, GroupIDs: []int64{groupID}, RestrictModels: true,
++			ModelPricing: []service.ChannelModelPricing{
++				{Platform: service.PlatformOpenAI, Models: []string{allowedOpenAI}},
++			},
++		}
++		channels := service.NewChannelService(&poolAttemptFakeChannelRepo{
++			channels: []service.Channel{channel}, platforms: map[int64]string{groupID: service.PlatformComposite},
++		}, nil, nil, nil, nil)
++		h := newGatewayModelsHandlerWithChannel(&gatewayModelsAccountRepoStub{}, channels)
++		group := &service.Group{ID: groupID, Platform: service.PlatformComposite}
++
++		rec := httptest.NewRecorder()
++		c, _ := gin.CreateTestContext(rec)
++		c.Request = httptest.NewRequest(http.MethodGet, "/v1/models", nil)
++		c.Set(string(middleware.ContextKeyAPIKey), &service.APIKey{Group: group})
++		h.Models(c)
++		require.Equal(t, http.StatusOK, rec.Code)
++		var resp gatewayModelsResponseForTest
++		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
++		ids := modelIDsForTest(resp.Data)
++		require.Contains(t, ids, allowedOpenAI)
++		for _, id := range ids {
++			require.False(t, channels.IsModelRestricted(
++				service.WithResolvedTargetPlatform(context.Background(), service.PlatformOpenAI),
++				groupID, id,
++			))
++		}
++
++		// 混合调度 Antigravity 账号（空 model_mapping）在 composite 下按探测器平台（anthropic/gemini）检查渠道定价。
++		mixedRepo := &gatewayModelsAccountRepoStub{byGroup: map[int64][]service.Account{
++			groupID: {{
++				ID: 9, Platform: service.PlatformAntigravity, Type: service.AccountTypeOAuth,
++				Extra: map[string]any{"mixed_scheduling": true},
++			}},
++		}}
++		mixedChannel := service.Channel{
++			ID: 2, Status: service.StatusActive, GroupIDs: []int64{groupID}, RestrictModels: true,
++			ModelPricing: []service.ChannelModelPricing{
++				{Platform: service.PlatformAnthropic, Models: []string{"claude-sonnet-4-6"}},
++			},
++		}
++		mixedChannels := service.NewChannelService(&poolAttemptFakeChannelRepo{
++			channels: []service.Channel{mixedChannel}, platforms: map[int64]string{groupID: service.PlatformComposite},
++		}, nil, nil, nil, nil)
++		mixedHandler := newGatewayModelsHandlerWithChannel(mixedRepo, mixedChannels)
++		mixedRec := httptest.NewRecorder()
++		mixedCtx, _ := gin.CreateTestContext(mixedRec)
++		mixedCtx.Request = httptest.NewRequest(http.MethodGet, "/v1/models", nil)
++		mixedCtx.Set(string(middleware.ContextKeyAPIKey), &service.APIKey{Group: group})
++		mixedHandler.Models(mixedCtx)
++		require.Equal(t, http.StatusOK, mixedRec.Code)
++		var mixedResp gatewayModelsResponseForTest
++		require.NoError(t, json.Unmarshal(mixedRec.Body.Bytes(), &mixedResp))
++		require.Equal(t, []string{"claude-sonnet-4-6"}, modelIDsForTest(mixedResp.Data))
++	})
++}
+diff --git a/backend/internal/handler/gateway_models_test.go b/backend/internal/handler/gateway_models_test.go
+index 81b87a83a..a5e11f2d6 100644
+--- a/backend/internal/handler/gateway_models_test.go
++++ b/backend/internal/handler/gateway_models_test.go
+@@ -169,6 +169,10 @@ func (s *gatewayModelsAccountRepoStub) ListModelAvailabilityCandidates(ctx conte
+ }
+ 
+ func newGatewayModelsHandlerForTest(repo service.AccountRepository, routeRepo ...service.CompositeModelRouteRepository) *GatewayHandler {
++	return newGatewayModelsHandlerWithChannel(repo, nil, routeRepo...)
++}
++
++func newGatewayModelsHandlerWithChannel(repo service.AccountRepository, channels *service.ChannelService, routeRepo ...service.CompositeModelRouteRepository) *GatewayHandler {
+ 	var resolver *service.CompositeRouteResolver
+ 	if len(routeRepo) > 0 {
+ 		resolver = service.NewCompositeRouteResolver(routeRepo[0])
+@@ -177,7 +181,7 @@ func newGatewayModelsHandlerForTest(repo service.AccountRepository, routeRepo ..
+ 		gatewayService: service.NewGatewayService(
+ 			repo,
+ 			nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil,
+-			nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, resolver, nil, nil,
++			nil, nil, nil, nil, nil, nil, nil, nil, nil, channels, nil, resolver, nil, nil,
+ 		),
+ 	}
+ }
+diff --git a/backend/internal/service/channel_model_listing.go b/backend/internal/service/channel_model_listing.go
+new file mode 100644
+index 000000000..bfb4f307e
+--- /dev/null
++++ b/backend/internal/service/channel_model_listing.go
+@@ -0,0 +1,298 @@
++package service
++
++import (
++	"context"
++	"slices"
++	"strings"
++)
++
++// ChannelModelFilter 按渠道的调度前规则筛选公开模型，nil 表示不限制。
++type ChannelModelFilter func(string) bool
++
++// FilterIDs 保留公开别名和原顺序，不修改共享目录切片。
++func (f ChannelModelFilter) FilterIDs(ids []string) []string {
++	if f == nil {
++		return ids
++	}
++	out := make([]string, 0, len(ids))
++	for _, id := range ids {
++		if f(id) {
++			out = append(out, id)
++		}
++	}
++	return out
++}
++
++// ChannelModelFilter 只用于客户端目录，在分组筛选和默认模型补全后执行。
++// 不改变账号模型缓存和管理端的映射候选项。
++func (s *GatewayService) ChannelModelFilter(ctx context.Context, groupID *int64) ChannelModelFilter {
++	return s.channelModelFilterForEndpoint(ctx, groupID, "")
++}
++
++// CodexChannelModelFilter 按 Codex Responses 端点作用域筛选公开模型目录。
++func (s *GatewayService) CodexChannelModelFilter(ctx context.Context, groupID *int64) ChannelModelFilter {
++	return s.channelModelFilterForEndpoint(ctx, groupID, CompositeRouteEndpointResponses)
++}
++
++func (s *GatewayService) channelModelFilterForEndpoint(ctx context.Context, groupID *int64, endpoint string) ChannelModelFilter {
++	if s == nil || groupID == nil || s.channelService == nil {
++		return nil
++	}
++	lk := s.channelService.lookupListingChannel(ctx, *groupID)
++	if lk == nil {
++		return nil
++	}
++	if lk.platform == PlatformComposite {
++		return s.compositeChannelModelFilter(ctx, lk, *groupID, endpoint)
++	}
++	return func(id string) bool {
++		return allowsChannelListingModel(lk, *groupID, lk.platform, id)
++	}
++}
++
++func (s *ChannelService) modelListingFilter(ctx context.Context, groupID int64) ChannelModelFilter {
++	lk := s.lookupListingChannel(ctx, groupID)
++	if lk == nil {
++		return nil
++	}
++	return func(id string) bool {
++		return allowsChannelListingModel(lk, groupID, lk.platform, id)
++	}
++}
++
++func (s *ChannelService) lookupListingChannel(ctx context.Context, groupID int64) *channelLookup {
++	if s == nil {
++		return nil
++	}
++	lk, err := s.lookupGroupChannel(ctx, groupID)
++	if err != nil || lk == nil || !lk.channel.RestrictModels {
++		return nil
++	}
++	// upstream 计费依赖选中账号的映射，与调度前检查一致，留到逐账号调度时判断。
++	if lk.channel.BillingModelSource == BillingModelSourceUpstream {
++		return nil
++	}
++	return lk
++}
++
++func allowsChannelListingModel(lk *channelLookup, groupID int64, platform, id string) bool {
++	if platform == PlatformAnthropic {
++		id = normalizeClaudeCodeLongContextModel(id)
++	}
++	mapping := resolveMappingForPlatform(lk, groupID, platform, id)
++	billed := billingModelForRestriction(mapping.BillingModelSource, id, mapping.MappedModel)
++	return billed == "" || !checkRestrictedForPlatform(lk, groupID, platform, billed)
++}
++
++// compositeChannelModelFilter 对齐 composite 分组调度前的路由解析与平台作用域检查：
++// 1. 显式路由按目标平台与改写后的 UpstreamModel 检查渠道映射及定价；
++// 2. 账号归属与多平台候选池按实际声明平台隔离检查（任一候选平台放行即保留），防止跨平台映射遮蔽或定价漏放；
++// 3. 未声明的模型回退内置平台探测器，在其对应平台作用域内校验。
++func (s *GatewayService) compositeChannelModelFilter(
++	ctx context.Context,
++	lk *channelLookup,
++	groupID int64,
++	endpoint string,
++) ChannelModelFilter {
++	var enabledRoutes []CompositeModelRoute
++	routesLoaded := true
++	if s.compositeResolver != nil && s.compositeResolver.repo != nil {
++		rawRoutes, err := s.compositeResolver.repo.ListByGroup(ctx, groupID, false)
++		if err != nil {
++			routesLoaded = false
++		} else {
++			enabledRoutes = make([]CompositeModelRoute, 0, len(rawRoutes))
++			for _, route := range rawRoutes {
++				if route.Enabled {
++					enabledRoutes = append(enabledRoutes, route)
++				}
++			}
++		}
++	}
++
++	var accounts []Account
++	accountsLoaded := true
++	if s.accountRepo != nil {
++		var err error
++		accounts, err = s.accountRepo.ListModelAvailabilityCandidates(ctx, &groupID, compositeOwnershipQueryPlatforms(), false)
++		if err != nil {
++			accountsLoaded = false
++		}
++	}
++
++	normalizedEndpoint := ""
++	if strings.TrimSpace(endpoint) != "" {
++		normalizedEndpoint = normalizeCompositeRouteEndpoint(endpoint)
++	}
++
++	return func(id string) bool {
++		id = strings.TrimSpace(id)
++		if id == "" {
++			return false
++		}
++
++		if normalizedEndpoint != "" {
++			if routesLoaded {
++				if route, ok := matchCompositeRoute(enabledRoutes, id, normalizedEndpoint); ok {
++					return allowsCompositeRouteTarget(lk, groupID, route, id)
++				}
++			}
++			allowed, resolved := allowsCompositeNonRouteModel(lk, groupID, accounts, accountsLoaded, id, false)
++			if !resolved && !routesLoaded {
++				return true
++			}
++			return allowed
++		}
++
++		if routesLoaded {
++			hasAnyRoute, specificEndpoints := matchingCompositeRouteEndpoints(enabledRoutes, id)
++			if hasAnyRoute || len(specificEndpoints) > 0 {
++				if hasAnyRoute {
++					if route, ok := matchCompositeRoute(enabledRoutes, id, CompositeRouteEndpointAny); ok &&
++						allowsCompositeRouteTarget(lk, groupID, route, id) {
++						return true
++					}
++				}
++				for _, ep := range specificEndpoints {
++					if route, ok := matchCompositeRoute(enabledRoutes, id, ep); ok &&
++						allowsCompositeRouteTarget(lk, groupID, route, id) {
++						return true
++					}
++				}
++				if hasAnyRoute {
++					return false
++				}
++				allowed, _ := allowsCompositeNonRouteModel(lk, groupID, accounts, accountsLoaded, id, true)
++				return allowed
++			}
++		}
++
++		allowed, resolved := allowsCompositeNonRouteModel(lk, groupID, accounts, accountsLoaded, id, false)
++		if !resolved && !routesLoaded {
++			return true
++		}
++		return allowed
++	}
++}
++
++func matchingCompositeRouteEndpoints(routes []CompositeModelRoute, model string) (bool, []string) {
++	hasAny := false
++	var specific []string
++	for _, route := range routes {
++		publicModel := strings.TrimSpace(route.PublicModel)
++		if publicModel == "" {
++			continue
++		}
++		matched := false
++		switch normalizeCompositeRouteMatchType(route.MatchType) {
++		case CompositeRouteMatchPrefix:
++			matched = strings.HasPrefix(model, publicModel)
++		case CompositeRouteMatchExact:
++			matched = model == publicModel
++		}
++		if !matched {
++			continue
++		}
++		ep := normalizeCompositeRouteEndpoint(route.Endpoint)
++		if ep == CompositeRouteEndpointAny {
++			hasAny = true
++			continue
++		}
++		if !slices.Contains(specific, ep) {
++			specific = append(specific, ep)
++		}
++	}
++	return hasAny, specific
++}
++
++func allowsCompositeRouteTarget(lk *channelLookup, groupID int64, route CompositeModelRoute, publicModel string) bool {
++	upstreamModel := strings.TrimSpace(route.UpstreamModel)
++	if upstreamModel == "" {
++		upstreamModel = publicModel
++	}
++	targetPlatform := strings.TrimSpace(route.TargetPlatform)
++	if isConcreteRequestPlatform(targetPlatform) {
++		return allowsChannelListingModel(lk, groupID, targetPlatform, upstreamModel)
++	}
++	if detected, ok := DetectModelPlatform(upstreamModel); ok {
++		return allowsChannelListingModel(lk, groupID, detected, upstreamModel)
++	}
++	return allowsChannelListingModel(lk, groupID, PlatformComposite, upstreamModel)
++}
++
++func allowsCompositeNonRouteModel(
++	lk *channelLookup,
++	groupID int64,
++	accounts []Account,
++	accountsLoaded bool,
++	id string,
++	requireServable bool,
++) (allowed bool, resolved bool) {
++	if !accountsLoaded {
++		if detected, ok := DetectModelPlatform(id); ok {
++			return allowsChannelListingModel(lk, groupID, detected, id), true
++		}
++		return true, false
++	}
++
++	claimed := compositeAccountClaimPlatforms(accounts, id)
++	if len(claimed) > 0 {
++		for _, platform := range claimed {
++			if allowsChannelListingModel(lk, groupID, platform, id) {
++				return true, true
++			}
++		}
++		return false, true
++	}
++
++	detected, ok := DetectModelPlatform(id)
++	if !ok {
++		return false, false
++	}
++	if requireServable && !compositeHasFallbackDetectorAccount(accounts, detected, id) {
++		return false, true
++	}
++	return allowsChannelListingModel(lk, groupID, detected, id), true
++}
++
++func compositeAccountClaimPlatforms(accounts []Account, model string) []string {
++	var strong []string
++	var wildcard []string
++	for i := range accounts {
++		account := &accounts[i]
++		platform := strings.TrimSpace(account.Platform)
++		if !isConcreteRequestPlatform(platform) {
++			continue
++		}
++		switch CompositeAccountClaimStrength(account, model) {
++		case CompositeClaimExplicit:
++			if !slices.Contains(strong, platform) {
++				strong = append(strong, platform)
++			}
++		case CompositeClaimWildcard:
++			if !slices.Contains(wildcard, platform) {
++				wildcard = append(wildcard, platform)
++			}
++		}
++	}
++	if len(strong) > 0 {
++		return normalizeCompositeCandidatePlatforms(strong)
++	}
++	return normalizeCompositeCandidatePlatforms(wildcard)
++}
++
++func compositeHasFallbackDetectorAccount(accounts []Account, detectedPlatform, model string) bool {
++	if len(accounts) == 0 {
++		return true
++	}
++	if detectedPlatform != PlatformAnthropic && detectedPlatform != PlatformGemini {
++		return false
++	}
++	for i := range accounts {
++		account := &accounts[i]
++		if account.Platform == PlatformAntigravity && account.IsMixedSchedulingEnabled() && account.IsModelSupported(model) {
++			return true
++		}
++	}
++	return false
++}
+diff --git a/backend/internal/service/channel_model_listing_test.go b/backend/internal/service/channel_model_listing_test.go
+new file mode 100644
+index 000000000..485c04f6b
+--- /dev/null
++++ b/backend/internal/service/channel_model_listing_test.go
+@@ -0,0 +1,44 @@
++//go:build unit
++
++package service
++
++import (
++	"context"
++	"net/http"
++	"testing"
++
++	"github.com/stretchr/testify/require"
++)
++
++func TestChannelModelFilterPinnedAndCodexETag(t *testing.T) {
++	ctx := context.Background()
++	account := newCodexModelsAPIKeyTestAccount("https://models.example/v1")
++	account.Status, account.Schedulable = StatusActive, true
++	s := newCodexModelsAPIKeyTestService(&codexModelsHTTPUpstreamStub{do: func(*http.Request, string, int64, int) (*http.Response, error) {
++		return ordinaryModelsUpstreamResponse(`{"data":[{"id":"public","extra":true},{"id":"other"}]}`), nil
++	}})
++	group := &Group{ID: 10, Platform: PlatformOpenAI, CodexModelsManifestConfig: GroupCodexModelsManifestConfig{Enabled: true, AccountIDs: []int64{account.ID}}}
++	s.accountRepo = splitCodexModelsAccountRepo{all: map[int64][]Account{group.ID: {*account}}}
++	initial, _, err := s.FetchPinnedOpenAIModelsList(ctx, group, 1, "")
++	require.NoError(t, err)
++	require.Contains(t, string(initial.Body), "other")
++	channel := Channel{ID: 1, Status: StatusActive, GroupIDs: []int64{group.ID}, RestrictModels: true,
++		ModelPricing: []ChannelModelPricing{{Platform: group.Platform, Models: []string{"public"}}},
++	}
++	s.channelService = newTestChannelService(makeStandardRepo(channel, map[int64]string{group.ID: group.Platform}))
++	filtered, _, err := s.FetchPinnedOpenAIModelsList(ctx, group, 1, initial.ETag)
++	require.NoError(t, err)
++	require.False(t, filtered.NotModified)
++	require.NotEqual(t, initial.ETag, filtered.ETag)
++	require.JSONEq(t, `{"object":"list","data":[{"id":"public","object":"model","created":0,"owned_by":"openai","extra":true}]}`, string(filtered.Body))
++	again, _, err := s.FetchPinnedOpenAIModelsList(ctx, group, 1, filtered.ETag)
++	require.NoError(t, err)
++	require.True(t, again.NotModified)
++
++	body := []byte(`{"models":[{"slug":"public","extra":true},{"slug":"other"}],"metadata":{"version":1}}`)
++	manifest := &OpenAIModelsResponse{Body: body, ETag: codexModelsManifestBodyETag(body)}
++	require.NoError(t, s.MergeGroupConfiguredCodexModels(ctx, group, manifest, manifest.ETag))
++	require.False(t, manifest.NotModified)
++	require.JSONEq(t, `{"models":[{"slug":"public","extra":true}],"metadata":{"version":1}}`, string(manifest.Body))
++	require.Equal(t, codexModelsManifestBodyETag(manifest.Body), manifest.ETag)
++}
+diff --git a/backend/internal/service/channel_service.go b/backend/internal/service/channel_service.go
+index 5bcca5449..8bd4db614 100644
+--- a/backend/internal/service/channel_service.go
++++ b/backend/internal/service/channel_service.go
+@@ -648,6 +648,10 @@ func (s *ChannelService) ResolveChannelMappingAndRestrict(ctx context.Context, g
+ // resolveMapping 基于已查找的渠道信息解析模型映射。
+ // antigravity 分组依次尝试所有匹配平台，确保跨平台同名映射各自独立。
+ func resolveMapping(lk *channelLookup, groupID int64, model string) ChannelMappingResult {
++	return resolveMappingForPlatform(lk, groupID, lk.platform, model)
++}
++
++func resolveMappingForPlatform(lk *channelLookup, groupID int64, platform, model string) ChannelMappingResult {
+ 	// lk.channel 来自已装填的缓存，BillingModelSource 已在 populateChannelCache 阶段归一化，
+ 	// 这里无需重复兜底。
+ 	result := ChannelMappingResult{
+@@ -657,7 +661,7 @@ func resolveMapping(lk *channelLookup, groupID int64, model string) ChannelMappi
+ 	}
+ 
+ 	modelLower := strings.ToLower(model)
+-	if mapped := lookupMappingAcrossPlatforms(lk.cache, groupID, lk.platform, modelLower); mapped != "" {
++	if mapped := lookupMappingAcrossPlatforms(lk.cache, groupID, platform, modelLower); mapped != "" {
+ 		result.MappedModel = mapped
+ 		result.Mapped = true
+ 	}
+@@ -669,20 +673,24 @@ func resolveMapping(lk *channelLookup, groupID int64, model string) ChannelMappi
+ // 只在本平台的定价列表中查找；匹配顺序与 lookupChannelPricingNormalized 对齐
+ // （字面 → Codex 归一 → 剥 ":tag"），避免基础名渠道价能计费却被模型限制误拦截。
+ func checkRestricted(lk *channelLookup, groupID int64, model string) bool {
++	return checkRestrictedForPlatform(lk, groupID, lk.platform, model)
++}
++
++func checkRestrictedForPlatform(lk *channelLookup, groupID int64, platform, model string) bool {
+ 	if !lk.channel.RestrictModels {
+ 		return false
+ 	}
+ 	modelLower := strings.ToLower(strings.TrimSpace(model))
+-	if lookupPricingAcrossPlatforms(lk.cache, groupID, lk.platform, modelLower) != nil {
++	if lookupPricingAcrossPlatforms(lk.cache, groupID, platform, modelLower) != nil {
+ 		return false
+ 	}
+ 	if normalized := normalizeKnownOpenAICodexModel(model); normalized != "" && !strings.EqualFold(normalized, strings.TrimSpace(model)) {
+-		if lookupPricingAcrossPlatforms(lk.cache, groupID, lk.platform, strings.ToLower(normalized)) != nil {
++		if lookupPricingAcrossPlatforms(lk.cache, groupID, platform, strings.ToLower(normalized)) != nil {
+ 			return false
+ 		}
+ 	}
+ 	if stripped, ok := normalizePricingModelNameForLookup(model); ok {
+-		if lookupPricingAcrossPlatforms(lk.cache, groupID, lk.platform, strings.ToLower(stripped)) != nil {
++		if lookupPricingAcrossPlatforms(lk.cache, groupID, platform, strings.ToLower(stripped)) != nil {
+ 			return false
+ 		}
+ 	}
+diff --git a/backend/internal/service/openai_codex_models_fallback.go b/backend/internal/service/openai_codex_models_fallback.go
+index 5140c6b55..a7a6dcbf5 100644
+--- a/backend/internal/service/openai_codex_models_fallback.go
++++ b/backend/internal/service/openai_codex_models_fallback.go
+@@ -37,6 +37,9 @@ func (s *OpenAIGatewayService) BuildLocalCodexModelsFallbackManifest(
+ 		}
+ 	}
+ 	modelIDs := localCodexFallbackModelIDs(group, visible)
++	if s != nil {
++		modelIDs = s.channelService.modelListingFilter(ctx, group.ID).FilterIDs(modelIDs)
++	}
+ 	if len(modelIDs) == 0 {
+ 		return nil, false, nil
+ 	}
+diff --git a/backend/internal/service/openai_codex_models_service.go b/backend/internal/service/openai_codex_models_service.go
+index fada2de73..f1094caeb 100644
+--- a/backend/internal/service/openai_codex_models_service.go
++++ b/backend/internal/service/openai_codex_models_service.go
+@@ -159,6 +159,7 @@ func (s *OpenAIGatewayService) BuildGroupConfiguredCodexModelsManifest(
+ 		nil,
+ 		group.ModelAllowlist.Models,
+ 		group.ModelAllowlistEnabled(),
++		s.channelService.modelListingFilter(ctx, group.ID),
+ 		false,
+ 	)
+ 	if err != nil {
+@@ -205,6 +206,7 @@ func (s *OpenAIGatewayService) MergeGroupConfiguredCodexModels(
+ 		configuredModels,
+ 		group.ModelAllowlist.Models,
+ 		group.ModelAllowlistEnabled(),
++		s.channelService.modelListingFilter(ctx, group.ID),
+ 		group.CodexModelsManifestConfig.KeepHiddenAutoModes,
+ 	)
+ 	if err != nil {
+@@ -1523,6 +1525,7 @@ func mergeConfiguredCodexModelsManifest(
+ 	configuredModels []string,
+ 	selectedModels []string,
+ 	filterBySelection bool,
++	channelFilter ChannelModelFilter,
+ 	keepHiddenAutoModes bool,
+ ) ([]byte, bool, error) {
+ 	var envelope map[string]json.RawMessage
+@@ -1543,6 +1546,9 @@ func mergeConfiguredCodexModelsManifest(
+ 	}
+ 	// 白名单条目匹配统一走 GroupModelAllowlist.Allows（通配条目按前缀展开）。
+ 	allowlist := GroupModelAllowlist{Enabled: filterBySelection, Models: selectedModels}
++	allowed := func(id string) bool {
++		return (!filterBySelection || allowlist.Allows(id)) && (channelFilter == nil || channelFilter(id))
++	}
+ 	seen := make(map[string]struct{}, len(upstreamModels)+len(configuredModels))
+ 	merged := make([]json.RawMessage, 0, len(upstreamModels)+len(configuredModels))
+ 	changed := false
+@@ -1551,7 +1557,7 @@ func mergeConfiguredCodexModelsManifest(
+ 			Slug string `json:"slug"`
+ 		}
+ 		if err := json.Unmarshal(rawModel, &descriptor); err != nil || strings.TrimSpace(descriptor.Slug) == "" {
+-			if filterBySelection {
++			if filterBySelection || channelFilter != nil {
+ 				changed = true
+ 				continue
+ 			}
+@@ -1563,7 +1569,7 @@ func mergeConfiguredCodexModelsManifest(
+ 			changed = true
+ 			continue
+ 		}
+-		if filterBySelection && !allowlist.Allows(descriptor.Slug) {
++		if !allowed(descriptor.Slug) {
+ 			changed = true
+ 			continue
+ 		}
+@@ -1597,7 +1603,7 @@ func mergeConfiguredCodexModelsManifest(
+ 		if isCodexDedicatedMediaModel(modelID) {
+ 			continue
+ 		}
+-		if filterBySelection && !allowlist.Allows(modelID) {
++		if !allowed(modelID) {
+ 			continue
+ 		}
+ 		if strings.HasPrefix(modelID, codexAutoModelPrefix) {
+diff --git a/backend/internal/service/openai_models_list.go b/backend/internal/service/openai_models_list.go
+index ca325212b..459aae30d 100644
+--- a/backend/internal/service/openai_models_list.go
++++ b/backend/internal/service/openai_models_list.go
+@@ -360,7 +360,10 @@ func (s *OpenAIGatewayService) FetchPinnedOpenAIModelsList(ctx context.Context,
+ 		}
+ 	}
+ 	if group.ModelAllowlistEnabled() {
+-		models = selectModelCatalogEntries(byID, group.ModelAllowlist.FilterForListing(modelIDs))
++		modelIDs = group.ModelAllowlist.FilterForListing(modelIDs)
++	}
++	if filter := s.channelService.modelListingFilter(ctx, group.ID); filter != nil || group.ModelAllowlistEnabled() {
++		models = selectModelCatalogEntries(byID, filter.FilterIDs(modelIDs))
+ 	}
+ 	body, err := json.Marshal(struct {
+ 		Object string            `json:"object"`

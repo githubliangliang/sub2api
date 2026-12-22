@@ -1,0 +1,1302 @@
+diff --git a/backend/internal/handler/openai_gateway_handler.go b/backend/internal/handler/openai_gateway_handler.go
+index 1bf1c63b5..c68e9f37b 100644
+--- a/backend/internal/handler/openai_gateway_handler.go
++++ b/backend/internal/handler/openai_gateway_handler.go
+@@ -725,6 +725,8 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
+ 
+ 	maxAccountSwitches := h.maxAccountSwitches
+ 	switchCount := 0
++	videoCompatSkipCount := 0
++	const maxVideoCompatSkips = 64
+ 	firstOutputTimeoutSwitchCount := 0
+ 	profitVetoCount := 0
+ 	failedAccountIDs := make(map[int64]struct{})
+@@ -819,6 +821,12 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
+ 						h.handleStreamingAwareError(c, http.StatusBadRequest, "invalid_request_error", fmt.Sprintf("model %s does not support video_read", sparkModel), streamStarted)
+ 						return
+ 					}
++					if planMsg, unsupported := h.gatewayService.OpenAIVideoReadPlanToolUnsupported(selectionCtx, apiKey, forwardModel); unsupported {
++						service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalModelConfiguration)
++						service.SetOpsUpstreamError(c, http.StatusUnprocessableEntity, planMsg, "")
++						h.handleStreamingAwareError(c, http.StatusUnprocessableEntity, "invalid_request_error", planMsg, streamStarted)
++						return
++					}
+ 					if h.gatewayService.OpenAIVideoReadLacksCompatibleCredential(selectionCtx, apiKey) {
+ 						service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalModelConfiguration)
+ 						h.handleStreamingAwareError(c, http.StatusUnprocessableEntity, "invalid_request_error", openaivideo.ErrUnsupported.Error(), streamStarted)
+@@ -1201,14 +1209,30 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
+ 					}
+ 					h.gatewayService.RecordOpenAIAccountSwitch()
+ 					failedAccountIDs[account.ID] = struct{}{}
+-					lastFailoverErr = failoverErr
++					if lastFailoverErr == nil ||
++						lastFailoverErr.Stage == service.GatewayFailureStageRequestCompatibility ||
++						failoverErr.Stage != service.GatewayFailureStageRequestCompatibility {
++						lastFailoverErr = failoverErr
++					}
++					if failoverErr.Reason == service.OpenAIVideoReadToolUnsupportedReason {
++						videoCompatSkipCount++
++						if videoCompatSkipCount > maxVideoCompatSkips {
++							h.handleFailoverExhausted(c, lastFailoverErr, streamStarted)
++							return
++						}
++						reqLog.Debug("openai.account_skipped_video_tool_unsupported",
++							zap.Int64("account_id", account.ID),
++							zap.Int("compat_skip_count", videoCompatSkipCount),
++						)
++						continue
++					}
+ 					if switchCount >= maxAccountSwitches {
+-						h.handleFailoverExhausted(c, failoverErr, streamStarted)
++						h.handleFailoverExhausted(c, lastFailoverErr, streamStarted)
+ 						return
+ 					}
+ 					switchCount++
+ 					if h.gatewayService.ShouldStopOpenAIOAuth429Failover(account, failoverErr.StatusCode, switchCount, &oauth429FailoverState) {
+-						h.handleFailoverExhausted(c, failoverErr, streamStarted)
++						h.handleFailoverExhausted(c, lastFailoverErr, streamStarted)
+ 						return
+ 					}
+ 					failoverSwitchFields := []zap.Field{
+@@ -4259,6 +4283,20 @@ func (h *OpenAIGatewayHandler) handleFailoverExhausted(c *gin.Context, failoverE
+ 		h.handleStreamingAwareError(c, failoverErr.ClientStatusCode, "invalid_request_error", failoverErr.ClientMessage, streamStarted)
+ 		return
+ 	}
++	if failoverErr.Reason == service.OpenAIVideoReadToolUnsupportedReason {
++		status := failoverErr.ClientStatusCode
++		if status <= 0 {
++			status = http.StatusUnprocessableEntity
++		}
++		message := strings.TrimSpace(failoverErr.ClientMessage)
++		if message == "" {
++			message = service.OpenAIVideoReadToolUnsupportedMessage
++		}
++		service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalModelConfiguration)
++		service.SetOpsUpstreamError(c, status, message, "")
++		h.handleStreamingAwareError(c, status, "invalid_request_error", message, streamStarted)
++		return
++	}
+ 	applyRateLimitRetryAfter(c, failoverErr, h.cfg)
+ 	if failoverErr.IsOpenAIRequestBodyTooLarge() {
+ 		// An operator-configured passthrough rule wins over the built-in body
+diff --git a/backend/internal/pkg/openaivideo/errors.go b/backend/internal/pkg/openaivideo/errors.go
+index 90c90738d..e63e5adb5 100644
+--- a/backend/internal/pkg/openaivideo/errors.go
++++ b/backend/internal/pkg/openaivideo/errors.go
+@@ -87,6 +87,11 @@ var ErrIdleTimeout = errors.New("openaivideo: upstream stream idle timeout")
+ // follow-up window probes past the end of the clip).
+ var ErrNoVideoFrames = errors.New("openaivideo: video_view returned no frames")
+ 
++// ErrVideoToolUnsupported reports that the upstream OAuth account's MCP runtime
++// does not expose the hosted video_understanding.video_view tool (for example,
++// on plans or workspaces where OpenAI has not enabled video_understanding).
++var ErrVideoToolUnsupported = errors.New("openaivideo: video_understanding tool is not available on upstream account")
++
+ // NewFrameBudgetExceededError returns the request-scoped TurnError reported
+ // when sampled video frames exceed the per-request frame memory budget.
+ func NewFrameBudgetExceededError() TurnError {
+@@ -142,6 +147,9 @@ func IsAccountNeutralError(err error) bool {
+ 	if err == nil {
+ 		return false
+ 	}
++	if errors.Is(err, ErrVideoToolUnsupported) {
++		return true
++	}
+ 	if _, ok := errors.AsType[ModerationError](err); ok {
+ 		return true
+ 	}
+@@ -160,6 +168,9 @@ func VideoFailure(ctx context.Context, err error) error {
+ 	if ctx != nil && ctx.Err() != nil {
+ 		return ctx.Err()
+ 	}
++	if errors.Is(err, ErrVideoToolUnsupported) {
++		return ErrVideoToolUnsupported
++	}
+ 	if modErr, ok := errors.AsType[ModerationError](err); ok {
+ 		return modErr
+ 	}
+diff --git a/backend/internal/pkg/openaivideo/remote.go b/backend/internal/pkg/openaivideo/remote.go
+index 230796f99..fbe655bb4 100644
+--- a/backend/internal/pkg/openaivideo/remote.go
++++ b/backend/internal/pkg/openaivideo/remote.go
+@@ -100,6 +100,7 @@ type Remote struct {
+ 	Do                     HTTPDoFunc
+ 	Token                  string
+ 	AccountID              string
++	UserAgent              string
+ 	FedRAMP                bool
+ 	HeaderTimeout          time.Duration
+ 	IdleReadTimeout        time.Duration
+@@ -307,6 +308,79 @@ func (r Remote) View(ctx context.Context, ref string, start, end, fps float64) (
+ 	return frames, nil
+ }
+ 
++const (
++	maxToolsListPages         = 8
++	maxToolsListResponseBytes = 8 << 20
++)
++
++// ProbeVideoTool checks whether the upstream OAuth account's MCP runtime
++// currently exposes video_understanding.video_view before uploading any media
++// bytes. It tries a single-RTT stateless tools/list call first and falls back
++// to an explicit initialize handshake only when the server rejects uninitialized
++// stateless tool listing.
++func (r Remote) ProbeVideoTool(ctx context.Context) (bool, error) {
++	if err := r.checkReady(); err != nil {
++		return false, err
++	}
++	probeCtx, cancel := withStageTimeout(ctx, createTimeout)
++	defer cancel()
++
++	normalizeProbeErr := func(err error) error {
++		if err == nil {
++			return nil
++		}
++		if ctx != nil && ctx.Err() != nil {
++			return ctx.Err()
++		}
++		if statusErr, ok := errors.AsType[UpstreamStatusError](err); ok && !statusErr.BeforeUpload() {
++			return NewPreUploadStatusError(statusErr.StatusCode(), statusErr.ResponseHeaders(), statusErr.ResponseBody())
++		}
++		return err
++	}
++
++	lease := WorkingLeaseFromContext(ctx)
++	if lease != nil {
++		defer lease.ClearReadBytes()
++	}
++
++	fastSession := &mcpSession{
++		remote:         r,
++		protocol:       mcpProtocolVersion,
++		isToolsList:    true,
++		workingLease:   lease,
++		headerTimeout:  r.effectiveHeaderTimeout(),
++		idleReadTimout: r.effectiveIdleReadTimeout(),
++	}
++	supported, fastErr := fastSession.listHasVideoViewTool(probeCtx)
++	fastSession.close(ctx)
++	if lease != nil {
++		lease.ClearReadBytes()
++	}
++	if fastErr == nil {
++		return supported, nil
++	}
++	if !shouldRetryToolsListWithInitialize(fastErr) {
++		return false, normalizeProbeErr(fastErr)
++	}
++
++	fullSession := &mcpSession{
++		remote:         r,
++		isToolsList:    true,
++		workingLease:   lease,
++		headerTimeout:  r.effectiveHeaderTimeout(),
++		idleReadTimout: r.effectiveIdleReadTimeout(),
++	}
++	defer fullSession.close(ctx)
++	if initErr := fullSession.initialize(probeCtx); initErr != nil {
++		return false, normalizeProbeErr(initErr)
++	}
++	supported, listErr := fullSession.listHasVideoViewTool(probeCtx)
++	if listErr != nil {
++		return false, normalizeProbeErr(listErr)
++	}
++	return supported, nil
++}
++
+ func (r Remote) checkReady() error {
+ 	if strings.TrimSpace(r.Token) == "" {
+ 		return errors.New("openaivideo: missing access token")
+@@ -323,6 +397,9 @@ func (r Remote) setAuthHeaders(req *http.Request) {
+ 	if accountID := strings.TrimSpace(r.AccountID); accountID != "" {
+ 		req.Header.Set("ChatGPT-Account-ID", accountID)
+ 	}
++	if ua := strings.TrimSpace(r.UserAgent); ua != "" {
++		req.Header.Set("User-Agent", ua)
++	}
+ 	if r.FedRAMP {
+ 		req.Header.Set("X-OpenAI-FedRAMP", "true")
+ 	}
+@@ -555,12 +632,47 @@ type mcpSession struct {
+ 	remote         Remote
+ 	sessionID      string
+ 	protocol       string
++	isToolsList    bool
+ 	toolReadLimit  int64
+ 	workingLease   *WorkingLease
+ 	headerTimeout  time.Duration
+ 	idleReadTimout time.Duration
+ }
+ 
++type mcpHTTPStatusError struct {
++	code int
++	body string
++}
++
++func (e mcpHTTPStatusError) Error() string {
++	return fmt.Sprintf("openaivideo: MCP request failed with status %d: %s", e.code, e.body)
++}
++
++type mcpRPCError struct {
++	code int64
++	msg  string
++}
++
++func (e mcpRPCError) Error() string {
++	return fmt.Sprintf("openaivideo: MCP error %d: %s", e.code, e.msg)
++}
++
++func shouldRetryToolsListWithInitialize(err error) bool {
++	if err == nil {
++		return false
++	}
++	if _, ok := errors.AsType[mcpRPCError](err); ok {
++		return true
++	}
++	if httpErr, ok := errors.AsType[mcpHTTPStatusError](err); ok {
++		switch httpErr.code {
++		case http.StatusBadRequest, http.StatusNotFound, http.StatusConflict, http.StatusPreconditionRequired:
++			return true
++		}
++	}
++	return false
++}
++
+ func (s *mcpSession) initialize(ctx context.Context) error {
+ 	initDoc := ojson.NewDocString(`{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"capabilities":{}}}`)
+ 	if err := setAll(initDoc,
+@@ -592,7 +704,12 @@ func (s *mcpSession) request(ctx context.Context, body []byte, id string) ([]byt
+ 		return nil, errors.New("openaivideo: MCP server accepted a request without a response")
+ 	}
+ 	if rpcErr := ojson.GetBytesNoCopy(message, "error"); rpcErr.Exists() {
+-		return nil, fmt.Errorf("openaivideo: MCP error %d: %s", rpcErr.Get("code").Int(), truncate(rpcErr.Get("message").String()))
++		code := rpcErr.Get("code").Int()
++		msg := rpcErr.Get("message").String()
++		if isUnknownVideoToolRPCError(code, msg, rpcErr.Get("data")) {
++			return nil, ErrVideoToolUnsupported
++		}
++		return nil, mcpRPCError{code: code, msg: truncate(msg)}
+ 	}
+ 	result := ojson.GetBytesNoCopy(message, "result")
+ 	if !result.Exists() {
+@@ -601,6 +718,73 @@ func (s *mcpSession) request(ctx context.Context, body []byte, id string) ([]byt
+ 	return rawJSONBytesNoCopy(result.Raw), nil
+ }
+ 
++func isUnknownVideoToolRPCError(code int64, message string, data ojson.Result) bool {
++	if data.IsObject() {
++		if toolName := strings.TrimSpace(data.Get("name").String()); toolName != "" && toolName != videoViewTool {
++			return false
++		}
++	}
++	switch code {
++	case -32001, -32601, -32602:
++	default:
++		return false
++	}
++	lower := strings.ToLower(strings.TrimSpace(message))
++	return strings.Contains(lower, "unknown tool") ||
++		strings.Contains(lower, "tool not found") ||
++		(strings.Contains(lower, videoViewTool) && strings.Contains(lower, "not found"))
++}
++
++func (s *mcpSession) listHasVideoViewTool(ctx context.Context) (bool, error) {
++	cursor := ""
++	seenCursors := make(map[string]struct{}, maxToolsListPages)
++	for page := 0; page < maxToolsListPages; page++ {
++		reqID := strconv.Itoa(100 + page)
++		listDoc := ojson.NewDocString(`{"jsonrpc":"2.0","method":"tools/list","params":{}}`)
++		if err := listDoc.Set("id", 100+page); err != nil {
++			return false, err
++		}
++		if cursor != "" {
++			if err := listDoc.Set("params.cursor", cursor); err != nil {
++				return false, err
++			}
++		}
++		result, err := s.request(ctx, listDoc.Bytes(), reqID)
++		if err != nil {
++			return false, err
++		}
++		parsed := ojson.ParseBytes(result)
++		tools := parsed.Get("tools")
++		if !parsed.IsObject() || !tools.IsArray() {
++			if s.workingLease != nil {
++				s.workingLease.ClearReadBytes()
++			}
++			return false, errors.New("openaivideo: MCP tools/list response missing tools array")
++		}
++		for _, tool := range tools.Array() {
++			if tool.IsObject() && strings.TrimSpace(tool.Get("name").String()) == videoViewTool {
++				if s.workingLease != nil {
++					s.workingLease.ClearReadBytes()
++				}
++				return true, nil
++			}
++		}
++		nextCursor := strings.TrimSpace(parsed.Get("nextCursor").String())
++		if s.workingLease != nil {
++			s.workingLease.ClearReadBytes()
++		}
++		if nextCursor == "" {
++			return false, nil
++		}
++		if _, dup := seenCursors[nextCursor]; dup {
++			return false, nil
++		}
++		seenCursors[nextCursor] = struct{}{}
++		cursor = nextCursor
++	}
++	return false, nil
++}
++
+ func rawJSONBytesNoCopy(raw string) []byte {
+ 	if len(raw) == 0 {
+ 		return nil
+@@ -647,13 +831,17 @@ func (s *mcpSession) post(ctx context.Context, body []byte, id string) ([]byte,
+ 	}
+ 	if resp.StatusCode < http.StatusOK || resp.StatusCode > 299 {
+ 		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusTooManyRequests {
++			if s.isToolsList {
++				rawBody, _ := readLimited(idleBody, maxErrorBodyBytes)
++				return nil, NewPreUploadStatusError(resp.StatusCode, resp.Header, rawBody)
++			}
+ 			return nil, NewPostUploadStatusError(resp.StatusCode)
+ 		}
+ 		payload, _ := readLimited(idleBody, maxErrorBodyBytes)
+ 		if resp.StatusCode == http.StatusNotFound && s.sessionID != "" {
+ 			return nil, errors.New("openaivideo: MCP session expired with 404 Not Found")
+ 		}
+-		return nil, fmt.Errorf("openaivideo: MCP request failed with status %d: %s", resp.StatusCode, errorBody(payload))
++		return nil, mcpHTTPStatusError{code: resp.StatusCode, body: errorBody(payload)}
+ 	}
+ 	if id == "" {
+ 		_, _ = io.Copy(io.Discard, io.LimitReader(idleBody, maxErrorBodyBytes))
+@@ -669,6 +857,9 @@ func (s *mcpSession) post(ctx context.Context, body []byte, id string) ([]byte,
+ 		}
+ 		limitExceededErr = NewFrameBudgetExceededError()
+ 		lease = s.workingLease
++	} else if s.isToolsList && id != "0" {
++		readLimit = maxToolsListResponseBytes
++		lease = s.workingLease
+ 	}
+ 	limitedBody := &limitedReader{
+ 		r:           idleBody,
+diff --git a/backend/internal/pkg/openaivideo/remote_test.go b/backend/internal/pkg/openaivideo/remote_test.go
+index ddfa2e156..2b2786f60 100644
+--- a/backend/internal/pkg/openaivideo/remote_test.go
++++ b/backend/internal/pkg/openaivideo/remote_test.go
+@@ -804,3 +804,155 @@ func TestViewEnforcesRemainingFrameBudgetDuringReadAndDecodeAndIdleTimeout(t *te
+ 		}
+ 	})
+ }
++
++func TestProbeVideoToolAndUnknownToolClassification(t *testing.T) {
++	t.Run("stateless single-RTT tools/list positive, negative, pagination, and UserAgent header", func(t *testing.T) {
++		tr := &fakeTransport{handle: func(req recordedRequest, index int) *http.Response {
++			if req.URL != mcpURL || req.Method != http.MethodPost {
++				t.Fatalf("unexpected request: %s %s", req.Method, req.URL)
++			}
++			if req.Header.Get("User-Agent") != "codex_cli_rs/0.179.0" {
++				t.Fatalf("User-Agent = %q, want codex_cli_rs/0.179.0", req.Header.Get("User-Agent"))
++			}
++			if req.Header.Get("MCP-Protocol-Version") != mcpProtocolVersion {
++				t.Fatalf("MCP-Protocol-Version = %q, want %s", req.Header.Get("MCP-Protocol-Version"), mcpProtocolVersion)
++			}
++			if index == 0 {
++				return response(http.StatusOK, "application/json", `{"jsonrpc":"2.0","id":100,"result":{"tools":[{"name":"automations.peek"}],"nextCursor":"page-2"}}`)
++			}
++			if ojson.Get(req.Body, "params.cursor").String() != "page-2" {
++				t.Fatalf("missing cursor on second page: %s", req.Body)
++			}
++			return response(http.StatusOK, "application/json", `{"jsonrpc":"2.0","id":101,"result":{"tools":[{"name":"video_understanding.video_view"}]}}`)
++		}}
++		r := newRemote(tr)
++		r.UserAgent = "codex_cli_rs/0.179.0"
++		ok, err := r.ProbeVideoTool(t.Context())
++		if err != nil || !ok {
++			t.Fatalf("ProbeVideoTool() = (%v, %v), want (true, nil)", ok, err)
++		}
++		if len(tr.all()) != 2 {
++			t.Fatalf("requests = %d, want 2 paginated tools/list calls", len(tr.all()))
++		}
++
++		trMissing := &fakeTransport{handle: func(_ recordedRequest, _ int) *http.Response {
++			return response(http.StatusOK, "application/json", `{"jsonrpc":"2.0","id":100,"result":{"tools":[{"name":"automations.peek"}]}}`)
++		}}
++		okMissing, errMissing := newRemote(trMissing).ProbeVideoTool(t.Context())
++		if errMissing != nil || okMissing {
++			t.Fatalf("ProbeVideoTool(missing) = (%v, %v), want (false, nil)", okMissing, errMissing)
++		}
++		if len(trMissing.all()) != 1 {
++			t.Fatalf("requests = %d, want 1 stateless tools/list call", len(trMissing.all()))
++		}
++	})
++
++	t.Run("falls back to stateful initialize handshake and cleans up session", func(t *testing.T) {
++		var sawDelete bool
++		tr := &fakeTransport{handle: func(req recordedRequest, index int) *http.Response {
++			if req.Method == http.MethodDelete {
++				sawDelete = true
++				return response(http.StatusNoContent, "", "")
++			}
++			method := ojson.Get(req.Body, "method").String()
++			switch {
++			case index == 0 && method == "tools/list":
++				return response(http.StatusBadRequest, "application/json", `{"error":"session required"}`)
++			case method == "initialize":
++				return response(http.StatusOK, "application/json", `{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":"2025-06-18"}}`, "Mcp-Session-Id", "sess-probe")
++			case method == "notifications/initialized":
++				return response(http.StatusNoContent, "", "")
++			case method == "tools/list":
++				return response(http.StatusOK, "application/json", `{"jsonrpc":"2.0","id":100,"result":{"tools":[{"name":"video_understanding.video_view"}]}}`)
++			default:
++				t.Fatalf("unexpected request #%d: method=%s body=%s", index, method, req.Body)
++				return nil
++			}
++		}}
++		ok, err := newRemote(tr).ProbeVideoTool(t.Context())
++		if err != nil || !ok || !sawDelete {
++			t.Fatalf("ProbeVideoTool(fallback) = (%v, %v), sawDelete=%v", ok, err, sawDelete)
++		}
++	})
++
++	t.Run("probe 429 is normalized to pre-upload status error for failover", func(t *testing.T) {
++		tr := &fakeTransport{handle: func(_ recordedRequest, _ int) *http.Response {
++			return response(http.StatusTooManyRequests, "application/json", `{"error":"rate_limited"}`)
++		}}
++		_, err := newRemote(tr).ProbeVideoTool(t.Context())
++		statusErr, ok := errors.AsType[UpstreamStatusError](err)
++		if !ok || !statusErr.BeforeUpload() || statusErr.StatusCode() != http.StatusTooManyRequests {
++			t.Fatalf("ProbeVideoTool(429) = %#v, want BeforeUpload 429", err)
++		}
++	})
++
++	t.Run("View classifies -32001 Unknown tool as account-neutral ErrVideoToolUnsupported", func(t *testing.T) {
++		tr := &fakeTransport{handle: mcpHandler(t, func() *http.Response {
++			return response(http.StatusOK, "text/event-stream", "event: message\ndata: "+`{"jsonrpc":"2.0","id":1,"error":{"code":-32001,"message":"Unknown tool","data":{"name":"video_understanding.video_view"}}}`+"\n\n")
++		})}
++		_, err := newRemote(tr).View(t.Context(), "sediment://file_abc", 0, 1, 1)
++		if !errors.Is(err, ErrVideoToolUnsupported) {
++			t.Fatalf("View(-32001) = %v, want ErrVideoToolUnsupported", err)
++		}
++		if !IsAccountNeutralError(err) || !errors.Is(VideoFailure(t.Context(), err), ErrVideoToolUnsupported) {
++			t.Fatalf("ErrVideoToolUnsupported must be account-neutral and preserved by VideoFailure")
++		}
++
++		// A generic MCP internal error (-32603) must NOT be misclassified as ErrVideoToolUnsupported.
++		trInternal := &fakeTransport{handle: mcpHandler(t, func() *http.Response {
++			return response(http.StatusOK, "application/json", `{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"Internal error"}}`)
++		})}
++		_, errInternal := newRemote(trInternal).View(t.Context(), "sediment://file_abc", 0, 1, 1)
++		if errInternal == nil || errors.Is(errInternal, ErrVideoToolUnsupported) {
++			t.Fatalf("View(-32603) = %v, want non-ErrVideoToolUnsupported error", errInternal)
++		}
++	})
++
++	t.Run("handles >1 MiB tools/list workspace catalogs with WorkingLease accounting and does not double-retry 403 or 502", func(t *testing.T) {
++		largeDesc := strings.Repeat("x", 1500*1024) // ~1.5 MiB > old 1 MiB maxJSONResponseBytes
++		largePayload := `{"jsonrpc":"2.0","id":100,"result":{"tools":[{"name":"slack.search","description":"` + largeDesc + `"},{"name":"video_understanding.video_view"}]}}`
++
++		store := NewStore()
++		lease := store.NewWorkingLease()
++		ctx := WithWorkingLease(t.Context(), lease)
++
++		trLarge := &fakeTransport{handle: func(_ recordedRequest, _ int) *http.Response {
++			return response(http.StatusOK, "application/json", largePayload)
++		}}
++		supported, err := newRemote(trLarge).ProbeVideoTool(ctx)
++		if err != nil || !supported {
++			t.Fatalf("ProbeVideoTool(1.5 MiB) = (%v, %v), want (true, nil)", supported, err)
++		}
++		if used := store.WorkingUsed(); used != 0 {
++			t.Fatalf("WorkingUsed after ProbeVideoTool = %d, want 0", used)
++		}
++
++		// Tight WorkingLease must reject oversized tools/list without falling back to a second initialize call.
++		store.maxWorking = 256 << 10
++		trTight := &fakeTransport{handle: func(_ recordedRequest, _ int) *http.Response {
++			return response(http.StatusOK, "application/json", largePayload)
++		}}
++		if _, errTight := newRemote(trTight).ProbeVideoTool(ctx); !errors.As(errTight, new(MemoryLimitError)) {
++			t.Fatalf("ProbeVideoTool(tight working budget) = %#v, want MemoryLimitError", errTight)
++		}
++		if len(trTight.all()) != 1 {
++			t.Fatalf("tight working budget made %d requests, want 1", len(trTight.all()))
++		}
++		if used := store.WorkingUsed(); used != 0 {
++			t.Fatalf("WorkingUsed after rejected ProbeVideoTool = %d, want 0", used)
++		}
++		lease.ReleaseAll()
++
++		for _, code := range []int{http.StatusForbidden, http.StatusBadGateway} {
++			trStatus := &fakeTransport{handle: func(_ recordedRequest, _ int) *http.Response {
++				return response(code, "application/json", `{"error":"blocked"}`)
++			}}
++			if _, errStatus := newRemote(trStatus).ProbeVideoTool(t.Context()); errStatus == nil {
++				t.Fatalf("ProbeVideoTool(%d) = nil, want error", code)
++			}
++			if len(trStatus.all()) != 1 {
++				t.Fatalf("ProbeVideoTool(%d) made %d requests, want 1 (no initialize retry)", code, len(trStatus.all()))
++			}
++		}
++	})
++}
+diff --git a/backend/internal/server/routes/gateway_video_read_test.go b/backend/internal/server/routes/gateway_video_read_test.go
+index 52fca2170..fb5fbb11a 100644
+--- a/backend/internal/server/routes/gateway_video_read_test.go
++++ b/backend/internal/server/routes/gateway_video_read_test.go
+@@ -619,9 +619,8 @@ func (u *videoRouteUpstream) defaultVideoOrResponsesReply(accountID int64, req *
+ 		if isHostedVideo {
+ 			u.mu.Lock()
+ 			u.codexTurns[accountID]++
+-			turnNum := u.codexTurns[accountID]
+ 			u.mu.Unlock()
+-			if turnNum == 1 {
++			if !bytes.Contains(body, []byte("function_call_output")) {
+ 				sse := "event: response.completed\n" +
+ 					`data: {"type":"response.completed","response":{"id":"resp_1","object":"response","status":"completed","model":"gpt-5.4","output":[{"id":"fc_1","type":"function_call","call_id":"call_1","name":"video_read","arguments":"{\"start\":0,\"end\":1,\"fps\":1}"}],"usage":{"input_tokens":50,"output_tokens":10,"total_tokens":60}}}` + "\n\n"
+ 				return &http.Response{
+@@ -2071,3 +2070,266 @@ func TestGatewayVideoReadAPIKeyCascadingAndFailover(t *testing.T) {
+ 		require.Contains(t, wClaude.Body.String(), "video_read requires an OpenAI OAuth")
+ 	})
+ }
++
++func TestGatewayVideoReadDynamicPlanProbeFailoverAndFutureSupport(t *testing.T) {
++	newPlanAccount := func(id int64, priority int, planType string) service.Account {
++		acc := newOAuthVideoTestAccount(id, priority, map[string]any{"gpt-5.4": "gpt-5.4"})
++		acc.Credentials["plan_type"] = planType
++		acc.Extra = map[string]any{service.CodexVideoReadBridgeExtraKey: true}
++		return acc
++	}
++
++	postVideoRead := func(h *videoRouteHarness, fileID string) *httptest.ResponseRecorder {
++		w := httptest.NewRecorder()
++		req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(fmt.Sprintf(`{
++			"model": "gpt-5.4",
++			"tools": [{"type": "video_read", "execution": "server"}],
++			"input": [{"type": "message", "role": "user", "content": [
++				{"type": "input_text", "text": "Verify frames."},
++				{"type": "input_video_reference", "execution": "server", "file_id": %q}
++			]}]
++		}`, fileID)))
++		req.Header.Set("Content-Type", "application/json")
++		req.Header.Set("Authorization", "Bearer sk-video-alice")
++		h.router.ServeHTTP(w, req)
++		return w
++	}
++
++	t.Run("mixed Team + Plus pool probes Team before upload, fails over cleanly to Plus, skips Team on next video_read, and keeps Team healthy for text", func(t *testing.T) {
++		accTeam := newPlanAccount(9101, 1, "self_serve_business_prolite")
++		accPlus := newPlanAccount(9102, 2, "plus")
++		h := newVideoRouteHarness(t, true, service.PlatformOpenAI, []service.Account{accTeam, accPlus})
++
++		h.upstream.customReply = func(accountID int64, req *http.Request, body []byte) *http.Response {
++			if accountID == 9101 && req.URL.String() == "https://chatgpt.com/backend-api/ps/mcp" && gjson.GetBytes(body, "method").String() == "tools/list" {
++				return &http.Response{
++					StatusCode: http.StatusOK,
++					Header:     http.Header{"Content-Type": []string{"application/json"}},
++					Body:       io.NopCloser(strings.NewReader(`{"jsonrpc":"2.0","id":100,"result":{"tools":[{"name":"automations.peek"}]}}`)),
++				}
++			}
++			return nil
++		}
++
++		wUpload := httptest.NewRecorder()
++		h.router.ServeHTTP(wUpload, buildMultipartMP4Request(t, "/v1/files", "sk-video-alice", routeTestMP4Bytes()))
++		require.Equal(t, http.StatusOK, wUpload.Code)
++		fileID := gjson.GetBytes(wUpload.Body.Bytes(), "id").String()
++
++		// Request 1: probes Team (1 tools/list call, 0 uploads, 0 Codex turns), fails over to Plus.
++		w1 := postVideoRead(h, fileID)
++		require.Equal(t, http.StatusOK, w1.Code, "%s", w1.Body.String())
++		require.Equal(t, "Video verified on account 9102", gjson.GetBytes(w1.Body.Bytes(), "output.1.content.0.text").String())
++
++		callsAfterFirst := h.upstream.snapshot()
++		var teamCallsFirst int
++		for _, c := range callsAfterFirst {
++			if c.accountID == 9101 {
++				teamCallsFirst++
++				require.Equal(t, "https://chatgpt.com/backend-api/ps/mcp", c.url, "Team account must never receive video upload or inference")
++				require.Equal(t, "tools/list", gjson.GetBytes(c.body, "method").String())
++			}
++		}
++		require.Equal(t, 1, teamCallsFirst)
++
++		// Request 2: negative cache warm -> scheduler vetoes Team directly (0 additional calls to 9101).
++		w2 := postVideoRead(h, fileID)
++		require.Equal(t, http.StatusOK, w2.Code, "%s", w2.Body.String())
++		require.Equal(t, "Video verified on account 9102", gjson.GetBytes(w2.Body.Bytes(), "output.1.content.0.text").String())
++		var teamCallsSecond int
++		for _, c := range h.upstream.snapshot() {
++			if c.accountID == 9101 {
++				teamCallsSecond++
++			}
++		}
++		require.Equal(t, 1, teamCallsSecond, "cached unsupported Team account must be skipped at selection time")
++
++		// Ordinary non-video Responses request must still route to higher-priority Team account 9101.
++		wPlain := httptest.NewRecorder()
++		reqPlain := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-5.4","stream":false,"input":"hello"}`))
++		reqPlain.Header.Set("Content-Type", "application/json")
++		reqPlain.Header.Set("Authorization", "Bearer sk-video-alice")
++		h.router.ServeHTTP(wPlain, reqPlain)
++		require.Equal(t, http.StatusOK, wPlain.Code, "%s", wPlain.Body.String())
++		lastCall := h.upstream.snapshot()[len(h.upstream.snapshot())-1]
++		require.Equal(t, int64(9101), lastCall.accountID, "Team account general scheduler health must remain unaffected")
++	})
++
++	t.Run("Team account works automatically if upstream enables video_understanding in the future and caches positive result", func(t *testing.T) {
++		accTeamFuture := newPlanAccount(9201, 1, "self_serve_business_prolite")
++		h := newVideoRouteHarness(t, true, service.PlatformOpenAI, []service.Account{accTeamFuture})
++
++		var toolsListCount int
++		h.upstream.customReply = func(accountID int64, req *http.Request, body []byte) *http.Response {
++			if accountID == 9201 && req.URL.String() == "https://chatgpt.com/backend-api/ps/mcp" && gjson.GetBytes(body, "method").String() == "tools/list" {
++				toolsListCount++
++				return &http.Response{
++					StatusCode: http.StatusOK,
++					Header:     http.Header{"Content-Type": []string{"application/json"}},
++					Body:       io.NopCloser(strings.NewReader(`{"jsonrpc":"2.0","id":100,"result":{"tools":[{"name":"video_understanding.video_view"}]}}`)),
++				}
++			}
++			return nil
++		}
++
++		wUpload := httptest.NewRecorder()
++		h.router.ServeHTTP(wUpload, buildMultipartMP4Request(t, "/v1/files", "sk-video-alice", routeTestMP4Bytes()))
++		require.Equal(t, http.StatusOK, wUpload.Code)
++		fileID := gjson.GetBytes(wUpload.Body.Bytes(), "id").String()
++
++		w1 := postVideoRead(h, fileID)
++		require.Equal(t, http.StatusOK, w1.Code, "%s", w1.Body.String())
++		require.Equal(t, "Video verified on account 9201", gjson.GetBytes(w1.Body.Bytes(), "output.1.content.0.text").String())
++		require.Equal(t, 1, toolsListCount)
++
++		// Second request reuses positive cache without repeating tools/list preflight.
++		w2 := postVideoRead(h, fileID)
++		require.Equal(t, http.StatusOK, w2.Code, "%s", w2.Body.String())
++		require.Equal(t, 1, toolsListCount)
++	})
++
++	t.Run("Team-only pool returns clear 422 on both cold probe and warm cache, and recovers after invalidation + rollout", func(t *testing.T) {
++		accTeamOnly := newPlanAccount(9301, 1, "team")
++		h := newVideoRouteHarness(t, true, service.PlatformOpenAI, []service.Account{accTeamOnly})
++
++		var rolledOut bool
++		h.upstream.customReply = func(_ int64, req *http.Request, body []byte) *http.Response {
++			if req.URL.String() == "https://chatgpt.com/backend-api/ps/mcp" && gjson.GetBytes(body, "method").String() == "tools/list" {
++				if rolledOut {
++					return &http.Response{
++						StatusCode: http.StatusOK,
++						Header:     http.Header{"Content-Type": []string{"application/json"}},
++						Body:       io.NopCloser(strings.NewReader(`{"jsonrpc":"2.0","id":100,"result":{"tools":[{"name":"video_understanding.video_view"}]}}`)),
++					}
++				}
++				return &http.Response{
++					StatusCode: http.StatusOK,
++					Header:     http.Header{"Content-Type": []string{"application/json"}},
++					Body:       io.NopCloser(strings.NewReader(`{"jsonrpc":"2.0","id":100,"result":{"tools":[]}}`)),
++				}
++			}
++			return nil
++		}
++
++		wUpload := httptest.NewRecorder()
++		h.router.ServeHTTP(wUpload, buildMultipartMP4Request(t, "/v1/files", "sk-video-alice", routeTestMP4Bytes()))
++		require.Equal(t, http.StatusOK, wUpload.Code)
++		fileID := gjson.GetBytes(wUpload.Body.Bytes(), "id").String()
++
++		// Cold probe -> 422 with clear plan explanation, 0 video bytes uploaded.
++		wCold := postVideoRead(h, fileID)
++		require.Equal(t, http.StatusUnprocessableEntity, wCold.Code, "%s", wCold.Body.String())
++		require.Equal(t, service.OpenAIVideoReadToolUnsupportedMessage, gjson.GetBytes(wCold.Body.Bytes(), "error.message").String())
++		require.Len(t, h.upstream.snapshot(), 1)
++
++		// Warm negative cache -> immediate 422 with same message (0 new upstream calls).
++		wWarm := postVideoRead(h, fileID)
++		require.Equal(t, http.StatusUnprocessableEntity, wWarm.Code, "%s", wWarm.Body.String())
++		require.Equal(t, service.OpenAIVideoReadToolUnsupportedMessage, gjson.GetBytes(wWarm.Body.Bytes(), "error.message").String())
++		require.Len(t, h.upstream.snapshot(), 1)
++
++		// Simulate admin cache invalidation + upstream enabling video_understanding.
++		rolledOut = true
++		h.openAIGateway.InvalidateVideoOptInCache()
++		wRecovered := postVideoRead(h, fileID)
++		require.Equal(t, http.StatusOK, wRecovered.Code, "%s", wRecovered.Body.String())
++		require.Equal(t, "Video verified on account 9301", gjson.GetBytes(wRecovered.Body.Bytes(), "output.1.content.0.text").String())
++	})
++
++	t.Run("Plus 429 followed by unsupported Team preserves 429 rate-limit response", func(t *testing.T) {
++		accPlus := newPlanAccount(9401, 1, "plus")
++		accTeam := newPlanAccount(9402, 2, "team")
++		h := newVideoRouteHarness(t, true, service.PlatformOpenAI, []service.Account{accPlus, accTeam})
++
++		h.upstream.customReply = func(accountID int64, req *http.Request, body []byte) *http.Response {
++			if accountID == 9401 && req.Method == http.MethodPost && req.URL.String() == "https://chatgpt.com/backend-api/files" {
++				return &http.Response{
++					StatusCode: http.StatusTooManyRequests,
++					Header:     http.Header{"Content-Type": []string{"application/json"}},
++					Body:       io.NopCloser(strings.NewReader(`{"error":{"message":"rate limited"}}`)),
++				}
++			}
++			if accountID == 9402 && req.URL.String() == "https://chatgpt.com/backend-api/ps/mcp" && gjson.GetBytes(body, "method").String() == "tools/list" {
++				return &http.Response{
++					StatusCode: http.StatusOK,
++					Header:     http.Header{"Content-Type": []string{"application/json"}},
++					Body:       io.NopCloser(strings.NewReader(`{"jsonrpc":"2.0","id":100,"result":{"tools":[]}}`)),
++				}
++			}
++			return nil
++		}
++
++		wUpload := httptest.NewRecorder()
++		h.router.ServeHTTP(wUpload, buildMultipartMP4Request(t, "/v1/files", "sk-video-alice", routeTestMP4Bytes()))
++		require.Equal(t, http.StatusOK, wUpload.Code)
++		fileID := gjson.GetBytes(wUpload.Body.Bytes(), "id").String()
++
++		w := postVideoRead(h, fileID)
++		require.Equal(t, http.StatusTooManyRequests, w.Code, "%s", w.Body.String())
++	})
++
++	t.Run("unprobed Plus account hitting -32001 at View time returns 422 without post-upload replay and caches exclusion for next call", func(t *testing.T) {
++		accDowngraded := newPlanAccount(9501, 1, "plus")
++		accHealthyPlus := newPlanAccount(9502, 2, "plus")
++		h := newVideoRouteHarness(t, true, service.PlatformOpenAI, []service.Account{accDowngraded, accHealthyPlus})
++
++		h.upstream.customReply = func(accountID int64, req *http.Request, body []byte) *http.Response {
++			if accountID == 9501 && req.URL.String() == "https://chatgpt.com/backend-api/ps/mcp" && gjson.GetBytes(body, "method").String() == "tools/call" {
++				return &http.Response{
++					StatusCode: http.StatusOK,
++					Header:     http.Header{"Content-Type": []string{"application/json"}},
++					Body:       io.NopCloser(strings.NewReader(`{"jsonrpc":"2.0","id":1,"error":{"code":-32001,"message":"Unknown tool","data":{"name":"video_understanding.video_view"}}}`)),
++				}
++			}
++			return nil
++		}
++
++		wUpload := httptest.NewRecorder()
++		h.router.ServeHTTP(wUpload, buildMultipartMP4Request(t, "/v1/files", "sk-video-alice", routeTestMP4Bytes()))
++		require.Equal(t, http.StatusOK, wUpload.Code)
++		fileID := gjson.GetBytes(wUpload.Body.Bytes(), "id").String()
++
++		// First call discovers -32001 post-upload on 9501 -> returns 422 without replaying uploaded media to 9502.
++		w1 := postVideoRead(h, fileID)
++		require.Equal(t, http.StatusUnprocessableEntity, w1.Code, "%s", w1.Body.String())
++		require.Equal(t, service.OpenAIVideoReadToolUnsupportedMessage, gjson.GetBytes(w1.Body.Bytes(), "error.message").String())
++		for _, c := range h.upstream.snapshot() {
++			require.Equal(t, int64(9501), c.accountID)
++		}
++
++		// Second call skips cached-unsupported 9501 at selection time and succeeds on 9502.
++		w2 := postVideoRead(h, fileID)
++		require.Equal(t, http.StatusOK, w2.Code, "%s", w2.Body.String())
++		require.Equal(t, "Video verified on account 9502", gjson.GetBytes(w2.Body.Bytes(), "output.1.content.0.text").String())
++	})
++
++	t.Run("pool with 6 Team accounts ahead of 1 Plus account reaches Plus on first cold request despite MaxAccountSwitches=3", func(t *testing.T) {
++		accounts := make([]service.Account, 0, 7)
++		for i := 1; i <= 6; i++ {
++			accounts = append(accounts, newPlanAccount(int64(9600+i), i, "team"))
++		}
++		accounts = append(accounts, newPlanAccount(9699, 7, "plus"))
++		h := newVideoRouteHarness(t, true, service.PlatformOpenAI, accounts)
++		require.Equal(t, 3, h.cfg.Gateway.MaxAccountSwitches)
++
++		h.upstream.customReply = func(accountID int64, req *http.Request, body []byte) *http.Response {
++			if accountID < 9699 && req.URL.String() == "https://chatgpt.com/backend-api/ps/mcp" && gjson.GetBytes(body, "method").String() == "tools/list" {
++				return &http.Response{
++					StatusCode: http.StatusOK,
++					Header:     http.Header{"Content-Type": []string{"application/json"}},
++					Body:       io.NopCloser(strings.NewReader(`{"jsonrpc":"2.0","id":100,"result":{"tools":[]}}`)),
++				}
++			}
++			return nil
++		}
++
++		wUpload := httptest.NewRecorder()
++		h.router.ServeHTTP(wUpload, buildMultipartMP4Request(t, "/v1/files", "sk-video-alice", routeTestMP4Bytes()))
++		require.Equal(t, http.StatusOK, wUpload.Code)
++		fileID := gjson.GetBytes(wUpload.Body.Bytes(), "id").String()
++
++		w := postVideoRead(h, fileID)
++		require.Equal(t, http.StatusOK, w.Code, "%s", w.Body.String())
++		require.Equal(t, "Video verified on account 9699", gjson.GetBytes(w.Body.Bytes(), "output.1.content.0.text").String())
++	})
++}
+diff --git a/backend/internal/service/codex_video_read_apikey_relay.go b/backend/internal/service/codex_video_read_apikey_relay.go
+index 61d4d7505..670abc068 100644
+--- a/backend/internal/service/codex_video_read_apikey_relay.go
++++ b/backend/internal/service/codex_video_read_apikey_relay.go
+@@ -687,6 +687,17 @@ func (s *OpenAIGatewayService) forwardOpenAIAPIKeyVideoRead(
+ 			}
+ 			return nil, s.writeOpenAIVideoPostUploadFailure(c, openaivideo.NewModerationError(http.StatusForbidden, "Request blocked by content policy"))
+ 		}
++		if resp.StatusCode == http.StatusUnprocessableEntity {
++			if ctx.Err() != nil {
++				return nil, ctx.Err()
++			}
++			msg := upstreamMsg
++			if msg == "" {
++				msg = openaivideo.ErrUnsupported.Error()
++			}
++			MarkOpsClientBusinessLimited(c, OpsClientBusinessLimitedReasonLocalModelConfiguration)
++			return nil, s.writeOpenAIVideoLocalError(c, http.StatusUnprocessableEntity, "invalid_request_error", msg, openaivideo.NewTurnError(msg))
++		}
+ 
+ 		appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
+ 			ProxyID:            opsUpstreamProxyID(account),
+diff --git a/backend/internal/service/codex_video_read_bridge.go b/backend/internal/service/codex_video_read_bridge.go
+index 06b49b426..645d485ac 100644
+--- a/backend/internal/service/codex_video_read_bridge.go
++++ b/backend/internal/service/codex_video_read_bridge.go
+@@ -36,11 +36,22 @@ const (
+ 	featureKeyCodexVideoReadBridge     = CodexVideoReadBridgeExtraKey
+ 	openAIVideoGroupOptInCacheTTL      = 5 * time.Second
+ 	openAIVideoGroupOptInCacheMaxSize  = 1024
++	openAIVideoToolPositiveCacheTTL    = 30 * time.Minute
++	openAIVideoToolNegativeCacheTTL    = 15 * time.Minute
++	openAIVideoToolSupportCacheMaxSize = 2048
++	openAIVideoToolProbeTimeout        = 15 * time.Second
+ 	// maxOpenAIVideoTurnResponseBytes bounds a single inference turn's buffered
+ 	// SSE/JSON response (text, reasoning, and video_read tool call) so one turn
+ 	// can never claim the general 128 MiB response ceiling.
+ 	maxOpenAIVideoTurnResponseBytes int64 = 8 << 20
+ 	videoTurnInitialBufferBytes           = 32 * 1024
++
++	// OpenAIVideoReadToolUnsupportedReason marks pre-upload failover when an
++	// upstream OAuth account's MCP runtime does not expose video_understanding.
++	OpenAIVideoReadToolUnsupportedReason GatewayFailureReason = "openai_video_read_tool_unsupported"
++	// OpenAIVideoReadToolUnsupportedMessage is returned when no eligible account
++	// in the pool exposes the hosted video_understanding tool on its plan/workspace.
++	OpenAIVideoReadToolUnsupportedMessage = "video_read is not available on the upstream ChatGPT account plan (video_understanding tool is not enabled for this workspace or subscription; use a ChatGPT Plus or Pro account)"
+ )
+ 
+ type openAIVideoOptInCacheKey struct {
+@@ -141,12 +152,248 @@ func (c *openAIVideoGroupOptInCache) clear() {
+ }
+ 
+ // InvalidateVideoOptInCache clears cached per-group persistent account opt-in
+-// results for server-side video_read.
++// and per-account upstream video_understanding tool availability results.
+ func (s *OpenAIGatewayService) InvalidateVideoOptInCache() {
+ 	if s == nil {
+ 		return
+ 	}
+ 	s.openaiVideoOptInCache.clear()
++	s.openaiVideoToolSupportCache.clear()
++}
++
++type openAIVideoToolSupportCacheKey struct {
++	accountID        int64
++	chatgptAccountID string
++	normalizedPlan   string
++}
++
++func (k openAIVideoToolSupportCacheKey) singleflightKey() string {
++	return strconv.FormatInt(k.accountID, 10) + "|" + k.chatgptAccountID + "|" + k.normalizedPlan
++}
++
++type openAIVideoToolSupportCacheEntry struct {
++	supported bool
++	expiresAt time.Time
++}
++
++type openAIVideoToolSupportCache struct {
++	mu      sync.Mutex
++	gen     uint64
++	entries map[openAIVideoToolSupportCacheKey]openAIVideoToolSupportCacheEntry
++	sf      singleflight.Group
++}
++
++func (c *openAIVideoToolSupportCache) get(key openAIVideoToolSupportCacheKey, now time.Time) (supported bool, found bool) {
++	if c == nil {
++		return false, false
++	}
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	entry, ok := c.entries[key]
++	if !ok {
++		return false, false
++	}
++	if !now.Before(entry.expiresAt) {
++		delete(c.entries, key)
++		return false, false
++	}
++	return entry.supported, true
++}
++
++func (c *openAIVideoToolSupportCache) set(key openAIVideoToolSupportCacheKey, supported bool, now time.Time) {
++	if c == nil {
++		return
++	}
++	ttl := openAIVideoToolNegativeCacheTTL
++	if supported {
++		ttl = openAIVideoToolPositiveCacheTTL
++	}
++	c.mu.Lock()
++	c.storeLocked(c.gen, key, supported, now.Add(ttl), now)
++	c.mu.Unlock()
++}
++
++func (c *openAIVideoToolSupportCache) storeLocked(
++	expectedGen uint64,
++	key openAIVideoToolSupportCacheKey,
++	supported bool,
++	expiresAt time.Time,
++	now time.Time,
++) {
++	if c.gen != expectedGen {
++		return
++	}
++	if c.entries == nil {
++		c.entries = make(map[openAIVideoToolSupportCacheKey]openAIVideoToolSupportCacheEntry)
++	} else if len(c.entries) >= openAIVideoToolSupportCacheMaxSize {
++		for k, v := range c.entries {
++			if !now.Before(v.expiresAt) {
++				delete(c.entries, k)
++			}
++		}
++		if len(c.entries) >= openAIVideoToolSupportCacheMaxSize {
++			clear(c.entries)
++		}
++	}
++	c.entries[key] = openAIVideoToolSupportCacheEntry{
++		supported: supported,
++		expiresAt: expiresAt,
++	}
++}
++
++func (c *openAIVideoToolSupportCache) clear() {
++	if c == nil {
++		return
++	}
++	c.mu.Lock()
++	c.gen++
++	clear(c.entries)
++	c.mu.Unlock()
++}
++
++func normalizeOpenAIOAuthPlanType(plan string) string {
++	return strings.Map(func(r rune) rune {
++		switch r {
++		case ' ', '-', '_':
++			return -1
++		}
++		return r
++	}, strings.ToLower(strings.TrimSpace(plan)))
++}
++
++func buildOpenAIVideoToolSupportCacheKey(account *Account) (openAIVideoToolSupportCacheKey, bool) {
++	if account == nil || account.Type != AccountTypeOAuth {
++		return openAIVideoToolSupportCacheKey{}, false
++	}
++	chatgptAccountID := strings.TrimSpace(account.GetChatGPTAccountID())
++	if account.ID <= 0 && chatgptAccountID == "" {
++		return openAIVideoToolSupportCacheKey{}, false
++	}
++	return openAIVideoToolSupportCacheKey{
++		accountID:        account.ID,
++		chatgptAccountID: chatgptAccountID,
++		normalizedPlan:   normalizeOpenAIOAuthPlanType(account.GetCredential("plan_type")),
++	}, true
++}
++
++// shouldPreProbeOpenAIVideoTool reports whether an OAuth account's plan_type
++// should be preflight-checked via MCP tools/list before uploading media bytes.
++// Personal Plus/Pro plans (and accounts without plan_type metadata) skip the
++// preflight RTT on cache miss; workspace/Team/Business/Free plans probe first
++// so mixed pools fail over cleanly without uploading media or burning tokens,
++// while automatically picking up support if OpenAI enables it in the future.
++func shouldPreProbeOpenAIVideoTool(account *Account) bool {
++	if account == nil || account.Type != AccountTypeOAuth {
++		return false
++	}
++	switch normalizeOpenAIOAuthPlanType(account.GetCredential("plan_type")) {
++	case "", "plus", "chatgptplus", "pro", "chatgptpro", "promax":
++		return false
++	default:
++		return true
++	}
++}
++
++func (s *OpenAIGatewayService) isOpenAIVideoToolCachedUnsupported(account *Account) bool {
++	if s == nil {
++		return false
++	}
++	key, ok := buildOpenAIVideoToolSupportCacheKey(account)
++	if !ok {
++		return false
++	}
++	supported, found := s.openaiVideoToolSupportCache.get(key, time.Now())
++	return found && !supported
++}
++
++func (s *OpenAIGatewayService) recordOpenAIVideoToolSupport(account *Account, supported bool) {
++	if s == nil {
++		return
++	}
++	key, ok := buildOpenAIVideoToolSupportCacheKey(account)
++	if !ok {
++		return
++	}
++	s.openaiVideoToolSupportCache.set(key, supported, time.Now())
++}
++
++func (s *OpenAIGatewayService) hasManagedOpenAIAccountSelector() bool {
++	return s != nil && (s.accountRepo != nil || s.schedulerSnapshot != nil)
++}
++
++func newOpenAIVideoToolUnsupportedFailoverError() *UpstreamFailoverError {
++	return &UpstreamFailoverError{
++		StatusCode:        http.StatusUnprocessableEntity,
++		Stage:             GatewayFailureStageRequestCompatibility,
++		Scope:             GatewayFailureScopeRequest,
++		Reason:            OpenAIVideoReadToolUnsupportedReason,
++		NextAccountAction: NextAccountRetry,
++		ClientStatusCode:  http.StatusUnprocessableEntity,
++		ClientMessage:     OpenAIVideoReadToolUnsupportedMessage,
++	}
++}
++
++func (s *OpenAIGatewayService) probeOpenAIVideoToolSupportBeforeUpload(
++	ctx context.Context,
++	account *Account,
++	remote openaivideo.Remote,
++) (bool, error) {
++	key, ok := buildOpenAIVideoToolSupportCacheKey(account)
++	if !ok {
++		return true, nil
++	}
++	if supported, found := s.openaiVideoToolSupportCache.get(key, time.Now()); found {
++		return supported, nil
++	}
++	if !shouldPreProbeOpenAIVideoTool(account) {
++		return true, nil
++	}
++
++	type probeOutcome struct {
++		supported bool
++		err       error
++	}
++	val, _, _ := s.openaiVideoToolSupportCache.sf.Do(key.singleflightKey(), func() (any, error) {
++		now := time.Now()
++		if supported, found := s.openaiVideoToolSupportCache.get(key, now); found {
++			return probeOutcome{supported: supported}, nil
++		}
++		s.openaiVideoToolSupportCache.mu.Lock()
++		loadGen := s.openaiVideoToolSupportCache.gen
++		s.openaiVideoToolSupportCache.mu.Unlock()
++
++		// Start from a clean background context with its own working-memory lease
++		// so a shared singleflight probe never inherits request-scoped Gin/trace
++		// state or races against an early-disconnecting caller's lease release.
++		probeLease := s.VideoStore().NewWorkingLease()
++		defer probeLease.ReleaseAll()
++		probeBaseCtx := openaivideo.WithWorkingLease(context.Background(), probeLease)
++		probeCtx, cancel := context.WithTimeout(probeBaseCtx, openAIVideoToolProbeTimeout)
++		defer cancel()
++
++		supported, err := remote.ProbeVideoTool(probeCtx)
++		if err != nil {
++			if !errors.Is(err, openaivideo.ErrVideoToolUnsupported) {
++				return probeOutcome{supported: false, err: err}, nil
++			}
++			supported = false
++		}
++
++		storeNow := time.Now()
++		ttl := openAIVideoToolNegativeCacheTTL
++		if supported {
++			ttl = openAIVideoToolPositiveCacheTTL
++		}
++		s.openaiVideoToolSupportCache.mu.Lock()
++		s.openaiVideoToolSupportCache.storeLocked(loadGen, key, supported, storeNow.Add(ttl), storeNow)
++		s.openaiVideoToolSupportCache.mu.Unlock()
++		return probeOutcome{supported: supported}, nil
++	})
++	if ctx != nil && ctx.Err() != nil {
++		return false, ctx.Err()
++	}
++	outcome, _ := val.(probeOutcome)
++	return outcome.supported, outcome.err
+ }
+ 
+ type openAIVideoSchedulingChannelCtxKey struct{}
+@@ -397,6 +644,9 @@ func openAIVideoReadAccountBridgeVetoReason(
+ 	if svc != nil && svc.IsOpenAIOAuthRoutedToPlugin(account) {
+ 		return "video_read_plugin_routed"
+ 	}
++	if account.Type == AccountTypeOAuth && svc != nil && svc.isOpenAIVideoToolCachedUnsupported(account) {
++		return "video_read_tool_unsupported"
++	}
+ 	if override := account.CodexVideoReadBridgeOverride(); override != nil {
+ 		if !*override {
+ 			return "video_read_bridge_disabled"
+@@ -511,6 +761,52 @@ func (s *OpenAIGatewayService) OpenAIVideoReadSparkModelUnsupported(ctx context.
+ 	return "", false
+ }
+ 
++// OpenAIVideoReadPlanToolUnsupported reports whether requestedModel failed
++// video_read account selection solely because every eligible non-Spark video
++// account in the group that supports requestedModel is currently cached as
++// lacking the upstream MCP video_understanding tool.
++func (s *OpenAIGatewayService) OpenAIVideoReadPlanToolUnsupported(ctx context.Context, apiKey *APIKey, requestedModel string) (string, bool) {
++	requestedModel = strings.TrimSpace(requestedModel)
++	if s == nil || apiKey == nil || requestedModel == "" {
++		return "", false
++	}
++	accounts, err := s.listPersistentOpenAIVideoCandidates(ctx, apiKey.GroupID)
++	if err != nil || len(accounts) == 0 {
++		return "", false
++	}
++	sawUnsupportedToolAccount := false
++	for i := range accounts {
++		acc := &accounts[i]
++		if !acc.SupportsOpenAIEndpointCapability(OpenAIEndpointCapabilityCodexVideoRead) {
++			continue
++		}
++		if s.IsOpenAIOAuthRoutedToPlugin(acc) || !s.IsCodexVideoReadBridgeEnabled(ctx, acc, apiKey) {
++			continue
++		}
++		effectiveModel := resolveOpenAIVideoReadSchedulingModel(ctx, s.channelService, apiKey.GroupID, acc, requestedModel)
++		if !openAISchedulingModelSupported(ctx, acc, effectiveModel, false) && !openAISchedulingModelSupported(ctx, acc, requestedModel, false) {
++			continue
++		}
++		if apiKey.GroupID != nil && s.needsUpstreamChannelRestrictionCheck(ctx, apiKey.GroupID) &&
++			s.isUpstreamModelRestrictedByChannel(ctx, *apiKey.GroupID, acc, requestedModel, false) {
++			continue
++		}
++		_, upstreamModel := resolveOpenAIForwardMappedModels(acc, effectiveModel, false)
++		if isCodexSparkModel(upstreamModel) {
++			continue
++		}
++		if acc.Type == AccountTypeOAuth && s.isOpenAIVideoToolCachedUnsupported(acc) {
++			sawUnsupportedToolAccount = true
++			continue
++		}
++		return "", false
++	}
++	if sawUnsupportedToolAccount {
++		return OpenAIVideoReadToolUnsupportedMessage, true
++	}
++	return "", false
++}
++
+ func resolveOpenAIVideoClientModel(ctx context.Context, forwardInputModel string) string {
+ 	if m := strings.TrimSpace(openaivideo.ClientModel(ctx)); m != "" {
+ 		return m
+@@ -612,6 +908,7 @@ func (s *OpenAIGatewayService) forwardOpenAICodexVideoRead(
+ 	remote := openaivideo.Remote{
+ 		Token:                  token,
+ 		AccountID:              accountID,
++		UserAgent:              CodexCanonicalUserAgent(),
+ 		FedRAMP:                account.IsChatGPTAccountFedRAMP(),
+ 		HeaderTimeout:          idleTimeout,
+ 		IdleReadTimeout:        idleTimeout,
+@@ -631,6 +928,7 @@ func (s *OpenAIGatewayService) forwardOpenAICodexVideoRead(
+ 		turnUsages          []OpenAIUsage
+ 		fastBlockedErr      *OpenAIFastBlockedError
+ 		validationInputErr  error
++		preUploadFailover   *UpstreamFailoverError
+ 	)
+ 
+ 	resultModel := forwardInputModel
+@@ -744,6 +1042,51 @@ func (s *OpenAIGatewayService) forwardOpenAICodexVideoRead(
+ 			return nil, openaivideo.ErrUnsupported
+ 		}
+ 
++		if !videoTurn.Uploaded() {
++			supported, probeErr := s.probeOpenAIVideoToolSupportBeforeUpload(ctx, account, remote)
++			if probeErr != nil {
++				if _, isStatus := errors.AsType[openaivideo.UpstreamStatusError](probeErr); isStatus {
++					return nil, probeErr
++				}
++				if ctx.Err() == nil && s.hasManagedOpenAIAccountSelector() {
++					appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
++						ProxyID:            opsUpstreamProxyID(account),
++						ProxyName:          opsUpstreamProxyName(account),
++						Platform:           account.Platform,
++						AccountID:          account.ID,
++						AccountName:        account.Name,
++						UpstreamStatusCode: http.StatusBadGateway,
++						Kind:               "failover",
++						Message:            "Video MCP preflight check failed",
++					})
++					preUploadFailover = newOpenAIUpstreamFailoverError(
++						http.StatusBadGateway,
++						nil,
++						nil,
++						"Video MCP preflight check failed",
++						false,
++					)
++				}
++				return nil, probeErr
++			}
++			if !supported {
++				appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
++					ProxyID:            opsUpstreamProxyID(account),
++					ProxyName:          opsUpstreamProxyName(account),
++					Platform:           account.Platform,
++					AccountID:          account.ID,
++					AccountName:        account.Name,
++					UpstreamStatusCode: http.StatusUnprocessableEntity,
++					Kind:               "failover",
++					Message:            OpenAIVideoReadToolUnsupportedMessage,
++				})
++				if s.hasManagedOpenAIAccountSelector() {
++					preUploadFailover = newOpenAIVideoToolUnsupportedFailoverError()
++				}
++				return nil, openaivideo.ErrVideoToolUnsupported
++			}
++		}
++
+ 		if prepareErr := videoTurn.Prepare(ctx, preparedBody); prepareErr != nil {
+ 			return nil, prepareErr
+ 		}
+@@ -924,6 +1267,21 @@ func (s *OpenAIGatewayService) forwardOpenAICodexVideoRead(
+ 			}
+ 			return partialResultOrNil(false), s.writeOpenAIVideoLocalError(c, http.StatusBadRequest, "invalid_request_error", validationInputErr.Error(), openaivideo.NewTurnError(validationInputErr.Error()))
+ 		}
++		if preUploadFailover != nil {
++			return nil, preUploadFailover
++		}
++		if errors.Is(runErr, openaivideo.ErrVideoToolUnsupported) {
++			s.recordOpenAIVideoToolSupport(account, false)
++			MarkOpsClientBusinessLimited(c, OpsClientBusinessLimitedReasonLocalModelConfiguration)
++			setOpsUpstreamError(c, http.StatusUnprocessableEntity, OpenAIVideoReadToolUnsupportedMessage, "")
++			return partialResultOrNil(false), s.writeOpenAIVideoLocalError(
++				c,
++				http.StatusUnprocessableEntity,
++				"invalid_request_error",
++				OpenAIVideoReadToolUnsupportedMessage,
++				openaivideo.ErrVideoToolUnsupported,
++			)
++		}
+ 		if statusErr, ok := errors.AsType[openaivideo.UpstreamStatusError](runErr); ok && statusErr.BeforeUpload() {
+ 			respHeaders := statusErr.ResponseHeaders()
+ 			respBody := statusErr.ResponseBody()
+@@ -1714,6 +2072,11 @@ func (s *OpenAIGatewayService) writeOpenAIVideoLocalError(
+ }
+ 
+ func (s *OpenAIGatewayService) writeOpenAIVideoPostUploadFailure(c *gin.Context, err error) error {
++	if errors.Is(err, openaivideo.ErrVideoToolUnsupported) {
++		MarkOpsClientBusinessLimited(c, OpsClientBusinessLimitedReasonLocalModelConfiguration)
++		setOpsUpstreamError(c, http.StatusUnprocessableEntity, OpenAIVideoReadToolUnsupportedMessage, "")
++		return s.writeOpenAIVideoLocalError(c, http.StatusUnprocessableEntity, "invalid_request_error", OpenAIVideoReadToolUnsupportedMessage, openaivideo.ErrVideoToolUnsupported)
++	}
+ 	if modErr, ok := errors.AsType[openaivideo.ModerationError](err); ok {
+ 		return s.writeOpenAIVideoLocalError(c, modErr.StatusCode(), "content_policy_violation", modErr.Error(), modErr)
+ 	}
+diff --git a/backend/internal/service/openai_gateway_service.go b/backend/internal/service/openai_gateway_service.go
+index f311e50e5..5e90b3162 100644
+--- a/backend/internal/service/openai_gateway_service.go
++++ b/backend/internal/service/openai_gateway_service.go
+@@ -511,6 +511,7 @@ type OpenAIGatewayService struct {
+ 	openaiModelTransient           *openAIAccountModelTransientState
+ 	openaiVideoStore               *openaivideo.Store
+ 	openaiVideoOptInCache          openAIVideoGroupOptInCache
++	openaiVideoToolSupportCache    openAIVideoToolSupportCache
+ 	openaiProxyStreamCircuit       *openAIProxyStreamCircuit
+ 	openaiProxyStreamFailOpenLogAt atomic.Int64
+ 

@@ -7,6 +7,13 @@ import (
 	"github.com/tidwall/sjson"
 )
 
+// geminiModelNameCarriesThinkingTier 判断模型名是否以档位后缀结尾（如 -low/-high/-xhigh），
+// 这类名字由上游按名字选档，不再叠加思考档位参数。
+func geminiModelNameCarriesThinkingTier(model string) bool {
+	_, ok := trimGeminiThinkingTierSuffix(strings.TrimSpace(model))
+	return ok
+}
+
 type claudeThinkingIntent struct {
 	thinkingType string
 	tier         string
@@ -54,7 +61,7 @@ func applyGeminiCompatThinkingConfig(body, claudeBody []byte, model string, incl
 		}
 	}
 	thinkingOff := false
-	if !hasGeminiThinkingVariantSuffix(name) {
+	if !geminiModelNameCarriesThinkingTier(name) {
 		if levelModel {
 			tier := intent.tier
 			if tier == "" && intent.budgetTokens > 0 {

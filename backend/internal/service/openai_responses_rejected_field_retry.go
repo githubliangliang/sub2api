@@ -15,8 +15,11 @@ import (
 const maxOpenAIResponsesRejectedFieldRetries = 6
 
 var (
-	openAIResponsesRejectedNamespaceParamPattern = regexp.MustCompile(`(?i)^input\[(\d+)\]\.namespace$`)
-	openAIResponsesRejectedMessageParamPattern   = regexp.MustCompile(`(?i)(?:unknown|unsupported)[ _-]+parameter\s*(?::|=|is)?\s*["']?(max_output_tokens|input\[\d+\]\.namespace)(?:["']|\b)`)
+	openAIResponsesRejectedNamespaceParamPattern    = regexp.MustCompile(`(?i)^input\[(\d+)\]\.namespace$`)
+	openAIResponsesRejectedCacheParamPattern        = regexp.MustCompile(`(?i)^input\[(\d+)\]\.prompt_cache_breakpoint$`)
+	openAIResponsesRejectedContentCacheParamPattern = regexp.MustCompile(`(?i)^input\[(\d+)\]\.content\[(\d+)\]\.prompt_cache_breakpoint$`)
+	openAIResponsesRejectedMessageParamPattern      = regexp.MustCompile(`(?i)(?:unknown|unsupported)[ _-]+parameter\s*(?::|=|is)?\s*["']?(max_output_tokens|prompt_cache_breakpoint|input\[\d+\]\.(?:namespace|prompt_cache_breakpoint|content\[\d+\]\.prompt_cache_breakpoint))(?:["']|\b)`)
+	openAIResponsesCacheModelRejectionPattern       = regexp.MustCompile(`(?i)(?:^|[^a-z0-9_.\[\]"'])["']?(input\[\d+\]\.content\[\d+\]\.prompt_cache_breakpoint|input\[\d+\]\.prompt_cache_breakpoint|prompt_cache_breakpoint)["']?\s+is\s+not\s+supported\s+on\s+this\s+model\b`)
 )
 
 type openAIResponsesRejectedFieldRetryState struct {
@@ -62,13 +65,34 @@ func normalizeOpenAIResponsesRejectedFieldRetryBody(statusCode int, body, respon
 
 	code := strings.ToLower(strings.TrimSpace(extractUpstreamErrorCode(responseBody)))
 	message := strings.ToLower(strings.TrimSpace(extractUpstreamErrorMessage(responseBody)))
+	param := strings.ToLower(strings.TrimSpace(gjson.GetBytes(responseBody, "error.param").String()))
+	cacheMessageParam := openAIResponsesCacheModelRejectionParamFromMessage(message)
+
+	cacheParam := param
+	if cacheParam == "" {
+		cacheParam = cacheMessageParam
+	}
+	cacheParamMatchesMessage := cacheMessageParam == "" || cacheParam == cacheMessageParam
+	cacheModelRejection := code == "invalid_parameter" || cacheMessageParam != ""
+	if cacheParam != "" && cacheParamMatchesMessage && cacheModelRejection {
+		if retryBody, reason, changed, err := removeOpenAIResponsesRejectedCacheParam(body, cacheParam); changed || err != nil {
+			return retryBody, reason, changed, err
+		}
+	}
+
 	if !isExplicitOpenAIResponsesFieldRejection(code, message) {
 		return nil, "", false, nil
 	}
 
-	param := strings.ToLower(strings.TrimSpace(gjson.GetBytes(responseBody, "error.param").String()))
+	messageParam := openAIResponsesRejectedParamFromMessage(message)
+	if param != "" && messageParam != "" && param != messageParam {
+		return nil, "", false, nil
+	}
+	if param != "" && cacheMessageParam != "" && param != cacheMessageParam {
+		return nil, "", false, nil
+	}
 	if param == "" {
-		param = openAIResponsesRejectedParamFromMessage(message)
+		param = messageParam
 	}
 	if index, ok := openAIResponsesRejectedNamespaceIndex(param); ok {
 		return removeOpenAIResponsesRejectedNamespaceAtIndex(body, index)
@@ -79,6 +103,9 @@ func normalizeOpenAIResponsesRejectedFieldRetryBody(statusCode int, body, respon
 			return nil, "", false, fmt.Errorf("delete rejected max_output_tokens: %w", err)
 		}
 		return retryBody, "max_output_tokens parameter rejection", true, nil
+	}
+	if retryBody, reason, changed, err := removeOpenAIResponsesRejectedCacheParam(body, param); changed || err != nil {
+		return retryBody, reason, changed, err
 	}
 	return nil, "", false, nil
 }
@@ -100,8 +127,40 @@ func openAIResponsesRejectedParamFromMessage(message string) string {
 	return strings.ToLower(strings.TrimSpace(match[1]))
 }
 
+func openAIResponsesCacheModelRejectionParamFromMessage(message string) string {
+	match := openAIResponsesCacheModelRejectionPattern.FindStringSubmatch(strings.TrimSpace(message))
+	if len(match) != 2 {
+		return ""
+	}
+	return strings.ToLower(strings.TrimSpace(match[1]))
+}
+
 func openAIResponsesRejectedNamespaceIndex(param string) (int, bool) {
-	match := openAIResponsesRejectedNamespaceParamPattern.FindStringSubmatch(strings.TrimSpace(param))
+	return openAIResponsesRejectedInputIndex(openAIResponsesRejectedNamespaceParamPattern, param)
+}
+
+func openAIResponsesRejectedCacheIndex(param string) (int, bool) {
+	return openAIResponsesRejectedInputIndex(openAIResponsesRejectedCacheParamPattern, param)
+}
+
+func openAIResponsesRejectedContentCacheIndex(param string) (int, int, bool) {
+	match := openAIResponsesRejectedContentCacheParamPattern.FindStringSubmatch(strings.TrimSpace(param))
+	if len(match) != 3 {
+		return 0, 0, false
+	}
+	itemIndex, err := strconv.Atoi(match[1])
+	if err != nil || itemIndex < 0 {
+		return 0, 0, false
+	}
+	contentIndex, err := strconv.Atoi(match[2])
+	if err != nil || contentIndex < 0 {
+		return 0, 0, false
+	}
+	return itemIndex, contentIndex, true
+}
+
+func openAIResponsesRejectedInputIndex(pattern *regexp.Regexp, param string) (int, bool) {
+	match := pattern.FindStringSubmatch(strings.TrimSpace(param))
 	if len(match) != 2 {
 		return 0, false
 	}
@@ -110,6 +169,66 @@ func openAIResponsesRejectedNamespaceIndex(param string) (int, bool) {
 		return index, true
 	}
 	return 0, false
+}
+
+func removeOpenAIResponsesRejectedCacheParam(body []byte, cacheParam string) ([]byte, string, bool, error) {
+	if cacheParam == "prompt_cache_breakpoint" {
+		retryBody, changed, err := removeOpenAIResponsesAllPromptCacheBreakpoints(body)
+		if err != nil {
+			return nil, "", false, err
+		}
+		if changed {
+			return retryBody, "prompt_cache_breakpoint parameter rejection", true, nil
+		}
+		return nil, "", false, nil
+	}
+	if itemIndex, contentIndex, ok := openAIResponsesRejectedContentCacheIndex(cacheParam); ok {
+		return removeOpenAIResponsesRejectedContentCaches(body, itemIndex, contentIndex)
+	}
+	if index, ok := openAIResponsesRejectedCacheIndex(cacheParam); ok {
+		return removeOpenAIResponsesRejectedCacheAtIndex(body, index)
+	}
+	return nil, "", false, nil
+}
+
+func removeOpenAIResponsesAllPromptCacheBreakpoints(body []byte) ([]byte, bool, error) {
+	retryBody, changed, err := stripOpenAIAllPromptCacheBreakpointsBody(body)
+	if err != nil {
+		return nil, false, fmt.Errorf("delete rejected prompt_cache_breakpoint: %w", err)
+	}
+	return retryBody, changed, nil
+}
+
+// removeOpenAIResponsesRejectedContentCaches clears prompt_cache_breakpoint from
+// all input content parts after verifying the rejected index exists. Clients can
+// attach breakpoints to multiple content blocks, so clearing one per retry would
+// add unnecessary round trips and can hit maxOpenAIResponsesRejectedFieldRetries.
+func removeOpenAIResponsesRejectedContentCaches(body []byte, itemIndex, contentIndex int) ([]byte, string, bool, error) {
+	rejectedPart := parseRawJSONView(body).Get(fmt.Sprintf("input.%d.content.%d", itemIndex, contentIndex))
+	if !rejectedPart.IsObject() || !rejectedPart.Get("prompt_cache_breakpoint").Exists() {
+		return nil, "", false, nil
+	}
+	retryBody, changed, err := stripOpenAIInputPromptCacheBreakpoints(body, false)
+	if err != nil {
+		return nil, "", false, fmt.Errorf("delete rejected content prompt_cache_breakpoint: %w", err)
+	}
+	if !changed {
+		return nil, "", false, nil
+	}
+	return retryBody, "indexed content prompt_cache_breakpoint parameter rejection", true, nil
+}
+
+func removeOpenAIResponsesRejectedCacheAtIndex(body []byte, index int) ([]byte, string, bool, error) {
+	itemPath := fmt.Sprintf("input.%d", index)
+	item := parseRawJSONView(body).Get(itemPath)
+	if !item.IsObject() || !item.Get("prompt_cache_breakpoint").Exists() {
+		return nil, "", false, nil
+	}
+	retryBody, err := sjson.DeleteBytes(body, itemPath+".prompt_cache_breakpoint")
+	if err != nil {
+		return nil, "", false, fmt.Errorf("delete rejected prompt_cache_breakpoint at input[%d]: %w", index, err)
+	}
+	return retryBody, "indexed prompt_cache_breakpoint parameter rejection", true, nil
 }
 
 func removeOpenAIResponsesRejectedNamespaceAtIndex(body []byte, index int) ([]byte, string, bool, error) {

@@ -1,0 +1,359 @@
+diff --git a/backend/internal/pkg/websearch/manager.go b/backend/internal/pkg/websearch/manager.go
+index b8a85e348..a14d37825 100644
+--- a/backend/internal/pkg/websearch/manager.go
++++ b/backend/internal/pkg/websearch/manager.go
+@@ -21,7 +21,7 @@ import (
+ 
+ // ProviderConfig holds the configuration for a single search provider.
+ type ProviderConfig struct {
+-	Type         string `json:"type"`                    // ProviderTypeBrave | ProviderTypeTavily | ProviderTypeExa
++	Type         string `json:"type"`                    // ProviderTypeBrave | ProviderTypeTavily | ProviderTypeExa | ProviderTypeSearchAPI
+ 	APIKey       string `json:"api_key"`                 // secret
+ 	QuotaLimit   int64  `json:"quota_limit"`             // 0 = unlimited
+ 	SubscribedAt *int64 `json:"subscribed_at,omitempty"` // subscription start (unix seconds); quota resets monthly from this date
+@@ -472,6 +472,8 @@ func (m *Manager) buildProvider(cfg ProviderConfig, client *http.Client) Provide
+ 		return NewTavilyProvider(cfg.APIKey, client)
+ 	case exaProviderName:
+ 		return NewExaProvider(cfg.APIKey, client)
++	case searchAPIProviderName:
++		return NewSearchAPIProvider(cfg.APIKey, client)
+ 	default:
+ 		slog.Warn("websearch: unknown provider type, falling back to brave",
+ 			"type", cfg.Type)
+diff --git a/backend/internal/pkg/websearch/provider.go b/backend/internal/pkg/websearch/provider.go
+index 9665a910e..feaad5ded 100644
+--- a/backend/internal/pkg/websearch/provider.go
++++ b/backend/internal/pkg/websearch/provider.go
+@@ -4,7 +4,7 @@ import "context"
+ 
+ // Provider is the interface every search backend must implement.
+ type Provider interface {
+-	// Name returns the provider identifier ("brave", "tavily" or "exa").
++	// Name returns the provider identifier ("brave", "tavily", "exa" or "searchapi").
+ 	Name() string
+ 	// Search executes a web search and returns results.
+ 	Search(ctx context.Context, req SearchRequest) (*SearchResponse, error)
+diff --git a/backend/internal/pkg/websearch/searchapi.go b/backend/internal/pkg/websearch/searchapi.go
+new file mode 100644
+index 000000000..0c430d734
+--- /dev/null
++++ b/backend/internal/pkg/websearch/searchapi.go
+@@ -0,0 +1,113 @@
++package websearch
++
++import (
++	"context"
++	"encoding/json"
++	"fmt"
++	"io"
++	"net/http"
++	"net/url"
++)
++
++const (
++	searchAPISearchEndpoint = "https://www.searchapi.io/api/v1/search"
++	searchAPIProviderName   = "searchapi"
++	searchAPIEngine         = "google"
++	// searchAPINoResultsError is returned with HTTP 200 when Google has nothing for the query.
++	searchAPINoResultsError = "Google didn't return any results."
++)
++
++// searchAPISearchURL is pre-parsed at init time; url.Parse cannot fail on a constant literal.
++var searchAPISearchURL, _ = url.Parse(searchAPISearchEndpoint) //nolint:errcheck
++
++// SearchAPIProvider implements web search via the SearchApi Google Search API.
++type SearchAPIProvider struct {
++	apiKey     string
++	httpClient *http.Client
++}
++
++// NewSearchAPIProvider creates a SearchApi provider.
++// The caller is responsible for configuring the http.Client with proxy/timeouts.
++func NewSearchAPIProvider(apiKey string, httpClient *http.Client) *SearchAPIProvider {
++	if httpClient == nil {
++		httpClient = http.DefaultClient
++	}
++	return &SearchAPIProvider{apiKey: apiKey, httpClient: httpClient}
++}
++
++func (s *SearchAPIProvider) Name() string { return searchAPIProviderName }
++
++func (s *SearchAPIProvider) Search(ctx context.Context, req SearchRequest) (*SearchResponse, error) {
++	maxResults := req.MaxResults
++	if maxResults <= 0 {
++		maxResults = defaultMaxResults
++	}
++
++	// Google returns at most one page of up to 10 results and no longer honors a
++	// result count, so none is sent and the list is trimmed below.
++	u := *searchAPISearchURL // copy the pre-parsed URL
++	q := u.Query()
++	q.Set("engine", searchAPIEngine)
++	q.Set("q", req.Query)
++	u.RawQuery = q.Encode()
++
++	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
++	if err != nil {
++		return nil, fmt.Errorf("searchapi: build request: %w", err)
++	}
++	httpReq.Header.Set("Authorization", "Bearer "+s.apiKey)
++	httpReq.Header.Set("Accept", "application/json")
++
++	resp, err := s.httpClient.Do(httpReq)
++	if err != nil {
++		return nil, fmt.Errorf("searchapi: request failed: %w", err)
++	}
++	defer func() { _ = resp.Body.Close() }()
++
++	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseSize))
++	if err != nil {
++		return nil, fmt.Errorf("searchapi: read body: %w", err)
++	}
++
++	if resp.StatusCode != http.StatusOK {
++		return nil, fmt.Errorf("searchapi: status %d: %s", resp.StatusCode, truncateBody(body))
++	}
++
++	var raw searchAPIResponse
++	if err := json.Unmarshal(body, &raw); err != nil {
++		return nil, fmt.Errorf("searchapi: decode response: %w", err)
++	}
++	// An empty result set comes back as 200 with a "no results" error; any other error is a failure.
++	if raw.Error != "" && raw.Error != searchAPINoResultsError {
++		return nil, fmt.Errorf("searchapi: %s", raw.Error)
++	}
++
++	organic := raw.OrganicResults
++	if len(organic) > maxResults {
++		organic = organic[:maxResults]
++	}
++	results := make([]SearchResult, 0, len(organic))
++	for _, r := range organic {
++		results = append(results, SearchResult{
++			URL:     r.Link,
++			Title:   r.Title,
++			Snippet: r.Snippet,
++			PageAge: r.Date,
++		})
++	}
++
++	return &SearchResponse{Results: results, Query: req.Query}, nil
++}
++
++// searchAPIResponse is the minimal structure of the SearchApi Google Search response.
++type searchAPIResponse struct {
++	OrganicResults []searchAPIResult `json:"organic_results"`
++	Error          string            `json:"error"`
++}
++
++type searchAPIResult struct {
++	Title   string `json:"title"`
++	Link    string `json:"link"`
++	Snippet string `json:"snippet"`
++	Date    string `json:"date"`
++}
+diff --git a/backend/internal/pkg/websearch/searchapi_test.go b/backend/internal/pkg/websearch/searchapi_test.go
+new file mode 100644
+index 000000000..6fa4264c8
+--- /dev/null
++++ b/backend/internal/pkg/websearch/searchapi_test.go
+@@ -0,0 +1,105 @@
++package websearch
++
++import (
++	"context"
++	"io"
++	"net/http"
++	"strings"
++	"testing"
++
++	"github.com/stretchr/testify/require"
++)
++
++func searchAPITestClient(status int, body string, seen *http.Request) *http.Client {
++	return &http.Client{Transport: exaRoundTripFunc(func(r *http.Request) (*http.Response, error) {
++		*seen = *r
++		return &http.Response{
++			StatusCode: status,
++			Body:       io.NopCloser(strings.NewReader(body)),
++			Header:     make(http.Header),
++		}, nil
++	})}
++}
++
++func TestSearchAPIProvider_Name(t *testing.T) {
++	require.Equal(t, "searchapi", NewSearchAPIProvider("key", nil).Name())
++}
++
++func TestManagerBuildsSearchAPIProvider(t *testing.T) {
++	p := (&Manager{}).buildProvider(ProviderConfig{Type: ProviderTypeSearchAPI, APIKey: "k"}, nil)
++	require.IsType(t, &SearchAPIProvider{}, p)
++}
++
++func TestSearchAPIProvider_Search(t *testing.T) {
++	var seen http.Request
++	resp := `{"search_metadata":{"status":"Success"},"organic_results":[` +
++		`{"position":1,"title":"Go","link":"https://go.dev","domain":"go.dev","snippet":"Go is a language.","date":"Oct 1, 2026"},` +
++		`{"position":2,"title":"Example","link":"https://www.google.com/goto?url=abc","domain":"example.com","snippet":"An example."},` +
++		`{"position":3,"title":"Third","link":"https://third.example","snippet":"Trimmed."}]}`
++	p := NewSearchAPIProvider("sa-key", searchAPITestClient(http.StatusOK, resp, &seen))
++
++	out, err := p.Search(context.Background(), SearchRequest{Query: "golang generics", MaxResults: 2})
++
++	require.NoError(t, err)
++	require.Equal(t, http.MethodGet, seen.Method)
++	require.Equal(t, "www.searchapi.io", seen.URL.Host)
++	require.Equal(t, "/api/v1/search", seen.URL.Path)
++	require.Equal(t, "google", seen.URL.Query().Get("engine"))
++	require.Equal(t, "golang generics", seen.URL.Query().Get("q"))
++	require.False(t, seen.URL.Query().Has("num"))
++	require.Equal(t, "Bearer sa-key", seen.Header.Get("Authorization"))
++
++	require.Equal(t, "golang generics", out.Query)
++	require.Equal(t, []SearchResult{
++		{URL: "https://go.dev", Title: "Go", Snippet: "Go is a language.", PageAge: "Oct 1, 2026"},
++		{URL: "https://www.google.com/goto?url=abc", Title: "Example", Snippet: "An example."},
++	}, out.Results)
++}
++
++func TestSearchAPIProvider_SearchDefaultsMaxResults(t *testing.T) {
++	var seen http.Request
++	result := `{"title":"t","link":"https://example.com","snippet":"s"}`
++	body := `{"organic_results":[` + strings.TrimSuffix(strings.Repeat(result+",", 10), ",") + `]}`
++	p := NewSearchAPIProvider("k", searchAPITestClient(http.StatusOK, body, &seen))
++
++	out, err := p.Search(context.Background(), SearchRequest{Query: "q"})
++
++	require.NoError(t, err)
++	require.Len(t, out.Results, defaultMaxResults)
++}
++
++func TestSearchAPIProvider_SearchNoResults(t *testing.T) {
++	for name, body := range map[string]string{
++		"no results error": `{"search_metadata":{"status":"Success"},"error":"Google didn't return any results."}`,
++		"empty success":    `{"search_metadata":{"status":"Success"}}`,
++	} {
++		t.Run(name, func(t *testing.T) {
++			var seen http.Request
++			p := NewSearchAPIProvider("k", searchAPITestClient(http.StatusOK, body, &seen))
++
++			out, err := p.Search(context.Background(), SearchRequest{Query: "q"})
++
++			require.NoError(t, err)
++			require.Empty(t, out.Results)
++		})
++	}
++}
++
++func TestSearchAPIProvider_SearchErrorOn200(t *testing.T) {
++	var seen http.Request
++	p := NewSearchAPIProvider("k", searchAPITestClient(http.StatusOK, `{"error":"Something went wrong."}`, &seen))
++
++	_, err := p.Search(context.Background(), SearchRequest{Query: "q"})
++
++	require.EqualError(t, err, "searchapi: Something went wrong.")
++}
++
++func TestSearchAPIProvider_SearchHTTPError(t *testing.T) {
++	var seen http.Request
++	p := NewSearchAPIProvider("bad", searchAPITestClient(http.StatusUnauthorized, `{"error":"Invalid API key."}`, &seen))
++
++	_, err := p.Search(context.Background(), SearchRequest{Query: "q"})
++
++	require.ErrorContains(t, err, "searchapi: status 401")
++	require.ErrorContains(t, err, "Invalid API key.")
++}
+diff --git a/backend/internal/pkg/websearch/types.go b/backend/internal/pkg/websearch/types.go
+index ff6d3f965..360da3076 100644
+--- a/backend/internal/pkg/websearch/types.go
++++ b/backend/internal/pkg/websearch/types.go
+@@ -25,7 +25,8 @@ const defaultMaxResults = 5
+ 
+ // Provider type identifiers.
+ const (
+-	ProviderTypeBrave  = "brave"
+-	ProviderTypeTavily = "tavily"
+-	ProviderTypeExa    = "exa"
++	ProviderTypeBrave     = "brave"
++	ProviderTypeTavily    = "tavily"
++	ProviderTypeExa       = "exa"
++	ProviderTypeSearchAPI = "searchapi"
+ )
+diff --git a/backend/internal/service/websearch_config.go b/backend/internal/service/websearch_config.go
+index 993a94bb7..ad24df460 100644
+--- a/backend/internal/service/websearch_config.go
++++ b/backend/internal/service/websearch_config.go
+@@ -20,9 +20,9 @@ type WebSearchEmulationConfig struct {
+ 	Providers []WebSearchProviderConfig `json:"providers"`
+ }
+ 
+-// WebSearchProviderConfig describes a single search provider (Brave, Tavily or Exa).
++// WebSearchProviderConfig describes a single search provider (Brave, Tavily, Exa or SearchApi).
+ type WebSearchProviderConfig struct {
+-	Type             string `json:"type"`                    // websearch.ProviderTypeBrave | Tavily | Exa
++	Type             string `json:"type"`                    // websearch.ProviderTypeBrave | Tavily | Exa | SearchAPI
+ 	APIKey           string `json:"api_key,omitempty"`       // secret — omitted in API responses
+ 	APIKeyConfigured bool   `json:"api_key_configured"`      // read-only mask
+ 	QuotaLimit       *int64 `json:"quota_limit"`             // nil = unlimited, >0 = limited
+@@ -37,9 +37,10 @@ type WebSearchProviderConfig struct {
+ const maxWebSearchProviders = 10
+ 
+ var validProviderTypes = map[string]bool{
+-	websearch.ProviderTypeBrave:  true,
+-	websearch.ProviderTypeTavily: true,
+-	websearch.ProviderTypeExa:    true,
++	websearch.ProviderTypeBrave:     true,
++	websearch.ProviderTypeTavily:    true,
++	websearch.ProviderTypeExa:       true,
++	websearch.ProviderTypeSearchAPI: true,
+ }
+ 
+ func validateWebSearchConfig(cfg *WebSearchEmulationConfig) error {
+diff --git a/backend/internal/service/websearch_config_searchapi_test.go b/backend/internal/service/websearch_config_searchapi_test.go
+new file mode 100644
+index 000000000..852d96132
+--- /dev/null
++++ b/backend/internal/service/websearch_config_searchapi_test.go
+@@ -0,0 +1,17 @@
++//go:build unit
++
++package service
++
++import (
++	"testing"
++
++	"github.com/stretchr/testify/require"
++)
++
++func TestValidateWebSearchConfig_AcceptsSearchAPI(t *testing.T) {
++	cfg := &WebSearchEmulationConfig{
++		Enabled:   true,
++		Providers: []WebSearchProviderConfig{{Type: "searchapi", QuotaLimit: int64Ptr(1000)}},
++	}
++	require.NoError(t, validateWebSearchConfig(cfg))
++}
+diff --git a/frontend/src/api/admin/settings.ts b/frontend/src/api/admin/settings.ts
+index 08d52f762..bb1db3e72 100644
+--- a/frontend/src/api/admin/settings.ts
++++ b/frontend/src/api/admin/settings.ts
+@@ -1581,7 +1581,7 @@ export async function updateBetaPolicySettings(
+ // --- Web Search Emulation Config ---
+ 
+ export interface WebSearchProviderConfig {
+-  type: "brave" | "tavily" | "exa";
++  type: "brave" | "tavily" | "exa" | "searchapi";
+   api_key: string;
+   api_key_configured: boolean;
+   quota_limit: number | null;
+diff --git a/frontend/src/views/admin/SettingsView.vue b/frontend/src/views/admin/SettingsView.vue
+index 1d33d94d6..f3e87f1d4 100644
+--- a/frontend/src/views/admin/SettingsView.vue
++++ b/frontend/src/views/admin/SettingsView.vue
+@@ -5964,6 +5964,7 @@
+                           { value: 'brave', label: 'Brave Search' },
+                           { value: 'tavily', label: 'Tavily' },
+                           { value: 'exa', label: 'Exa' },
++                          { value: 'searchapi', label: 'SearchApi' },
+                         ]"
+                         class="w-36"
+                         @click.stop

@@ -262,7 +262,7 @@ func buildContentModerationLogWhere(filter service.ContentModerationLogFilter) (
 	case "pass", "allow":
 		where = append(where, "l.flagged = FALSE AND l.error = ''")
 	case "error":
-		where = append(where, "l.error <> ''")
+		where = append(where, "l.error <> '' AND l.action <> 'cyber_policy'")
 	}
 	if filter.GroupID != nil {
 		add("l.group_id = $%d", *filter.GroupID)

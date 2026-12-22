@@ -1,0 +1,39 @@
+# 实施任务
+
+- [x] F01.1 默认回退版本不低于已内嵌 GPT-6.3 Astra 最低版本要求
+- [x] F01.2 低于基线的自动同步版本被忽略，人工显式配置覆写保持生效
+- [x] F02.1 包含空 data: 与 event: keepalive 的 SSE 流不产生空事件或解码错误
+- [x] F02.2 正常多行 data JSON 事件与 response.completed 终态保持不变
+- [x] F03.1 正常大小的 token 计数响应保持原样返回
+- [x] F03.2 超限上游响应体在两种计数入口均被截断并映射为对应过长错误
+- [x] F04.1 官方 OpenAI API Key 测试请求不携带 Codex instructions 与探针头
+- [x] F04.2 OpenAI OAuth 与自定义中转地址账号维持既有探测行为
+- [x] F05.1 记录用量超时后仍使用独立短超时上下文释放 Grok 视频计费认领
+- [x] F05.2 异步视频完成态用量通过强制队列提交，不因普通队列满静默丢弃
+- [x] F06.1 服务端内置工具不再以客户端 function 形式透传至 Chat Completions 或 Responses
+- [x] F06.2 自定义函数工具保持原样，全部工具被过滤或命名指向服务端工具时正确清理 tool_choice
+- [x] F07.1 开篇 system/developer 仍归入顶层 system 字段
+- [x] F07.2 对话中途 system/developer 不再改写顶层 system，原位保留以保护提示词缓存
+- [x] F08.1 Vertex 服务账号调用 count_tokens 不产生外部上游请求且直接返回 404
+- [x] F08.2 普通 Anthropic API Key/OAuth 账号 count_tokens 与 Bedrock 保护行为保持不变
+- [x] F09.1 出字后上游中断或缺失终态时客户端收到合法 SSE error 事件并落盘 Ops 诊断
+- [x] F09.2 正常完成流与出字前可切号错误保持原有语义
+- [x] F10.1 非流式与流式 refusal 完整输出对应 refusal 内容项与事件序列
+- [x] F10.2 finish_reason 为 content_filter 时保留拒绝状态且不误把 reasoning 当普通输出
+- [x] F11.1 failover 切换至非原绑定账号时仍按既有策略处理 ForceCacheBilling
+- [x] F11.2 failover 回到原绑定账号服务时按真实上游用量计费，不强制改写缓存计费
+- [x] F12.1 临界扣费恰好跨过阈值时可靠触发一次通知，恰好停在阈值之上不误发
+- [x] F12.2 与既有扣费事件去重及 SQLite 量化扣费口径保持一致
+- [x] F13.1 WebSearch 客户端缓存淘汰旧映射时关闭空闲 HTTP 连接
+- [x] F13.2 风控日志按 error 筛选不再返回 action='cyber_policy' 的记录，hit/blocked/pass 筛选保持不变
+- [x] F14.1 直连 Gemini 兼容请求不再向 systemInstruction 泄露计费标记行
+- [x] F14.2 allOf required 合并结果确定性稳定，OAuth 重试等待遇 ctx 取消立即退出
+- [x] F14.3 Antigravity 将 g1-plus-tier 映射为 Plus 付费套餐并保留既有档位
+- [x] F15.1 已完成异步生图任务不被晚到失败覆写，并发上传仅单一认领方成功
+- [x] F15.2 过期订阅窗口在进度查询中正确清零显示，无多余逐条数据库查询且前端类型兼容
+- [x] F16.1 设置页保存非安全项时不覆写未改安全开关，后端省略 totp_enabled 不误记关闭审计
+- [x] F16.2 三处管理弹窗清空 description 可持久化清空；KeyUsageView 卸载后不再触发动画回调
+- [x] F16.3 前端输出有效 manifest.webmanifest 且 index.html 正确引用
+- [x] F17.1 rate_limiter_integration_test.go 使用显式 Redis 就绪等待策略并可编译通过
+- [x] F17.2 仅将已有 testcontainers-go 依赖转为直接声明，无模块版本变更
+- [x] 合并后独立验收，保存实际命令、原始结果、最终文件哈希与限制。

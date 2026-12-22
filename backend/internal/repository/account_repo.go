@@ -1564,6 +1564,143 @@ func (r *accountRepository) SetGrokOAuthRefreshErrorIfCredentialsUnchanged(
 	return true, nil
 }
 
+// SetOpenAIOAuthErrorIfCredentialsUnchanged applies a quota rejection only to
+// the active credentials used by the request, even if reauthorization races it.
+// Uses a SQLite-compatible transaction (no PG data-modifying CTE) so the account
+// status update and scheduler_outbox insert commit atomically on SQLite.
+func (r *accountRepository) SetOpenAIOAuthErrorIfCredentialsUnchanged(
+	ctx context.Context,
+	id int64,
+	expectedCredentials map[string]any,
+	expectedProxyID *int64,
+	errorMsg string,
+) (bool, error) {
+	if r == nil {
+		return false, errors.New("account repository is not configured")
+	}
+	if r.client != nil {
+		applied := false
+		committed, err := withRepositoryTransaction(dbent.WithoutTx(ctx), r.client, func(txCtx context.Context, client *dbent.Client) error {
+			// Acquire SQLite writer lock before reading so the credential/proxy CAS is atomic.
+			if _, err := client.ExecContext(txCtx, "UPDATE accounts SET updated_at = updated_at WHERE id = $1 AND deleted_at IS NULL", id); err != nil {
+				return err
+			}
+			current, err := client.Account.Get(txCtx, id)
+			if dbent.IsNotFound(err) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			if current.DeletedAt != nil ||
+				current.Platform != service.PlatformOpenAI ||
+				current.Type != service.AccountTypeOAuth ||
+				current.Status != service.StatusActive ||
+				!jsonMapsEqual(normalizeJSONMap(current.Credentials), normalizeJSONMap(expectedCredentials)) ||
+				!nullableInt64Equal(current.ProxyID, expectedProxyID) {
+				return nil
+			}
+			if _, err := client.Account.UpdateOneID(id).
+				SetStatus(service.StatusError).
+				SetErrorMessage(errorMsg).
+				SetSchedulable(false).
+				Save(txCtx); err != nil {
+				return err
+			}
+			if err := enqueueSchedulerOutbox(txCtx, client, service.SchedulerOutboxEventAccountChanged, &id, nil, nil); err != nil {
+				return err
+			}
+			applied = true
+			return nil
+		})
+		if err != nil {
+			return false, err
+		}
+		if applied && committed {
+			r.syncSchedulerAccountSnapshotDetached(ctx, id)
+		}
+		return applied && committed, nil
+	}
+	if r.sql == nil {
+		return false, errors.New("account repository SQL executor is not configured")
+	}
+	expectedJSON, err := json.Marshal(normalizeJSONMap(expectedCredentials))
+	if err != nil {
+		return false, err
+	}
+	execCAS := func(exec sqlExecutor) (bool, error) {
+		result, err := exec.ExecContext(ctx, `
+			UPDATE accounts AS a
+			SET status = $1,
+				error_message = $2,
+				schedulable = FALSE,
+				updated_at = CURRENT_TIMESTAMP
+			WHERE a.id = $3
+				AND a.deleted_at IS NULL
+				AND a.platform = $4
+				AND a.type = $5
+				AND a.status = $6
+				AND json(a.credentials) = json($7)
+				AND a.proxy_id IS $8
+		`,
+			service.StatusError,
+			errorMsg,
+			id,
+			service.PlatformOpenAI,
+			service.AccountTypeOAuth,
+			service.StatusActive,
+			string(expectedJSON),
+			expectedProxyID,
+		)
+		if err != nil {
+			return false, err
+		}
+		rowsAffected, err := result.RowsAffected()
+		if err != nil {
+			return false, err
+		}
+		if rowsAffected == 0 {
+			return false, nil
+		}
+		if _, err := exec.ExecContext(ctx, `
+			INSERT INTO scheduler_outbox (event_type, account_id, group_id, payload)
+			VALUES ($1, $2, NULL, NULL)
+		`,
+			service.SchedulerOutboxEventAccountChanged,
+			id,
+		); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+	if db, ok := r.sql.(*sql.DB); ok {
+		tx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			return false, err
+		}
+		applied, err := execCAS(tx)
+		if err != nil {
+			_ = tx.Rollback()
+			return false, err
+		}
+		if !applied {
+			_ = tx.Rollback()
+			return false, nil
+		}
+		if err := tx.Commit(); err != nil {
+			return false, err
+		}
+		r.syncSchedulerAccountSnapshotDetached(ctx, id)
+		return true, nil
+	}
+	applied, err := execCAS(r.sql)
+	if err != nil || !applied {
+		return false, err
+	}
+	r.syncSchedulerAccountSnapshotDetached(ctx, id)
+	return true, nil
+}
+
 // SetGrokOAuthRefreshTempUnschedulableIfCredentialsUnchanged applies a bounded
 // transient refresh quarantine only while the active Grok OAuth credential
 // document still matches the exact upstream attempt.

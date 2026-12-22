@@ -1,0 +1,39 @@
+# 实施任务
+
+- [x] S01.1 带 claude-desktop-3p 的客户端请求不会将该标识写入 OAuth 指纹或转发至上游
+- [x] S01.2 OAuth 用量拉取、count_tokens 与正常 Claude Code CLI 请求行为保持兼容
+- [x] S02.1 首字前遇 SSE error 或空流可触发换号并记录上游错误与冷却状态
+- [x] S02.2 已向客户端输出内容后保持不重放并记录流内错误，正常 SSE 透传与用量不回归
+- [x] S03.1 官方 Anthropic API Key 探测走标准 Messages 请求，OAuth 与第三方中转保持原探测方式
+- [x] S03.2 配置的 BetaPolicy 过滤/阻断规则在 Claude 连通性测试中生效
+- [x] S04.1 GPT-6.2/6.3 Codex OAuth 将 system 转 developer 且顶层 instructions 保持为空字符串
+- [x] S04.2 缺失 instructions 时合成默认提示注入在 additional_tools 与 configuration_update 之后、对话之前；旧型号与 compact 行为不变
+- [x] S05.1 Codex OAuth 转发保留显式 max_output_tokens，compact 与 null 值按边界处理
+- [x] S05.2 上游 400 明确拒绝 max_output_tokens 时 Responses/Chat/Messages 兼容路径单次剥离重试成功
+- [x] S06.1 Codex OAuth 请求中三处位置的 prompt_cache_breakpoint 均被剥离且保留其余字段
+- [x] S06.2 OpenAI API Key 遇 400 拒绝 prompt_cache_breakpoint 时触发单次剥离重试
+- [x] S07.1 WS 直连帧保留 additional_tools 与 item_reference 原生 UUID
+- [x] S07.2 HTTP 与 WS→HTTP 桥接路径仍执行兼容 ID 压缩且不破坏续链
+- [x] S08.1 显式传入 prompt_cache_key 时原样保留不被覆盖
+- [x] S08.2 缺失 prompt_cache_key 且携带显式会话头时同会话派生一致的稳定缓存键
+- [x] S09.1 含 configuration_update 的 Responses/WS 请求记录最终实际转发 effort
+- [x] S09.2 Responses→Chat 回退路径从序列化后的 Chat 请求体提取有效 effort 并保留 requested/effective 字段
+- [x] S10.1 所有候选不支持 WS 或槽位获取期间快照变更时原有 HTTP 粘性绑定保持完整
+- [x] S10.2 转发在未送达阶段失败退出时回滚新试探性粘性绑定，已有绑定不被误删，成功后正确续期 TTL
+- [x] S11.1 非流式/流式确定性客户端错误返回 400 invalid_request_error 且隔离账号健康度与错误率
+- [x] S11.2 非确定性流内失败（response.failed/error）触发账号自定义 temp_unschedulable_rules 并记录 Ops 诊断
+- [x] S12.1 两条流式路径在超过 stream_data_interval_timeout 无数据时主动中止并释放槽位
+- [x] S12.2 配置为 0 或正常持续输出时不误中断流式响应
+- [x] S13.1 缺失 summary 的 Grok reasoning 输入项补齐 summary: [] 且保留原字段
+- [x] S13.2 剥离 encrypted_content 后无剩余内容的空 reasoning 项在重试体中被剔除，非空推理项保留
+- [x] S14.1 高并发读写 GetModelMapping 与 GetHeaderOverrides 通过 go test -race 零竞态
+- [x] S14.2 Anthropic 分组 Codex 目录对 Claude/Bedrock Claude 声明 image 输入，第三方非 Claude 模型不误声明
+- [x] S15.1 真实 SQLite 上吊销 OAuth 令牌的额度刷新在凭据未变时标错停调，凭据已更新时 CAS 不误覆盖
+- [x] S15.2 前端收到 OPENAI_QUOTA_UPSTREAM_ERROR 401 不触发管理员 JWT 刷新/登出，状态徽标优先展示错误
+- [x] S16.1 带 model_mapping 的高优 Gemini 账号不再主导上游模型发现
+- [x] S16.2 Gemini 思考档位后缀返回基础模型不再误判模型不一致，历史用量表展示一致
+- [x] S16.3 亚秒级 Retry-After 提示与 retryDelay 0s 组合不再误冷却至午夜；流式部分帧不覆写已累计 usage
+- [x] S17.1 token 计费生图请求中图片 token 与文本/缓存 token 分别按独立倍率与基础倍率结算，SQLite 去重与固定配额保持一致
+- [x] S17.2 glm-5.4 与 glm-5.3-flashx 命中官方兜底价而非 glm-5 旧价；用量清理弹窗展示准确预览范围
+- [x] S17.3 简易模式侧边栏按开关展示本地有效渠道入口（不含死链 /monitor）并保留 /dashboard 与 /admin/menu；VersionBadge 轮询使用网关基址并在卸载清理定时器
+- [x] 合并后独立验收，保存实际命令、原始结果、最终文件哈希与限制。

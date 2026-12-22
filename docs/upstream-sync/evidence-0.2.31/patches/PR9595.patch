@@ -1,0 +1,295 @@
+diff --git a/frontend/src/components/common/VersionBadge.vue b/frontend/src/components/common/VersionBadge.vue
+index ef414ae54..3437ea93c 100644
+--- a/frontend/src/components/common/VersionBadge.vue
++++ b/frontend/src/components/common/VersionBadge.vue
+@@ -641,6 +641,7 @@
+ import { ref, computed, onMounted, onBeforeUnmount } from 'vue'
+ import { useI18n } from 'vue-i18n'
+ import { useAuthStore, useAppStore } from '@/stores'
++import { buildGatewayUrl } from '@/api/url'
+ import {
+   performUpdate,
+   restartService,
+@@ -848,6 +849,8 @@ async function handleRollback() {
+   }
+ }
+ 
++let stopRestartPolling: (() => void) | undefined
++
+ async function handleRestart() {
+   if (restarting.value) return
+ 
+@@ -863,93 +866,64 @@ async function handleRestart() {
+     console.log('Service restarting...')
+   }
+ 
+-  // Under zero-downtime blue-green reload, /health stays 200 on the retiring worker
+-  // while the new worker boots; poll early and reload as soon as X-Sub2API-Boot-ID changes.
+-  if (previousBootId) {
+-    const countdownInterval = setInterval(() => {
+-      if (restartCountdown.value > 1) {
+-        restartCountdown.value--
+-      }
+-    }, 1000)
+-    await waitForWorkerSwitchAndReload(previousBootId, countdownInterval)
+-    return
+-  }
++  // The component may have unmounted while the restart request was in flight.
++  if (!restarting.value) return
+ 
+-  // Legacy unsupervised fallback: wait countdown then check /health
+-  const countdownInterval = setInterval(() => {
+-    restartCountdown.value--
+-    if (restartCountdown.value <= 0) {
+-      clearInterval(countdownInterval)
+-      checkServiceAndReload()
+-    }
++  // The retiring worker can still serve /health during a rolling restart.
++  // Older servers have no boot ID, so keep their initial 8 second delay.
++  const initialDelay = previousBootId ? 600 : 8000
++  const interval = previousBootId ? 500 : 1000
++  const healthUrl = buildGatewayUrl('/health')
++  const countdown = setInterval(() => {
++    restartCountdown.value = Math.max(previousBootId ? 1 : 0, restartCountdown.value - 1)
+   }, 1000)
+-}
+-
+-async function waitForWorkerSwitchAndReload(
+-  previousBootId: string,
+-  countdownInterval: ReturnType<typeof setInterval>
+-) {
+-  const maxAttempts = 60 // Up to ~30s for slow migrations on small servers
+-  const pollIntervalMs = 500
+-
+-  try {
+-    // Brief initial delay so supervisor spawns replacement worker
+-    await new Promise((resolve) => setTimeout(resolve, 600))
+-
+-    for (let i = 0; i < maxAttempts; i++) {
+-      try {
+-        const response = await fetch('/health', {
+-          method: 'GET',
+-          cache: 'no-store'
+-        })
+-        if (response.ok) {
+-          const currentBootId = response.headers.get('x-sub2api-boot-id')
+-          // Reload once a new worker (different boot ID) or rolled-back legacy binary (no header) answers
+-          if (!currentBootId || currentBootId !== previousBootId) {
+-            clearInterval(countdownInterval)
+-            restartCountdown.value = 0
+-            window.location.reload()
+-            return
+-          }
+-        }
+-      } catch {
+-        // Transient disconnect during legacy exec handoff, keep polling
+-      }
+-
+-      await new Promise((resolve) => setTimeout(resolve, pollIntervalMs))
+-    }
+-  } finally {
+-    clearInterval(countdownInterval)
++  let nextProbe: ReturnType<typeof setTimeout>
++  let probe: AbortController | undefined
++
++  function reload() {
++    if (!restarting.value) return
++    stopRestartPolling?.()
++    restartCountdown.value = 0
++    window.location.reload()
+   }
+ 
+-  window.location.reload()
+-}
+-
+-async function checkServiceAndReload() {
+-  const maxRetries = 10
+-  const retryDelay = 1000
++  // Preserve the fallback reload even when a reverse proxy stalls a probe.
++  const deadline = setTimeout(reload, initialDelay + (previousBootId ? 30000 : 10000))
++  stopRestartPolling = () => {
++    restarting.value = false
++    clearInterval(countdown)
++    clearTimeout(nextProbe)
++    clearTimeout(deadline)
++    probe?.abort()
++    stopRestartPolling = undefined
++  }
+ 
+-  for (let i = 0; i < maxRetries; i++) {
++  async function poll() {
++    const controller = new AbortController()
++    probe = controller
++    const timeout = setTimeout(() => controller.abort(), 2500)
+     try {
+-      const response = await fetch('/health', {
+-        method: 'GET',
+-        cache: 'no-store'
+-      })
+-      if (response.ok) {
+-        window.location.reload()
++      const response = await fetch(healthUrl, { cache: 'no-store', signal: controller.signal })
++      const bootId = response.headers.get('x-sub2api-boot-id')
++      // A rollback may restore a server without the header. Require a real
++      // health response so a proxy's HTML fallback cannot signal readiness.
++      if (
++        response.ok &&
++        (!previousBootId || bootId !== previousBootId) &&
++        (await response.json())?.status === 'ok'
++      ) {
++        reload()
+         return
+       }
+     } catch {
+-      // Service not ready yet
+-    }
+-
+-    if (i < maxRetries - 1) {
+-      await new Promise((resolve) => setTimeout(resolve, retryDelay))
++      // Disconnects, probe timeouts and non-JSON proxy responses are transient.
++    } finally {
++      clearTimeout(timeout)
+     }
++    if (restarting.value) nextProbe = setTimeout(poll, interval)
+   }
+ 
+-  // After retries, reload anyway
+-  window.location.reload()
++  nextProbe = setTimeout(poll, initialDelay)
+ }
+ 
+ function handleClickOutside(event: MouseEvent) {
+@@ -969,6 +943,8 @@ onMounted(() => {
+ })
+ 
+ onBeforeUnmount(() => {
++  restarting.value = false
++  stopRestartPolling?.()
+   document.removeEventListener('click', handleClickOutside)
+ })
+ </script>
+diff --git a/frontend/src/components/common/__tests__/VersionBadge.restart.spec.ts b/frontend/src/components/common/__tests__/VersionBadge.restart.spec.ts
+new file mode 100644
+index 000000000..55c28228d
+--- /dev/null
++++ b/frontend/src/components/common/__tests__/VersionBadge.restart.spec.ts
+@@ -0,0 +1,119 @@
++import { enableAutoUnmount, mount } from '@vue/test-utils'
++import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
++
++const { restartService } = vi.hoisted(() => ({ restartService: vi.fn() }))
++vi.mock('@/api/admin/system', () => ({
++  restartService,
++  performUpdate: vi.fn().mockResolvedValue({ need_restart: true })
++}))
++vi.mock('@/stores', () => ({
++  useAuthStore: () => ({ isAdmin: true }),
++  useAppStore: () => ({
++    currentVersion: '0.2.30', latestVersion: '0.2.31', hasUpdate: true, buildType: 'release',
++    fetchVersion: vi.fn(), clearVersionCache: vi.fn()
++  })
++}))
++vi.mock('vue-i18n', () => ({ useI18n: () => ({ t: (key: string) => key }) }))
++vi.mock('@/composables/useClipboard', () => ({ useClipboard: () => ({ copied: false, copyToClipboard: vi.fn() }) }))
++
++enableAutoUnmount(afterEach)
++
++describe('VersionBadge restart', () => {
++  const fetchHealth = vi.fn()
++  const reload = vi.fn()
++
++  beforeEach(() => {
++    vi.resetModules()
++    vi.useFakeTimers()
++    vi.stubEnv('VITE_API_BASE_URL', 'https://backend.example/api/v1/')
++    vi.stubGlobal('fetch', fetchHealth.mockReset())
++    restartService.mockReset()
++    reload.mockReset()
++  })
++
++  afterEach(() => {
++    vi.useRealTimers()
++    vi.unstubAllGlobals()
++    vi.unstubAllEnvs()
++  })
++
++  async function restart(bootId?: string) {
++    restartService.mockResolvedValue({ boot_id: bootId })
++    const { default: VersionBadge } = await import('../VersionBadge.vue')
++    const wrapper = mount(VersionBadge)
++    await wrapper.get('button').trigger('click')
++    const click = async (label: string) => {
++      const button = wrapper.findAll('button').find((b) => b.text().includes(label))
++      expect(button).toBeDefined()
++      await button!.trigger('click')
++      await vi.advanceTimersByTimeAsync(0)
++    }
++    await click('version.updateNow')
++    vi.stubGlobal('window', Object.create(window, {
++      location: { value: { origin: window.location.origin, reload } }
++    }))
++    await click('version.restartNow')
++    expect(restartService).toHaveBeenCalledOnce()
++    return wrapper
++  }
++
++  function healthy(bootId?: string) {
++    return new Response('{"status":"ok"}', {
++      headers: bootId ? { 'X-Sub2API-Boot-ID': bootId } : {}
++    })
++  }
++
++  it('polls the configured gateway until the replacement worker is ready', async () => {
++    fetchHealth.mockResolvedValueOnce(healthy('old'))
++      .mockResolvedValueOnce(new Response('<html>SPA</html>'))
++      .mockResolvedValueOnce(new Response('{"status":"draining"}', { status: 503 }))
++      .mockResolvedValueOnce(healthy('new'))
++    await restart('old')
++    await vi.advanceTimersByTimeAsync(1600)
++    expect(fetchHealth).toHaveBeenCalledWith('https://backend.example/health', expect.objectContaining({ cache: 'no-store' }))
++    expect(reload).not.toHaveBeenCalled()
++    await vi.advanceTimersByTimeAsync(500)
++    expect(reload).toHaveBeenCalledOnce()
++  })
++
++  it('uses the gateway for a legacy restart without a boot ID', async () => {
++    fetchHealth.mockResolvedValueOnce(healthy())
++    await restart()
++    await vi.advanceTimersByTimeAsync(8000)
++    expect(fetchHealth.mock.calls[0][0]).toBe('https://backend.example/health')
++    expect(reload).toHaveBeenCalledOnce()
++  })
++
++  it('allows a rollback to a healthy legacy worker after a stalled probe', async () => {
++    fetchHealth.mockImplementationOnce((_url: string, init: RequestInit) =>
++      new Promise((_resolve, reject) => {
++        init.signal?.addEventListener('abort', () => reject(new Error('timeout')))
++      })
++    ).mockResolvedValueOnce(healthy())
++    await restart('old')
++    await vi.advanceTimersByTimeAsync(3600)
++    expect(fetchHealth).toHaveBeenCalledTimes(2)
++    expect(reload).toHaveBeenCalledOnce()
++  })
++
++  it('keeps the fallback reload bounded even if the old worker stays healthy', async () => {
++    fetchHealth.mockImplementation(() => healthy('old'))
++    await restart('old')
++    await vi.advanceTimersByTimeAsync(30000)
++    expect(reload).not.toHaveBeenCalled()
++    await vi.advanceTimersByTimeAsync(10000)
++    expect(reload).toHaveBeenCalledOnce()
++  })
++
++  it('stops pending probes when the badge is unmounted', async () => {
++    fetchHealth.mockImplementation(() => new Promise(() => {}))
++    const wrapper = await restart('old')
++    await vi.advanceTimersByTimeAsync(600)
++    expect(fetchHealth).toHaveBeenCalledOnce()
++    wrapper.unmount()
++    expect(fetchHealth.mock.calls[0][1].signal.aborted).toBe(true)
++    await vi.advanceTimersByTimeAsync(31000)
++    expect(fetchHealth).toHaveBeenCalledOnce()
++    expect(reload).not.toHaveBeenCalled()
++  })
++})

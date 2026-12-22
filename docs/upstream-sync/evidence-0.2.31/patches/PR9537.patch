@@ -1,0 +1,1509 @@
+diff --git a/backend/internal/handler/gateway_handler.go b/backend/internal/handler/gateway_handler.go
+index 566bcec62..87dcd4847 100644
+--- a/backend/internal/handler/gateway_handler.go
++++ b/backend/internal/handler/gateway_handler.go
+@@ -355,6 +355,10 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
+ 	if platform == service.PlatformGemini {
+ 		fs := NewFailoverState(h.maxAccountSwitchesGemini, hasBoundSession)
+ 		fs.SetBoundAccountID(sessionBoundAccountID)
++		stickyGuard := newStickySessionRollbackGuard(h.gatewayService, sessionKey)
++		defer func() {
++			stickyGuard.RollbackIfUnserved(c.Request.Context(), reqLog)
++		}()
+ 
+ 		// 单账号分组首次 503 就不设模型限流标记，避免设 29s 限流导致后续请求连续快速失败；
+ 		// 是否单账号分组在 antigravity 账号遇到 503 或模型限流预检查时才判定。
+@@ -405,6 +409,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
+ 				}
+ 			}
+ 			account := selection.Account
++			stickyGuard.RecordSelection(apiKey.GroupID, selection)
+ 			if rejectSelectedAccountIfModerated(c, account.ID, selectionReleaseFunc(selection), h.anthropicSecurityAuditError) {
+ 				return
+ 			}
+@@ -499,8 +504,11 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
+ 			// 等待路径保持既有 eager 绑定（无门时 helper 直接绑定）；调度器已
+ 			// 抢槽的直达路径无门时由选号内部绑定，这里只在门下补准入后绑定。
+ 			if selection.ProfitGateActive() || !selection.Acquired {
+-				if err := h.gatewayService.BindStickySessionAfterProfitAdmission(admissionCtx, apiKey.GroupID, sessionKey, account.ID); err != nil {
++				bound, err := h.gatewayService.BindStickySessionAfterProfitAdmissionStatus(admissionCtx, apiKey.GroupID, sessionKey, account.ID)
++				if err != nil {
+ 					reqLog.Warn("gateway.bind_sticky_session_after_profit_admission_failed", zap.Int64("account_id", account.ID), zap.Error(err))
++				} else {
++					stickyGuard.RecordPostAdmissionBind(apiKey.GroupID, bound, account.ID)
+ 				}
+ 			}
+ 			// 账号槽位/等待计数需要在超时或断开时安全回收
+@@ -543,6 +551,9 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
+ 					action := fs.HandleFailoverError(c.Request.Context(), h.gatewayService, account.ID, account.Platform, account.GetPoolModeRetryCount(), failoverErr)
+ 					switch action {
+ 					case FailoverContinue:
++						if h.gatewayService.ShouldClearStickyAccount(account, reqModel) {
++							stickyGuard.MarkAccountCleared(apiKey.GroupID, account.ID)
++						}
+ 						continue
+ 					case FailoverExhausted:
+ 						h.handleFailoverExhausted(c, fs.LastFailoverErr, service.PlatformGemini, streamStarted)
+@@ -588,6 +599,15 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
+ 				}
+ 			}
+ 
++			stickyGuard.MarkServed()
++			if stickyGuard.ShouldRefreshOnSuccess(apiKey.GroupID, account.ID) {
++				bindCtx, cancelBind := context.WithTimeout(context.WithoutCancel(c.Request.Context()), 5*time.Second)
++				replaceable := stickyGuard.ReplaceableAccountIDs(apiKey.GroupID, account.ID, nil)
++				if bindErr := h.gatewayService.BindStickySessionUnlessRebound(bindCtx, apiKey.GroupID, sessionKey, account.ID, replaceable); bindErr != nil {
++					reqLog.Warn("gateway.bind_sticky_session_failed", zap.Int64("account_id", account.ID), zap.Error(bindErr))
++				}
++				cancelBind()
++			}
+ 			// 捕获请求信息（用于异步记录，避免在 goroutine 中访问 gin.Context）
+ 			userAgent := c.GetHeader("User-Agent")
+ 			clientIP := ip.GetClientIP(c)
+@@ -691,10 +711,13 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
+ 	// fs.FailedAccountIDs 会被退避重试重置，不能用作这个集合。
+ 	var attemptedAccountIDs []int64
+ 	upstreamServedSession := false
++	stickyGuard := newStickySessionRollbackGuard(h.gatewayService, sessionKey)
+ 	defer func() {
+ 		if upstreamServedSession {
++			stickyGuard.MarkServed()
+ 			return
+ 		}
++		stickyGuard.RollbackIfUnserved(c.Request.Context(), reqLog)
+ 		// 客户端可能已断开、请求 ctx 已取消，用独立 ctx 执行释放
+ 		for _, acc := range sessionSlotAccounts {
+ 			h.gatewayService.ReleaseAccountSession(context.Background(), acc, sessionKey)
+@@ -783,6 +806,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
+ 				}
+ 			}
+ 			account := selection.Account
++			stickyGuard.RecordSelection(schedAPIKey.GroupID, selection)
+ 			if rejectSelectedAccountIfModerated(c, account.ID, selectionReleaseFunc(selection), h.anthropicSecurityAuditError) {
+ 				return
+ 			}
+@@ -980,8 +1004,11 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
+ 			// 等待路径保持既有 eager 绑定（无门时 helper 直接绑定）；调度器已
+ 			// 抢槽的直达路径无门时由选号内部绑定，这里只在门下补准入后绑定。
+ 			if selection.ProfitGateActive() || !selection.Acquired {
+-				if err := h.gatewayService.BindStickySessionAfterProfitAdmission(admissionCtx, currentAPIKey.GroupID, sessionKey, account.ID); err != nil {
++				bound, err := h.gatewayService.BindStickySessionAfterProfitAdmissionStatus(admissionCtx, schedAPIKey.GroupID, sessionKey, account.ID)
++				if err != nil {
+ 					reqLog.Warn("gateway.bind_sticky_session_after_profit_admission_failed", zap.Int64("account_id", account.ID), zap.Error(err))
++				} else {
++					stickyGuard.RecordPostAdmissionBind(schedAPIKey.GroupID, bound, account.ID)
+ 				}
+ 			}
+ 			// 账号槽位/等待计数需要在超时或断开时安全回收
+@@ -1272,6 +1299,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
+ 						fallbackUsed = true
+ 						retryWithFallback = true
+ 						// 原分组账号已确定性失败（prompt too long），先释放其会话注册再走兜底分组
++						stickyGuard.ResetForFallbackGroup(c.Request.Context(), reqLog)
+ 						for _, acc := range sessionSlotAccounts {
+ 							h.gatewayService.ReleaseAccountSession(context.Background(), acc, sessionKey)
+ 						}
+@@ -1291,6 +1319,9 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
+ 					action := fs.HandleFailoverError(c.Request.Context(), h.gatewayService, account.ID, account.Platform, account.GetPoolModeRetryCount(), failoverErr)
+ 					switch action {
+ 					case FailoverContinue:
++						if h.gatewayService.ShouldClearStickyAccount(account, schedReqModel) {
++							stickyGuard.MarkAccountCleared(schedAPIKey.GroupID, account.ID)
++						}
+ 						// 本次尝试已确定性失败，立即释放该账号的会话注册
+ 						h.gatewayService.ReleaseAccountSession(context.Background(), account, sessionKey)
+ 						delete(sessionSlotAccounts, account.ID)
+@@ -1360,10 +1391,12 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
+ 					failedOverAccountIDs = append(failedOverAccountIDs, attemptedAccountID)
+ 				}
+ 			}
+-			if sessionKey != "" && (sessionBoundAccountID == 0 || sessionBoundAccountID == account.ID) {
++			stickyGroupID := schedAPIKey.GroupID
++			failedOverAccountIDs = stickyGuard.ReplaceableAccountIDs(stickyGroupID, account.ID, failedOverAccountIDs)
++			if stickyGuard.ShouldRefreshOnSuccess(stickyGroupID, account.ID) {
+ 				// Forward has completed; finish the bounded write even if the client disconnects.
+ 				bindCtx, cancelBind := context.WithTimeout(context.WithoutCancel(c.Request.Context()), 5*time.Second)
+-				bindErr := h.gatewayService.BindStickySessionUnlessRebound(bindCtx, currentAPIKey.GroupID, sessionKey, account.ID, failedOverAccountIDs)
++				bindErr := h.gatewayService.BindStickySessionUnlessRebound(bindCtx, stickyGroupID, sessionKey, account.ID, failedOverAccountIDs)
+ 				cancelBind()
+ 				if bindErr != nil {
+ 					reqLog.Warn("gateway.bind_sticky_session_failed", zap.Int64("account_id", account.ID), zap.Int("failed_over_account_count", len(failedOverAccountIDs)), zap.Error(bindErr))
+diff --git a/backend/internal/handler/gateway_handler_chat_completions.go b/backend/internal/handler/gateway_handler_chat_completions.go
+index e024bed7e..18e078ba9 100644
+--- a/backend/internal/handler/gateway_handler_chat_completions.go
++++ b/backend/internal/handler/gateway_handler_chat_completions.go
+@@ -196,6 +196,10 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
+ 	if groupPlatform == service.PlatformGemini && selectionSessionHash != "" {
+ 		selectionSessionHash = "gemini:" + selectionSessionHash
+ 	}
++	stickyGuard := newStickySessionRollbackGuard(h.gatewayService, selectionSessionHash)
++	defer func() {
++		stickyGuard.RollbackIfUnserved(c.Request.Context(), reqLog)
++	}()
+ 	// composite 账号池请求状态（B2：generic CC 循环池化）。池激活判定与 generic
+ 	// 调度器共用同一谓词（ctx 携带候选池且无 resolved 平台）；非池请求 poolDenials
+ 	// 恒为空、attempt 策略与委派分支不生效，整条路径零变化。
+@@ -280,6 +284,7 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
+ 			}
+ 		}
+ 		account := selection.Account
++		stickyGuard.RecordSelection(schedAPIKey.GroupID, selection)
+ 		if rejectSelectedAccountIfModerated(c, account.ID, selectionReleaseFunc(selection), h.openAISecurityAuditError) {
+ 			return
+ 		}
+@@ -388,8 +393,11 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
+ 		account = latest
+ 		selection.Account = latest
+ 		if selection.ProfitGateActive() {
+-			if err := h.gatewayService.BindStickySessionAfterProfitAdmission(admissionCtx, apiKey.GroupID, selectionSessionHash, account.ID); err != nil {
++			bound, err := h.gatewayService.BindStickySessionAfterProfitAdmissionStatus(admissionCtx, schedAPIKey.GroupID, selectionSessionHash, account.ID)
++			if err != nil {
+ 				reqLog.Warn("gateway.cc.bind_sticky_session_after_profit_admission_failed", zap.Int64("account_id", account.ID), zap.Error(err))
++			} else {
++				stickyGuard.RecordPostAdmissionBind(schedAPIKey.GroupID, bound, account.ID)
+ 			}
+ 		}
+ 		accountReleaseFunc = wrapReleaseOnDone(slotCtx, accountReleaseFunc)
+@@ -564,6 +572,9 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
+ 				action := fs.HandleFailoverError(c.Request.Context(), h.gatewayService, account.ID, account.Platform, account.GetPoolModeRetryCount(), failoverErr)
+ 				switch action {
+ 				case FailoverContinue:
++					if h.gatewayService.ShouldClearStickyAccount(account, schedReqModel) {
++						stickyGuard.MarkAccountCleared(schedAPIKey.GroupID, account.ID)
++					}
+ 					continue
+ 				case FailoverExhausted:
+ 					h.handleCCFailoverExhausted(c, fs.LastFailoverErr, streamStarted)
+@@ -588,13 +599,25 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
+ 			// 委派链流中断与 OpenAI handler 同语义：上游已计量的部分 usage 照常入账（#5148）；
+ 			// failover 错误恒定 result=nil，不会重复计费。
+ 			if delegatedResult != nil {
++				stickyGuard.MarkServed()
+ 				submitDelegatedUsage()
+ 			} else if result != nil {
++				stickyGuard.MarkServed()
+ 				submitForwardUsage(result)
+ 			}
+ 			return
+ 		}
+ 
++		stickyGuard.MarkServed()
++		if stickyGuard.ShouldRefreshOnSuccess(schedAPIKey.GroupID, account.ID) {
++			bindCtx, cancelBind := context.WithTimeout(context.WithoutCancel(c.Request.Context()), 5*time.Second)
++			replaceable := stickyGuard.ReplaceableAccountIDs(schedAPIKey.GroupID, account.ID, nil)
++			if bindErr := h.gatewayService.BindStickySessionUnlessRebound(bindCtx, schedAPIKey.GroupID, selectionSessionHash, account.ID, replaceable); bindErr != nil {
++				reqLog.Warn("gateway.cc.bind_sticky_session_failed", zap.Int64("account_id", account.ID), zap.Error(bindErr))
++			}
++			cancelBind()
++		}
++
+ 		// 6. Record usage
+ 		if delegatedResult != nil {
+ 			submitDelegatedUsage()
+diff --git a/backend/internal/handler/gateway_handler_responses.go b/backend/internal/handler/gateway_handler_responses.go
+index abd419920..51666733f 100644
+--- a/backend/internal/handler/gateway_handler_responses.go
++++ b/backend/internal/handler/gateway_handler_responses.go
+@@ -220,6 +220,10 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
+ 	if groupPlatform == service.PlatformGemini && selectionSessionHash != "" {
+ 		selectionSessionHash = "gemini:" + selectionSessionHash
+ 	}
++	stickyGuard := newStickySessionRollbackGuard(h.gatewayService, selectionSessionHash)
++	defer func() {
++		stickyGuard.RollbackIfUnserved(requestCtx, reqLog)
++	}()
+ 	// 记录下游归属，供 Gemini Responses previous_response_id 租户隔离及池委派 OpenAI 续链复用。
+ 	service.SetOpenAIHTTPResponseOwner(c, subject.UserID, apiKey.ID)
+ 
+@@ -311,6 +315,7 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
+ 			}
+ 		}
+ 		account := selection.Account
++		stickyGuard.RecordSelection(schedAPIKey.GroupID, selection)
+ 		if rejectSelectedAccountIfModerated(c, account.ID, selectionReleaseFunc(selection), h.responsesSecurityAuditError) {
+ 			return
+ 		}
+@@ -456,8 +461,11 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
+ 		account = latest
+ 		selection.Account = latest
+ 		if selection.ProfitGateActive() {
+-			if err := h.gatewayService.BindStickySessionAfterProfitAdmission(admissionCtx, apiKey.GroupID, selectionSessionHash, account.ID); err != nil {
++			bound, err := h.gatewayService.BindStickySessionAfterProfitAdmissionStatus(admissionCtx, schedAPIKey.GroupID, selectionSessionHash, account.ID)
++			if err != nil {
+ 				reqLog.Warn("gateway.responses.bind_sticky_session_after_profit_admission_failed", zap.Int64("account_id", account.ID), zap.Error(err))
++			} else {
++				stickyGuard.RecordPostAdmissionBind(schedAPIKey.GroupID, bound, account.ID)
+ 			}
+ 		}
+ 		accountReleaseFunc = wrapReleaseOnDone(slotCtx, accountReleaseFunc)
+@@ -626,6 +634,9 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
+ 				action := fs.HandleFailoverError(requestCtx, h.gatewayService, account.ID, account.Platform, account.GetPoolModeRetryCount(), failoverErr)
+ 				switch action {
+ 				case FailoverContinue:
++					if h.gatewayService.ShouldClearStickyAccount(account, schedReqModel) {
++						stickyGuard.MarkAccountCleared(schedAPIKey.GroupID, account.ID)
++					}
+ 					continue
+ 				case FailoverExhausted:
+ 					h.handleResponsesFailoverExhausted(c, fs.LastFailoverErr, streamStarted)
+@@ -652,13 +663,25 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
+ 			// 委派链流中断与 OpenAI handler 同语义：上游已计量的部分 usage 照常入账（#5148）；
+ 			// failover 错误恒定 result=nil，不会重复计费。
+ 			if delegatedResult != nil {
++				stickyGuard.MarkServed()
+ 				submitDelegatedUsage()
+ 			} else if result != nil {
++				stickyGuard.MarkServed()
+ 				submitForwardUsage(result)
+ 			}
+ 			return
+ 		}
+ 
++		stickyGuard.MarkServed()
++		if stickyGuard.ShouldRefreshOnSuccess(schedAPIKey.GroupID, account.ID) {
++			bindCtx, cancelBind := context.WithTimeout(context.WithoutCancel(requestCtx), 5*time.Second)
++			replaceable := stickyGuard.ReplaceableAccountIDs(schedAPIKey.GroupID, account.ID, nil)
++			if bindErr := h.gatewayService.BindStickySessionUnlessRebound(bindCtx, schedAPIKey.GroupID, selectionSessionHash, account.ID, replaceable); bindErr != nil {
++				reqLog.Warn("gateway.responses.bind_sticky_session_failed", zap.Int64("account_id", account.ID), zap.Error(bindErr))
++			}
++			cancelBind()
++		}
++
+ 		// 6. Record usage
+ 		if delegatedResult != nil {
+ 			submitDelegatedUsage()
+diff --git a/backend/internal/handler/gateway_sticky_rollback_test.go b/backend/internal/handler/gateway_sticky_rollback_test.go
+new file mode 100644
+index 000000000..729eee03c
+--- /dev/null
++++ b/backend/internal/handler/gateway_sticky_rollback_test.go
+@@ -0,0 +1,396 @@
++//go:build unit
++
++package handler
++
++import (
++	"context"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/Wei-Shaw/sub2api/internal/config"
++	middleware "github.com/Wei-Shaw/sub2api/internal/server/middleware"
++	"github.com/Wei-Shaw/sub2api/internal/service"
++	"github.com/gin-gonic/gin"
++	"github.com/stretchr/testify/require"
++)
++
++type stickyRollbackTestCache struct {
++	stickyWritebackCache
++	refreshCalls  int
++	rollbackCalls int
++}
++
++func (c *stickyRollbackTestCache) RefreshSessionTTL(ctx context.Context, groupID int64, session string, ttl time.Duration) error {
++	c.refreshCalls++
++	return c.stickyWritebackCache.RefreshSessionTTL(ctx, groupID, session, ttl)
++}
++
++func (c *stickyRollbackTestCache) CompareAndRollbackSessionAccountID(ctx context.Context, _ int64, _ string, expectedAccountID int64, restoreAccountID int64, _ time.Duration) (bool, error) {
++	c.rollbackCalls++
++	if err := ctx.Err(); err != nil {
++		return false, err
++	}
++	if c.accountID != expectedAccountID {
++		return false, nil
++	}
++	if restoreAccountID <= 0 {
++		c.accountID = 0
++		return true, nil
++	}
++	c.accountID = restoreAccountID
++	return true, nil
++}
++
++func TestGatewayMessagesStickyRollbackOnFailure(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++
++	const (
++		groupID      = int64(9600)
++		primaryID    = int64(9601)
++		backupID     = int64(9602)
++		concurrentID = int64(9603)
++		modelName    = "claude-opus-4-6"
++	)
++
++	newAccount := func(id int64, priority int, extra map[string]any) *service.Account {
++		rate := 0.1
++		merged := map[string]any{"anthropic_passthrough": true}
++		for k, v := range extra {
++			merged[k] = v
++		}
++		return &service.Account{
++			ID:             id,
++			Platform:       service.PlatformAnthropic,
++			Type:           service.AccountTypeAPIKey,
++			Status:         service.StatusActive,
++			Schedulable:    true,
++			Concurrency:    5,
++			Priority:       priority,
++			RateMultiplier: &rate,
++			Credentials:    map[string]any{"api_key": "test-key"},
++			Extra:          merged,
++			AccountGroups:  []service.AccountGroup{{AccountID: id, GroupID: groupID}},
++		}
++	}
++
++	okResponse := func() *http.Response {
++		return &http.Response{
++			StatusCode: http.StatusOK,
++			Header:     http.Header{"Content-Type": []string{"application/json"}},
++			Body:       &stickyWritebackBody{Reader: strings.NewReader(`{"id":"msg_1","type":"message","role":"assistant","model":"claude-opus-4-6","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}`), finish: func() {}},
++		}
++	}
++	errResponse := func(status int, body string, onClose func()) *http.Response {
++		if onClose == nil {
++			onClose = func() {}
++		}
++		return &http.Response{
++			StatusCode: status,
++			Header:     http.Header{"Content-Type": []string{"application/json"}},
++			Body:       &stickyWritebackBody{Reader: strings.NewReader(body), finish: onClose},
++		}
++	}
++
++	runRequest := func(t *testing.T, h *GatewayHandler, group *service.Group) int {
++		t.Helper()
++		reqBody := `{"model":"claude-opus-4-6","max_tokens":16,"stream":false,"messages":[{"role":"user","content":"sticky rollback test"}]}`
++		rec := httptest.NewRecorder()
++		c, _ := gin.CreateTestContext(rec)
++		c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(reqBody))
++		c.Request.Header.Set("Content-Type", "application/json")
++		gid := group.ID
++		key := &service.APIKey{ID: 9610, UserID: 9611, GroupID: &gid, Group: group, User: &service.User{ID: 9611, Balance: 100}}
++		c.Set(string(middleware.ContextKeyAPIKey), key)
++		c.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: 9611})
++		h.Messages(c)
++		return rec.Code
++	}
++
++	buildHandler := func(t *testing.T, cache *stickyRollbackTestCache, accounts []*service.Account, upstream *stickyWritebackUpstream) (*GatewayHandler, *service.Group) {
++		t.Helper()
++		group := &service.Group{
++			ID:               groupID,
++			Hydrated:         true,
++			Platform:         service.PlatformAnthropic,
++			Status:           service.StatusActive,
++			RateMultiplier:   1,
++			SubscriptionType: service.SubscriptionTypeStandard,
++		}
++		cfg := &config.Config{RunMode: config.RunModeSimple}
++		cfg.Gateway.Scheduling.LoadBatchEnabled = true
++		snapshot := service.NewSchedulerSnapshotService(&fakeSchedulerCache{accounts: accounts}, nil, nil, nil, nil)
++		concSvc := service.NewConcurrencyService(&fakeConcurrencyCache{})
++		gw := service.NewGatewayService(
++			nil, &fakeGroupRepo{group: group}, nil, nil, nil, nil, nil, cache, cfg,
++			snapshot, concSvc, service.NewBillingService(cfg, nil), nil, nil, nil, upstream,
++			&service.DeferredService{}, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil,
++		)
++		billingCache := service.NewBillingCacheService(nil, nil, nil, nil, nil, nil, cfg, nil)
++		t.Cleanup(billingCache.Stop)
++		h := &GatewayHandler{
++			gatewayService:      gw,
++			billingCacheService: billingCache,
++			cfg:                 cfg,
++			maxAccountSwitches:  2,
++			concurrencyHelper:   NewConcurrencyHelper(concSvc, SSEPingFormatClaude, 0),
++		}
++		return h, group
++	}
++
++	t.Run("failover 502 then backup 400 restores original sticky binding", func(t *testing.T) {
++		primary := newAccount(primaryID, 0, nil)
++		backup := newAccount(backupID, 1, nil)
++		cache := &stickyRollbackTestCache{stickyWritebackCache: stickyWritebackCache{accountID: primaryID}}
++		primaryFails := true
++		upstream := &stickyWritebackUpstream{
++			responses: map[int64]func() *http.Response{
++				primaryID: func() *http.Response {
++					if primaryFails {
++						return errResponse(http.StatusBadGateway, `{"type":"error","error":{"type":"upstream_error","message":"temporary 502"}}`, nil)
++					}
++					return okResponse()
++				},
++				backupID: func() *http.Response {
++					return errResponse(http.StatusBadRequest, `{"type":"error","error":{"type":"invalid_request_error","message":"rejected on backup"}}`, nil)
++				},
++			},
++		}
++		h, group := buildHandler(t, cache, []*service.Account{primary, backup}, upstream)
++
++		status := runRequest(t, h, group)
++		require.Equal(t, http.StatusBadRequest, status)
++		require.Equal(t, []int64{primaryID, backupID}, upstream.seen)
++		require.Equal(t, primaryID, cache.accountID, "failed backup attempt must restore original sticky binding")
++
++		// Next retry returns directly to recovered primary without getting pinned to backup.
++		primaryFails = false
++		upstream.seen = nil
++		status = runRequest(t, h, group)
++		require.Equal(t, http.StatusOK, status)
++		require.Equal(t, []int64{primaryID}, upstream.seen)
++		require.Equal(t, primaryID, cache.accountID)
++	})
++
++	t.Run("cleared sticky due to model rate limit then backup 400 deletes tentative binding", func(t *testing.T) {
++		resetAt := time.Now().Add(3 * time.Minute).UTC().Format(time.RFC3339)
++		primary := newAccount(primaryID, 0, map[string]any{
++			"model_rate_limits": map[string]any{
++				modelName: map[string]any{
++					"rate_limited_at":     time.Now().UTC().Format(time.RFC3339),
++					"rate_limit_reset_at": resetAt,
++				},
++			},
++		})
++		backup := newAccount(backupID, 1, nil)
++		cache := &stickyRollbackTestCache{stickyWritebackCache: stickyWritebackCache{accountID: primaryID}}
++		upstream := &stickyWritebackUpstream{
++			responses: map[int64]func() *http.Response{
++				primaryID: okResponse,
++				backupID: func() *http.Response {
++					return errResponse(http.StatusBadRequest, `{"type":"error","error":{"type":"invalid_request_error","message":"rejected on backup"}}`, nil)
++				},
++			},
++		}
++		h, group := buildHandler(t, cache, []*service.Account{primary, backup}, upstream)
++
++		status := runRequest(t, h, group)
++		require.Equal(t, http.StatusBadRequest, status)
++		require.Equal(t, []int64{backupID}, upstream.seen)
++		require.Zero(t, cache.accountID, "failed backup after sticky clear must delete tentative binding")
++
++		// Once primary recovers from model cooldown, next request naturally selects priority-0 primary.
++		delete(primary.Extra, "model_rate_limits")
++		upstream.seen = nil
++		status = runRequest(t, h, group)
++		require.Equal(t, http.StatusOK, status)
++		require.Equal(t, []int64{primaryID}, upstream.seen)
++		require.Equal(t, primaryID, cache.accountID)
++	})
++
++	t.Run("new session failing on first account deletes tentative binding", func(t *testing.T) {
++		primary := newAccount(primaryID, 0, nil)
++		cache := &stickyRollbackTestCache{}
++		upstream := &stickyWritebackUpstream{
++			responses: map[int64]func() *http.Response{
++				primaryID: func() *http.Response {
++					return errResponse(http.StatusBadRequest, `{"type":"error","error":{"type":"invalid_request_error","message":"bad request"}}`, nil)
++				},
++			},
++		}
++		h, group := buildHandler(t, cache, []*service.Account{primary}, upstream)
++
++		status := runRequest(t, h, group)
++		require.Equal(t, http.StatusBadRequest, status)
++		require.Zero(t, cache.accountID)
++	})
++
++	t.Run("concurrent rebind during backup forward is preserved on rollback", func(t *testing.T) {
++		primary := newAccount(primaryID, 0, nil)
++		backup := newAccount(backupID, 1, nil)
++		cache := &stickyRollbackTestCache{stickyWritebackCache: stickyWritebackCache{accountID: primaryID}}
++		upstream := &stickyWritebackUpstream{
++			responses: map[int64]func() *http.Response{
++				primaryID: func() *http.Response {
++					return errResponse(http.StatusBadGateway, `{"type":"error","error":{"type":"upstream_error","message":"temporary 502"}}`, nil)
++				},
++				backupID: func() *http.Response {
++					return errResponse(http.StatusBadRequest, `{"type":"error","error":{"type":"invalid_request_error","message":"rejected on backup"}}`, func() {
++						cache.accountID = concurrentID
++					})
++				},
++			},
++		}
++		h, group := buildHandler(t, cache, []*service.Account{primary, backup}, upstream)
++
++		status := runRequest(t, h, group)
++		require.Equal(t, http.StatusBadRequest, status)
++		require.Equal(t, concurrentID, cache.accountID, "rollback must not overwrite a concurrent request's rebinding")
++	})
++
++	t.Run("existing bound account failing with 400 keeps binding without refreshing TTL", func(t *testing.T) {
++		primary := newAccount(primaryID, 0, nil)
++		cache := &stickyRollbackTestCache{stickyWritebackCache: stickyWritebackCache{accountID: primaryID}}
++		upstream := &stickyWritebackUpstream{
++			responses: map[int64]func() *http.Response{
++				primaryID: func() *http.Response {
++					return errResponse(http.StatusBadRequest, `{"type":"error","error":{"type":"invalid_request_error","message":"bad input"}}`, nil)
++				},
++			},
++		}
++		h, group := buildHandler(t, cache, []*service.Account{primary}, upstream)
++
++		status := runRequest(t, h, group)
++		require.Equal(t, http.StatusBadRequest, status)
++		require.Equal(t, primaryID, cache.accountID)
++		require.Zero(t, cache.refreshCalls, "selection must not refresh TTL before upstream succeeds")
++		require.Zero(t, cache.rollbackCalls, "existing binding must not be rolled back when unchanged")
++	})
++
++	t.Run("failover exhausted across backup restores original sticky binding", func(t *testing.T) {
++		primary := newAccount(primaryID, 0, nil)
++		backup := newAccount(backupID, 1, nil)
++		cache := &stickyRollbackTestCache{stickyWritebackCache: stickyWritebackCache{accountID: primaryID}}
++		upstream := &stickyWritebackUpstream{
++			responses: map[int64]func() *http.Response{
++				primaryID: func() *http.Response {
++					return errResponse(http.StatusBadGateway, `{"type":"error","error":{"type":"upstream_error","message":"502"}}`, nil)
++				},
++				backupID: func() *http.Response {
++					return errResponse(http.StatusBadGateway, `{"type":"error","error":{"type":"upstream_error","message":"502"}}`, nil)
++				},
++			},
++		}
++		h, group := buildHandler(t, cache, []*service.Account{primary, backup}, upstream)
++
++		status := runRequest(t, h, group)
++		require.Equal(t, http.StatusBadGateway, status)
++		require.Equal(t, primaryID, cache.accountID, "exhausted failover must restore original sticky binding")
++	})
++
++	t.Run("transient start lookup error still restores binding seen by scheduler", func(t *testing.T) {
++		primary := newAccount(primaryID, 0, nil)
++		backup := newAccount(backupID, 1, nil)
++		cache := &stickyRollbackTestCache{
++			stickyWritebackCache: stickyWritebackCache{
++				accountID: primaryID,
++				readErr:   context.DeadlineExceeded,
++			},
++		}
++		upstream := &stickyWritebackUpstream{
++			responses: map[int64]func() *http.Response{
++				primaryID: func() *http.Response {
++					return errResponse(http.StatusBadGateway, `{"type":"error","error":{"type":"upstream_error","message":"502"}}`, nil)
++				},
++				backupID: func() *http.Response {
++					return errResponse(http.StatusBadRequest, `{"type":"error","error":{"type":"invalid_request_error","message":"backup 400"}}`, nil)
++				},
++			},
++		}
++		h, group := buildHandler(t, cache, []*service.Account{primary, backup}, upstream)
++
++		status := runRequest(t, h, group)
++		require.Equal(t, http.StatusBadRequest, status)
++		require.Equal(t, primaryID, cache.accountID, "scheduler-observed initial binding must be restored even when initial handler lookup errored")
++	})
++
++	t.Run("chat completions refreshes TTL on sticky hit and rolls back on backup 400", func(t *testing.T) {
++		primary := newAccount(primaryID, 0, nil)
++		backup := newAccount(backupID, 1, nil)
++		cache := &stickyRollbackTestCache{stickyWritebackCache: stickyWritebackCache{accountID: primaryID}}
++		primaryFails := true
++		upstream := &stickyWritebackUpstream{
++			responses: map[int64]func() *http.Response{
++				primaryID: func() *http.Response {
++					if primaryFails {
++						return errResponse(http.StatusBadGateway, `{"type":"error","error":{"type":"upstream_error","message":"502"}}`, nil)
++					}
++					return &http.Response{
++						StatusCode: http.StatusOK,
++						Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
++						Body:       &stickyWritebackBody{Reader: strings.NewReader(compatStreamUsagePartialStream + compatStreamUsageCompletion), finish: func() {}},
++					}
++				},
++				backupID: func() *http.Response {
++					return errResponse(http.StatusBadRequest, `{"type":"error","error":{"type":"invalid_request_error","message":"backup 400"}}`, nil)
++				},
++			},
++		}
++		h, group := buildHandler(t, cache, []*service.Account{primary, backup}, upstream)
++
++		runCC := func() int {
++			reqBody := `{"model":"claude-opus-4-6","max_tokens":16,"stream":false,"messages":[{"role":"user","content":"cc sticky rollback test"}]}`
++			rec := httptest.NewRecorder()
++			c, _ := gin.CreateTestContext(rec)
++			c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(reqBody))
++			c.Request.Header.Set("Content-Type", "application/json")
++			gid := group.ID
++			key := &service.APIKey{ID: 9610, UserID: 9611, GroupID: &gid, Group: group, User: &service.User{ID: 9611, Balance: 100}}
++			c.Set(string(middleware.ContextKeyAPIKey), key)
++			c.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: 9611})
++			h.ChatCompletions(c)
++			return rec.Code
++		}
++
++		status := runCC()
++		require.Equal(t, http.StatusBadRequest, status)
++		require.Equal(t, primaryID, cache.accountID, "failed ChatCompletions backup must restore original binding")
++
++		primaryFails = false
++		cache.finished = true
++		cache.calls = nil
++		status = runCC()
++		require.Equal(t, http.StatusOK, status)
++		require.Len(t, cache.calls, 1, "successful ChatCompletions sticky hit must refresh TTL")
++		require.Equal(t, primaryID, cache.calls[0].account)
++	})
++
++	t.Run("503 backoff retry returning to primary replaces leftover tentative backup binding", func(t *testing.T) {
++		primary := newAccount(primaryID, 0, nil)
++		backup := newAccount(backupID, 1, nil)
++		cache := &stickyRollbackTestCache{stickyWritebackCache: stickyWritebackCache{accountID: primaryID}}
++		primaryAttempts := 0
++		upstream := &stickyWritebackUpstream{
++			responses: map[int64]func() *http.Response{
++				primaryID: func() *http.Response {
++					primaryAttempts++
++					if primaryAttempts == 1 {
++						return errResponse(http.StatusServiceUnavailable, `{"type":"error","error":{"type":"overloaded_error","message":"503"}}`, nil)
++					}
++					return okResponse()
++				},
++				backupID: func() *http.Response {
++					return errResponse(http.StatusServiceUnavailable, `{"type":"error","error":{"type":"overloaded_error","message":"503"}}`, nil)
++				},
++			},
++		}
++		h, group := buildHandler(t, cache, []*service.Account{primary, backup}, upstream)
++
++		status := runRequest(t, h, group)
++		require.Equal(t, http.StatusOK, status)
++		require.Equal(t, []int64{primaryID, backupID, primaryID}, upstream.seen)
++		require.Equal(t, primaryID, cache.accountID, "serving primary after 503 backoff retry must replace leftover tentative backup binding")
++	})
++}
+diff --git a/backend/internal/handler/gemini_v1beta_handler.go b/backend/internal/handler/gemini_v1beta_handler.go
+index 0f66caabf..9952bee84 100644
+--- a/backend/internal/handler/gemini_v1beta_handler.go
++++ b/backend/internal/handler/gemini_v1beta_handler.go
+@@ -12,6 +12,7 @@ import (
+ 	"slices"
+ 	"strconv"
+ 	"strings"
++	"time"
+ 
+ 	"github.com/Wei-Shaw/sub2api/internal/pkg/antigravity"
+ 	"github.com/Wei-Shaw/sub2api/internal/pkg/gemini"
+@@ -582,6 +583,10 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
+ 	}
+ 	fs := NewFailoverState(maxAccountSwitches, hasBoundSession)
+ 	fs.SetBoundAccountID(sessionBoundAccountID)
++	stickyGuard := newStickySessionRollbackGuard(h.gatewayService, sessionKey)
++	defer func() {
++		stickyGuard.RollbackIfUnserved(c.Request.Context(), reqLog)
++	}()
+ 
+ 	// 单账号分组首次 503 就不设模型限流标记，避免设 29s 限流导致后续请求连续快速失败；
+ 	// 是否单账号分组在 antigravity 账号遇到 503 或模型限流预检查时才判定。
+@@ -645,6 +650,7 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
+ 			}
+ 		}
+ 		account := selection.Account
++		stickyGuard.RecordSelection(apiKey.GroupID, selection)
+ 		if rejectSelectedAccountIfModerated(c, account.ID, selectionReleaseFunc(selection), googleSecurityAuditError) {
+ 			return
+ 		}
+@@ -747,8 +753,11 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
+ 		// 等待路径保持既有 eager 绑定（无门时 helper 直接绑定）；调度器已抢槽
+ 		// 的直达路径无门时由选号内部绑定，这里只在门下补准入后绑定。
+ 		if selection.ProfitGateActive() || !selection.Acquired {
+-			if err := h.gatewayService.BindStickySessionAfterProfitAdmission(admissionCtx, apiKey.GroupID, sessionKey, account.ID); err != nil {
++			bound, err := h.gatewayService.BindStickySessionAfterProfitAdmissionStatus(admissionCtx, apiKey.GroupID, sessionKey, account.ID)
++			if err != nil {
+ 				reqLog.Warn("gemini.bind_sticky_session_after_profit_admission_failed", zap.Int64("account_id", account.ID), zap.Error(err))
++			} else {
++				stickyGuard.RecordPostAdmissionBind(apiKey.GroupID, bound, account.ID)
+ 			}
+ 		}
+ 		// 账号槽位/等待计数需要在超时或断开时安全回收
+@@ -785,6 +794,9 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
+ 				failoverAction := fs.HandleFailoverError(c.Request.Context(), h.gatewayService, account.ID, account.Platform, account.GetPoolModeRetryCount(), failoverErr)
+ 				switch failoverAction {
+ 				case FailoverContinue:
++					if h.gatewayService.ShouldClearStickyAccount(account, modelName) {
++						stickyGuard.MarkAccountCleared(apiKey.GroupID, account.ID)
++					}
+ 					continue
+ 				case FailoverExhausted:
+ 					if cachedContentBinding != nil {
+@@ -862,6 +874,15 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
+ 				).Error("gemini.record_usage_failed", zap.Error(err))
+ 			}
+ 		})
++		stickyGuard.MarkServed()
++		if stickyGuard.ShouldRefreshOnSuccess(apiKey.GroupID, account.ID) {
++			bindCtx, cancelBind := context.WithTimeout(context.WithoutCancel(c.Request.Context()), 5*time.Second)
++			replaceable := stickyGuard.ReplaceableAccountIDs(apiKey.GroupID, account.ID, nil)
++			if bindErr := h.gatewayService.BindStickySessionUnlessRebound(bindCtx, apiKey.GroupID, sessionKey, account.ID, replaceable); bindErr != nil {
++				reqLog.Warn("gemini.bind_sticky_session_failed", zap.Int64("account_id", account.ID), zap.Error(bindErr))
++			}
++			cancelBind()
++		}
+ 		reqLog.Debug("gemini.request_completed",
+ 			zap.Int64("account_id", account.ID),
+ 			zap.Int("switch_count", fs.SwitchCount),
+diff --git a/backend/internal/handler/sticky_session_guard.go b/backend/internal/handler/sticky_session_guard.go
+new file mode 100644
+index 000000000..abb184906
+--- /dev/null
++++ b/backend/internal/handler/sticky_session_guard.go
+@@ -0,0 +1,181 @@
++package handler
++
++import (
++	"context"
++	"slices"
++	"time"
++
++	"github.com/Wei-Shaw/sub2api/internal/service"
++	"go.uber.org/zap"
++)
++
++type stickyGroupRollbackState struct {
++	groupID          *int64
++	initialized      bool
++	initialKnown     bool
++	initialAccountID int64
++	cleared          bool
++	tentativeAccount int64
++}
++
++// stickySessionRollbackGuard tracks per-group tentative sticky bindings written
++// during account selection or post-slot admission and rolls them back atomically
++// if the request exits without being served by upstream.
++type stickySessionRollbackGuard struct {
++	gatewayService *service.GatewayService
++	sessionKey     string
++	byGroup        map[int64]*stickyGroupRollbackState
++	served         bool
++}
++
++func newStickySessionRollbackGuard(gatewayService *service.GatewayService, sessionKey string) *stickySessionRollbackGuard {
++	return &stickySessionRollbackGuard{
++		gatewayService: gatewayService,
++		sessionKey:     sessionKey,
++	}
++}
++
++func stickyGroupKey(groupID *int64) int64 {
++	if groupID == nil {
++		return 0
++	}
++	return *groupID
++}
++
++func cloneGroupIDPtr(groupID *int64) *int64 {
++	if groupID == nil {
++		return nil
++	}
++	v := *groupID
++	return &v
++}
++
++func effectiveStickyGroupID(groupID *int64, selection *service.AccountSelectionResult) *int64 {
++	if selection != nil && selection.EffectiveGroup != nil {
++		id := selection.EffectiveGroup.ID
++		return &id
++	}
++	return cloneGroupIDPtr(groupID)
++}
++
++func (g *stickySessionRollbackGuard) stateFor(groupID *int64) *stickyGroupRollbackState {
++	if g.byGroup == nil {
++		g.byGroup = make(map[int64]*stickyGroupRollbackState, 1)
++	}
++	key := stickyGroupKey(groupID)
++	st, ok := g.byGroup[key]
++	if !ok {
++		st = &stickyGroupRollbackState{groupID: cloneGroupIDPtr(groupID)}
++		g.byGroup[key] = st
++	}
++	return st
++}
++
++func (g *stickySessionRollbackGuard) RecordSelection(groupID *int64, selection *service.AccountSelectionResult) {
++	if g == nil || g.sessionKey == "" || selection == nil || selection.Account == nil {
++		return
++	}
++	effGroupID := effectiveStickyGroupID(groupID, selection)
++	st := g.stateFor(effGroupID)
++	if !st.initialized {
++		st.initialized = true
++		st.initialKnown = selection.StickyInitialKnown()
++		st.initialAccountID = selection.StickyInitialAccountID()
++	}
++	if selection.StickySessionCleared() {
++		st.cleared = true
++	}
++	if selection.StickySessionBound() {
++		st.tentativeAccount = selection.Account.ID
++	}
++}
++
++func (g *stickySessionRollbackGuard) RecordPostAdmissionBind(groupID *int64, bound bool, accountID int64) {
++	if g == nil || g.sessionKey == "" || !bound || accountID <= 0 {
++		return
++	}
++	st := g.stateFor(groupID)
++	if !st.initialKnown {
++		return
++	}
++	if st.cleared || accountID != st.initialAccountID {
++		st.tentativeAccount = accountID
++	}
++}
++
++func (g *stickySessionRollbackGuard) MarkAccountCleared(groupID *int64, accountID int64) {
++	if g == nil || g.sessionKey == "" || accountID <= 0 || g.byGroup == nil {
++		return
++	}
++	if st, ok := g.byGroup[stickyGroupKey(groupID)]; ok && st.initialAccountID == accountID {
++		st.cleared = true
++	}
++}
++
++func (g *stickySessionRollbackGuard) ShouldRefreshOnSuccess(groupID *int64, accountID int64) bool {
++	if g == nil || g.sessionKey == "" || accountID <= 0 {
++		return false
++	}
++	if g.byGroup == nil {
++		return true
++	}
++	st, ok := g.byGroup[stickyGroupKey(groupID)]
++	if !ok || !st.initialized || !st.initialKnown {
++		return true
++	}
++	return st.initialAccountID == 0 || st.initialAccountID == accountID
++}
++
++func (g *stickySessionRollbackGuard) ReplaceableAccountIDs(groupID *int64, servedAccountID int64, base []int64) []int64 {
++	out := append([]int64(nil), base...)
++	if g == nil || g.byGroup == nil {
++		return out
++	}
++	st, ok := g.byGroup[stickyGroupKey(groupID)]
++	if !ok || st.tentativeAccount <= 0 || st.tentativeAccount == servedAccountID {
++		return out
++	}
++	if !slices.Contains(out, st.tentativeAccount) {
++		out = append(out, st.tentativeAccount)
++	}
++	return out
++}
++
++func (g *stickySessionRollbackGuard) MarkServed() {
++	if g != nil {
++		g.served = true
++	}
++}
++
++func (g *stickySessionRollbackGuard) RollbackIfUnserved(ctx context.Context, reqLog *zap.Logger) {
++	if g == nil || g.served || g.sessionKey == "" || g.gatewayService == nil || len(g.byGroup) == 0 {
++		return
++	}
++	rollbackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
++	defer cancel()
++	for _, st := range g.byGroup {
++		if st.tentativeAccount <= 0 {
++			continue
++		}
++		restoreID := st.initialAccountID
++		if !st.initialKnown || st.cleared || restoreID == st.tentativeAccount {
++			restoreID = 0
++		}
++		if err := g.gatewayService.RollbackTentativeStickySession(rollbackCtx, st.groupID, g.sessionKey, st.tentativeAccount, restoreID); err != nil && reqLog != nil {
++			reqLog.Warn("gateway.rollback_tentative_sticky_session_failed",
++				zap.Int64("tentative_account_id", st.tentativeAccount),
++				zap.Int64("restore_account_id", restoreID),
++				zap.Error(err),
++			)
++		}
++		st.tentativeAccount = 0
++	}
++}
++
++func (g *stickySessionRollbackGuard) ResetForFallbackGroup(ctx context.Context, reqLog *zap.Logger) {
++	if g == nil {
++		return
++	}
++	g.RollbackIfUnserved(ctx, reqLog)
++	g.byGroup = nil
++}
+diff --git a/backend/internal/repository/gateway_cache.go b/backend/internal/repository/gateway_cache.go
+index 41d73a5f4..c5ddd5ae1 100644
+--- a/backend/internal/repository/gateway_cache.go
++++ b/backend/internal/repository/gateway_cache.go
+@@ -117,6 +117,50 @@ func (c *gatewayCache) CompareAndBindSessionAccountID(ctx context.Context, group
+ 	return n == 1, err
+ }
+ 
++// compareAndRollbackStickySessionScript atomically reverts a tentative sticky
++// binding when a request fails before serving the session. ARGV[1] is the
++// expected tentative account ID, ARGV[2] is the account ID to restore ("0" to
++// delete the key), and ARGV[3] is the fallback TTL in milliseconds when
++// restoring a key without a positive PTTL.
++var compareAndRollbackStickySessionScript = redis.NewScript(`
++local current = redis.call('GET', KEYS[1])
++if current ~= ARGV[1] then
++  return 0
++end
++if ARGV[2] == '0' then
++  redis.call('DEL', KEYS[1])
++  return 1
++end
++local pttl = redis.call('PTTL', KEYS[1])
++if pttl <= 0 then
++  pttl = tonumber(ARGV[3])
++end
++redis.call('SET', KEYS[1], ARGV[2], 'PX', pttl)
++return 1
++`)
++
++func (c *gatewayCache) CompareAndRollbackSessionAccountID(ctx context.Context, groupID int64, sessionHash string, expectedAccountID int64, restoreAccountID int64, fallbackTTL time.Duration) (bool, error) {
++	if c == nil || c.rdb == nil {
++		return false, errors.New("gateway cache unavailable")
++	}
++	if strings.TrimSpace(sessionHash) == "" || expectedAccountID <= 0 || fallbackTTL.Milliseconds() <= 0 {
++		return false, errors.New("invalid sticky session rollback")
++	}
++	restoreVal := "0"
++	if restoreAccountID > 0 {
++		restoreVal = strconv.FormatInt(restoreAccountID, 10)
++	}
++	n, err := compareAndRollbackStickySessionScript.Run(
++		ctx,
++		c.rdb,
++		[]string{buildSessionKey(groupID, sessionHash)},
++		strconv.FormatInt(expectedAccountID, 10),
++		restoreVal,
++		fallbackTTL.Milliseconds(),
++	).Int()
++	return n == 1, err
++}
++
+ var claimOpenAIResponsesSessionWindowScript = redis.NewScript(`
+ local previous = redis.call('GET', KEYS[1])
+ redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[2])
+@@ -208,6 +252,7 @@ func (c *gatewayCache) CompareAndDeleteOpenAIResponsesSessionWindow(ctx context.
+ 
+ var _ service.OpenAIWSSessionPreemptionCache = (*gatewayCache)(nil)
+ var _ service.GatewayStickySessionCompareCache = (*gatewayCache)(nil)
++var _ service.GatewayStickySessionRollbackCache = (*gatewayCache)(nil)
+ 
+ const (
+ 	grokVideoPendingBillingPrefix = "grok_video_pending:"
+diff --git a/backend/internal/repository/gateway_cache_sticky_cas_test.go b/backend/internal/repository/gateway_cache_sticky_cas_test.go
+index 1acc20ca9..97a22fd11 100644
+--- a/backend/internal/repository/gateway_cache_sticky_cas_test.go
++++ b/backend/internal/repository/gateway_cache_sticky_cas_test.go
+@@ -66,3 +66,79 @@ func TestGatewayCacheCompareAndBindSessionAccountID(t *testing.T) {
+ 		})
+ 	}
+ }
++
++func TestGatewayCacheCompareAndRollbackSessionAccountID(t *testing.T) {
++	const (
++		groupID     = int64(7)
++		session     = "rollback-session"
++		tentative   = int64(9499)
++		original    = int64(9401)
++		concurrent  = int64(8123)
++		initialTTL  = 3 * time.Minute
++		fallbackTTL = 10 * time.Minute
++	)
++	for _, tt := range []struct {
++		name      string
++		current   int64 // 0 = missing
++		restore   int64 // 0 = delete
++		wantActed bool
++		wantValue int64 // 0 = expect missing
++	}{
++		{name: "matching tentative restores original", current: tentative, restore: original, wantActed: true, wantValue: original},
++		{name: "matching tentative deletes when restore is zero", current: tentative, restore: 0, wantActed: true, wantValue: 0},
++		{name: "concurrent rebind is left untouched on restore", current: concurrent, restore: original, wantActed: false, wantValue: concurrent},
++		{name: "concurrent rebind is left untouched on delete", current: concurrent, restore: 0, wantActed: false, wantValue: concurrent},
++		{name: "missing key is no-op", current: 0, restore: original, wantActed: false, wantValue: 0},
++	} {
++		t.Run(tt.name, func(t *testing.T) {
++			mr := miniredis.RunT(t)
++			client := redis.NewClient(&redis.Options{Addr: mr.Addr()})
++			t.Cleanup(func() { _ = client.Close() })
++			cache := NewGatewayCache(client)
++			rollbackable, ok := cache.(service.GatewayStickySessionRollbackCache)
++			require.True(t, ok, "the Redis cache must expose the rollback capability")
++			ctx := context.Background()
++			if tt.current != 0 {
++				require.NoError(t, cache.SetSessionAccountID(ctx, groupID, session, tt.current, initialTTL))
++			}
++
++			acted, err := rollbackable.CompareAndRollbackSessionAccountID(ctx, groupID, session, tentative, tt.restore, fallbackTTL)
++			require.NoError(t, err)
++			require.Equal(t, tt.wantActed, acted)
++
++			got, err := cache.GetSessionAccountID(ctx, groupID, session)
++			if tt.wantValue == 0 {
++				require.ErrorIs(t, err, service.ErrStickySessionNotFound)
++				return
++			}
++			require.NoError(t, err)
++			require.Equal(t, tt.wantValue, got)
++			ttl := mr.TTL(buildSessionKey(groupID, session))
++			require.Greater(t, ttl, initialTTL-time.Minute, "restored or untouched key preserves remaining TTL")
++			require.LessOrEqual(t, ttl, initialTTL)
++		})
++	}
++
++	t.Run("restoring a persisted key without TTL applies fallbackTTL", func(t *testing.T) {
++		mr := miniredis.RunT(t)
++		client := redis.NewClient(&redis.Options{Addr: mr.Addr()})
++		t.Cleanup(func() { _ = client.Close() })
++		cache := NewGatewayCache(client)
++		rollbackable, ok := cache.(service.GatewayStickySessionRollbackCache)
++		require.True(t, ok)
++		ctx := context.Background()
++		key := buildSessionKey(groupID, session)
++		require.NoError(t, mr.Set(key, "9499"))
++
++		acted, err := rollbackable.CompareAndRollbackSessionAccountID(ctx, groupID, session, tentative, original, fallbackTTL)
++		require.NoError(t, err)
++		require.True(t, acted)
++
++		got, err := cache.GetSessionAccountID(ctx, groupID, session)
++		require.NoError(t, err)
++		require.Equal(t, original, got)
++		ttl := mr.TTL(key)
++		require.Greater(t, ttl, fallbackTTL-time.Minute)
++		require.LessOrEqual(t, ttl, fallbackTTL)
++	})
++}
+diff --git a/backend/internal/service/gateway_scheduling.go b/backend/internal/service/gateway_scheduling.go
+index e9410c341..3b6310eb2 100644
+--- a/backend/internal/service/gateway_scheduling.go
++++ b/backend/internal/service/gateway_scheduling.go
+@@ -6,6 +6,7 @@ package service
+ 
+ import (
+ 	"context"
++	"errors"
+ 	"fmt"
+ 	"log/slog"
+ 	mathrand "math/rand"
+@@ -137,6 +138,7 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
+ 	}
+ 	ctx = s.withGroupContext(ctx, group)
+ 	ctx = s.withGatewayProfitControlGate(ctx, groupID)
++	ctx, stickyTracker := withStickySelectionTracker(ctx)
+ 
+ 	ctx, platform, hasForcePlatform, err := s.resolvePlatform(ctx, groupID, group, requestedModel)
+ 	if err != nil {
+@@ -162,11 +164,19 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
+ 	if prefetch := prefetchedStickyAccountIDFromContext(ctx, groupID); prefetch > 0 {
+ 		stickyAccountID = prefetch
+ 		stickySource = "prefetch"
++		stickyTracker.initialAccountID = prefetch
++		stickyTracker.initialKnown = true
+ 	} else if sessionHash != "" && s.cache != nil {
+ 		if accountID, err := s.cache.GetSessionAccountID(ctx, derefGroupID(groupID), sessionHash); err == nil {
+ 			stickyAccountID = accountID
+ 			stickySource = "cache"
++			stickyTracker.initialAccountID = accountID
++			stickyTracker.initialKnown = true
++		} else if errors.Is(err, ErrStickySessionNotFound) {
++			stickyTracker.initialKnown = true
+ 		}
++	} else {
++		stickyTracker.initialKnown = true
+ 	}
+ 
+ 	// [DEBUG-STICKY] 调度器入口日志
+@@ -198,16 +208,29 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
+ 		}
+ 
+ 		for {
++			stickyTracker.bound = false
+ 			account, err := s.SelectAccountForModelWithExclusions(ctx, groupID, sessionHash, requestedModel, localExcluded)
+ 			if err != nil {
+ 				return nil, err
+ 			}
++			rollbackRejectedLegacyCandidate := func() {
++				if !stickyTracker.bound {
++					return
++				}
++				restoreID := stickyAccountID
++				if stickyTracker.cleared || restoreID == account.ID {
++					restoreID = 0
++				}
++				_ = s.RollbackTentativeStickySession(ctx, groupID, sessionHash, account.ID, restoreID)
++				stickyTracker.bound = false
++			}
+ 
+ 			result, err := s.tryAcquireAccountSlot(ctx, account.ID, account.Concurrency)
+ 			if err == nil && result.Acquired {
+ 				// 获取槽位后检查会话限制（使用 sessionHash 作为会话标识符）
+ 				if !s.checkAndRegisterSession(ctx, account, sessionHash) {
+ 					result.ReleaseFunc()                   // 释放槽位
++					rollbackRejectedLegacyCandidate()      // 回滚被会话限制拒绝的临时绑定
+ 					localExcluded[account.ID] = struct{}{} // 排除此账号
+ 					continue                               // 重新选择
+ 				}
+@@ -216,6 +239,7 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
+ 
+ 			// 对于等待计划的情况，也需要先检查会话限制
+ 			if !s.checkAndRegisterSession(ctx, account, sessionHash) {
++				rollbackRejectedLegacyCandidate()
+ 				localExcluded[account.ID] = struct{}{}
+ 				continue
+ 			}
+@@ -453,6 +477,7 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
+ 						}
+ 					} else {
+ 						_ = s.cache.DeleteSessionAccountID(ctx, derefGroupID(groupID), sessionHash)
++						markStickySelectionCleared(ctx)
+ 						logger.LegacyPrintf("service.gateway", "[StickyCacheMiss] reason=account_cleared account_id=%d session=%s current_rpm=0 base_rpm=0",
+ 							stickyAccountID, shortSessionHash(sessionHash))
+ 					}
+@@ -513,13 +538,20 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
+ 							result.ReleaseFunc() // 释放槽位，继续尝试下一个账号
+ 							continue
+ 						}
++						selection, selErr := s.newSelectionResult(ctx, groupID, item.account, true, result.ReleaseFunc, nil)
++						if selErr != nil {
++							return nil, selErr
++						}
+ 						if sessionHash != "" && s.cache != nil {
+ 							_ = s.bindGatewayStickySessionDuringSelection(ctx, groupID, sessionHash, item.account.ID)
++							if stickyTracker.bound {
++								selection.stickySessionBound = true
++							}
+ 						}
+ 						if s.debugModelRoutingEnabled() {
+ 							logger.LegacyPrintf("service.gateway", "[ModelRoutingDebug] routed select: group_id=%v model=%s session=%s account=%d", derefGroupID(groupID), requestedModel, shortSessionHash(sessionHash), item.account.ID)
+ 						}
+-						return s.newSelectionResult(ctx, groupID, item.account, true, result.ReleaseFunc, nil)
++						return selection, nil
+ 					}
+ 				}
+ 
+@@ -561,6 +593,7 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
+ 						"session", shortSessionHash(sessionHash),
+ 					)
+ 					_ = s.cache.DeleteSessionAccountID(ctx, derefGroupID(groupID), sessionHash)
++					markStickySelectionCleared(ctx)
+ 				}
+ 
+ 				// 注意：不再检查 isAccountInGroup，因为 accountByID 已经从按分组过滤的
+@@ -608,9 +641,6 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
+ 								"session", shortSessionHash(sessionHash),
+ 								"result", "slot_acquired",
+ 							)
+-							if s.cache != nil {
+-								_ = s.cache.RefreshSessionTTL(ctx, derefGroupID(groupID), sessionHash, stickySessionTTL)
+-							}
+ 							return s.newSelectionResult(ctx, groupID, account, true, result.ReleaseFunc, nil)
+ 						}
+ 					} else {
+@@ -783,10 +813,17 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
+ 				if !s.checkAndRegisterSession(ctx, selected.account, sessionHash) {
+ 					result.ReleaseFunc() // 释放槽位，继续尝试下一个账号
+ 				} else {
++					selection, selErr := s.newSelectionResult(ctx, groupID, selected.account, true, result.ReleaseFunc, nil)
++					if selErr != nil {
++						return nil, selErr
++					}
+ 					if sessionHash != "" && s.cache != nil {
+ 						_ = s.bindGatewayStickySessionDuringSelection(ctx, groupID, sessionHash, selected.account.ID)
++						if stickyTracker.bound {
++							selection.stickySessionBound = true
++						}
+ 					}
+-					return s.newSelectionResult(ctx, groupID, selected.account, true, result.ReleaseFunc, nil)
++					return selection, nil
+ 				}
+ 			}
+ 
+@@ -831,13 +868,16 @@ func (s *GatewayService) tryAcquireByLegacyOrder(ctx context.Context, candidates
+ 				result.ReleaseFunc() // 释放槽位，继续尝试下一个账号
+ 				continue
+ 			}
+-			if sessionHash != "" && s.cache != nil {
+-				_ = s.bindGatewayStickySessionDuringSelection(ctx, groupID, sessionHash, acc.ID)
+-			}
+ 			selection, err := s.newSelectionResult(ctx, groupID, acc, true, result.ReleaseFunc, nil)
+ 			if err != nil {
+ 				return nil, false, err
+ 			}
++			if sessionHash != "" && s.cache != nil {
++				_ = s.bindGatewayStickySessionDuringSelection(ctx, groupID, sessionHash, acc.ID)
++				if tracker := stickySelectionTrackerFromContext(ctx); tracker != nil && tracker.bound {
++					selection.stickySessionBound = true
++				}
++			}
+ 			return selection, true, nil
+ 		}
+ 	}
+@@ -1736,14 +1776,21 @@ func (s *GatewayService) newSelectionResult(ctx context.Context, groupID *int64,
+ 			effectiveGroup = g
+ 		}
+ 	}
+-	return attachSelectionProfitGate(ctx, &AccountSelectionResult{
++	selection := &AccountSelectionResult{
+ 		Account:        hydrated,
+ 		Acquired:       acquired,
+ 		ReleaseFunc:    release,
+ 		WaitPlan:       waitPlan,
+ 		EffectiveGroup: effectiveGroup,
+ 		SelectionCtx:   ctx,
+-	}), nil
++	}
++	if tracker := stickySelectionTrackerFromContext(ctx); tracker != nil {
++		selection.stickyInitialAccountID = tracker.initialAccountID
++		selection.stickyInitialKnown = tracker.initialKnown
++		selection.stickySessionCleared = tracker.cleared
++		selection.stickySessionBound = tracker.bound
++	}
++	return attachSelectionProfitGate(ctx, selection), nil
+ }
+ 
+ // filterByMinPriority 过滤出优先级最小的账号集合
+@@ -2082,6 +2129,7 @@ func (s *GatewayService) selectAccountForModelWithPlatform(ctx context.Context,
+ 						clearSticky := shouldClearStickySession(account, requestedModel)
+ 						if clearSticky {
+ 							_ = s.cache.DeleteSessionAccountID(ctx, derefGroupID(groupID), sessionHash)
++							markStickySelectionCleared(ctx)
+ 						}
+ 						if !clearSticky && s.isGatewayAccountProfitEligible(ctx, account) && s.isAccountInGroup(account, groupID) && s.gatewaySchedulingPlatformMatchesAccount(ctx, account, platform, false) && (requestedModel == "" || s.gatewaySchedulingModelSupported(ctx, account, requestedModel)) && s.isAccountSchedulableForModelSelection(ctx, account, requestedModel) && s.isAccountSchedulableForQuota(account) && s.isAccountSchedulableForWindowCost(ctx, account, true) && s.isAccountSchedulableForRPM(ctx, account, true) && !s.isStickyAccountUpstreamRestricted(ctx, groupID, account, requestedModel) {
+ 							if s.debugModelRoutingEnabled() {
+@@ -2204,6 +2252,7 @@ func (s *GatewayService) selectAccountForModelWithPlatform(ctx context.Context,
+ 					clearSticky := shouldClearStickySession(account, requestedModel)
+ 					if clearSticky {
+ 						_ = s.cache.DeleteSessionAccountID(ctx, derefGroupID(groupID), sessionHash)
++						markStickySelectionCleared(ctx)
+ 					}
+ 					if !clearSticky && s.isGatewayAccountProfitEligible(ctx, account) && s.isAccountInGroup(account, groupID) && s.gatewaySchedulingPlatformMatchesAccount(ctx, account, platform, false) && (requestedModel == "" || s.gatewaySchedulingModelSupported(ctx, account, requestedModel)) && s.isAccountSchedulableForModelSelection(ctx, account, requestedModel) && s.isAccountSchedulableForQuota(account) && s.isAccountSchedulableForWindowCost(ctx, account, true) && s.isAccountSchedulableForRPM(ctx, account, true) {
+ 						return account, nil
+@@ -2346,6 +2395,7 @@ func (s *GatewayService) selectAccountWithMixedScheduling(ctx context.Context, g
+ 						clearSticky := shouldClearStickySession(account, requestedModel)
+ 						if clearSticky {
+ 							_ = s.cache.DeleteSessionAccountID(ctx, derefGroupID(groupID), sessionHash)
++							markStickySelectionCleared(ctx)
+ 						}
+ 						if !clearSticky && s.isGatewayAccountProfitEligible(ctx, account) && s.isAccountInGroup(account, groupID) && (requestedModel == "" || s.isModelSupportedByAccountWithContext(ctx, account, requestedModel)) && s.isAccountSchedulableForModelSelection(ctx, account, requestedModel) && s.isAccountSchedulableForQuota(account) && s.isAccountSchedulableForWindowCost(ctx, account, true) && s.isAccountSchedulableForRPM(ctx, account, true) {
+ 							if account.Platform == nativePlatform || (account.Platform == PlatformAntigravity && account.IsMixedSchedulingEnabled()) {
+@@ -2470,6 +2520,7 @@ func (s *GatewayService) selectAccountWithMixedScheduling(ctx context.Context, g
+ 					clearSticky := shouldClearStickySession(account, requestedModel)
+ 					if clearSticky {
+ 						_ = s.cache.DeleteSessionAccountID(ctx, derefGroupID(groupID), sessionHash)
++						markStickySelectionCleared(ctx)
+ 					}
+ 					if !clearSticky && s.isGatewayAccountProfitEligible(ctx, account) && s.isAccountInGroup(account, groupID) && (requestedModel == "" || s.isModelSupportedByAccountWithContext(ctx, account, requestedModel)) && s.isAccountSchedulableForModelSelection(ctx, account, requestedModel) && s.isAccountSchedulableForQuota(account) && s.isAccountSchedulableForWindowCost(ctx, account, true) && s.isAccountSchedulableForRPM(ctx, account, true) && !s.isStickyAccountUpstreamRestricted(ctx, groupID, account, requestedModel) {
+ 						if account.Platform == nativePlatform || (account.Platform == PlatformAntigravity && account.IsMixedSchedulingEnabled()) {
+diff --git a/backend/internal/service/gateway_service.go b/backend/internal/service/gateway_service.go
+index ed524a7ef..f01d1fb69 100644
+--- a/backend/internal/service/gateway_service.go
++++ b/backend/internal/service/gateway_service.go
+@@ -576,6 +576,17 @@ type GatewayStickySessionCompareCache interface {
+ 	CompareAndBindSessionAccountID(ctx context.Context, groupID int64, sessionHash string, accountID int64, replaceableAccountIDs []int64, ttl time.Duration) (bool, error)
+ }
+ 
++// GatewayStickySessionRollbackCache is an optional GatewayCache capability for
++// atomically rolling back a tentative sticky binding written before forwarding.
++type GatewayStickySessionRollbackCache interface {
++	// CompareAndRollbackSessionAccountID checks whether the key still holds
++	// expectedAccountID. When it matches, the key is deleted if restoreAccountID
++	// <= 0, or restored to restoreAccountID preserving remaining TTL (falling
++	// back to fallbackTTL when the key has no positive TTL). When the key holds
++	// any other value, it is left untouched and false is returned.
++	CompareAndRollbackSessionAccountID(ctx context.Context, groupID int64, sessionHash string, expectedAccountID int64, restoreAccountID int64, fallbackTTL time.Duration) (bool, error)
++}
++
+ // derefGroupID safely dereferences *int64 to int64, returning 0 if nil
+ func derefGroupID(groupID *int64) int64 {
+ 	if groupID == nil {
+@@ -655,6 +666,14 @@ type AccountSelectionResult struct {
+ 	WaitPlan    *AccountWaitPlan // nil means no wait allowed
+ 	// stickySessionHit 标记账号来自会话粘性绑定命中，供非高级调度路径回填决策标签。
+ 	stickySessionHit bool
++	// stickyInitialAccountID 记录选号入口在实际生效分组上观测到的既有粘性绑定账号 ID。
++	stickyInitialAccountID int64
++	// stickyInitialKnown 标记选号入口是否明确观测到了既有绑定状态（命中或确认不存在，非读取失败）。
++	stickyInitialKnown bool
++	// stickySessionCleared 标记本次选号因原绑定账号不可用而主动删除了既有粘性绑定。
++	stickySessionCleared bool
++	// stickySessionBound 标记本次选号在转发前向缓存写入了当前选中账号的临时粘性绑定。
++	stickySessionBound bool
+ 	// profitGate 携带本次选号真实生效的利润门（无门为 nil）。门安装在调度栈的
+ 	// 局部 ctx 上，handler 必须经 ContextWithSelectionProfitGate 重放后才能在
+ 	// 调度栈之外做抢槽后终检与准入后粘性绑定。
+@@ -669,6 +688,29 @@ func (r *AccountSelectionResult) ProfitGateActive() bool {
+ 	return r != nil && r.profitGate != nil
+ }
+ 
++// StickyInitialAccountID 返回选号入口在实际生效分组上观测到的既有粘性绑定账号 ID。
++func (r *AccountSelectionResult) StickyInitialAccountID() int64 {
++	if r == nil {
++		return 0
++	}
++	return r.stickyInitialAccountID
++}
++
++// StickyInitialKnown 报告选号入口是否明确观测到了既有绑定状态（非缓存读取错误）。
++func (r *AccountSelectionResult) StickyInitialKnown() bool {
++	return r != nil && r.stickyInitialKnown
++}
++
++// StickySessionCleared 报告本次选号是否因既有绑定账号不可用而主动删除了粘性绑定。
++func (r *AccountSelectionResult) StickySessionCleared() bool {
++	return r != nil && r.stickySessionCleared
++}
++
++// StickySessionBound 报告本次选号是否在转发前向缓存写入了临时粘性绑定。
++func (r *AccountSelectionResult) StickySessionBound() bool {
++	return r != nil && r.stickySessionBound
++}
++
+ // ClaudeUsage 表示Claude API返回的usage信息
+ type ClaudeUsage struct {
+ 	InputTokens              int `json:"input_tokens"`
+@@ -1099,6 +1141,40 @@ func (s *GatewayService) BindStickySessionUnlessRebound(ctx context.Context, gro
+ 	return s.BindStickySession(ctx, groupID, sessionHash, accountID)
+ }
+ 
++type stickySelectionTrackerKey struct{}
++
++type stickySelectionTracker struct {
++	initialAccountID int64
++	initialKnown     bool
++	cleared          bool
++	bound            bool
++}
++
++func withStickySelectionTracker(ctx context.Context) (context.Context, *stickySelectionTracker) {
++	tracker := &stickySelectionTracker{}
++	return context.WithValue(ctx, stickySelectionTrackerKey{}, tracker), tracker
++}
++
++func stickySelectionTrackerFromContext(ctx context.Context) *stickySelectionTracker {
++	if ctx == nil {
++		return nil
++	}
++	tracker, _ := ctx.Value(stickySelectionTrackerKey{}).(*stickySelectionTracker)
++	return tracker
++}
++
++func markStickySelectionCleared(ctx context.Context) {
++	if tracker := stickySelectionTrackerFromContext(ctx); tracker != nil {
++		tracker.cleared = true
++	}
++}
++
++func markStickySelectionBound(ctx context.Context) {
++	if tracker := stickySelectionTrackerFromContext(ctx); tracker != nil {
++		tracker.bound = true
++	}
++}
++
+ // bindGatewayStickySessionDuringSelection preserves the normal eager sticky
+ // behavior unless a profit gate is installed. Profit-controlled requests bind
+ // only after the terminal post-slot check, otherwise a rejected candidate could
+@@ -1107,32 +1183,86 @@ func (s *GatewayService) bindGatewayStickySessionDuringSelection(ctx context.Con
+ 	if gatewayProfitControlGateActive(ctx) {
+ 		return nil
+ 	}
+-	return s.BindStickySession(ctx, groupID, sessionHash, accountID)
++	if sessionHash == "" || accountID <= 0 || s.cache == nil {
++		return nil
++	}
++	err := s.BindStickySession(ctx, groupID, sessionHash, accountID)
++	if err == nil {
++		markStickySelectionBound(ctx)
++	}
++	return err
+ }
+ 
+-// BindStickySessionAfterProfitAdmission records a terminally admitted
+-// account. Without a profit gate it preserves the pre-existing eager binding
+-// behavior at the handler bind points. With a gate it never replaces a
+-// different binding that already exists: a temporarily ineligible sticky
+-// account remains bound and automatically becomes eligible again if its
+-// account rate recovers.
+-func (s *GatewayService) BindStickySessionAfterProfitAdmission(ctx context.Context, groupID *int64, sessionHash string, accountID int64) error {
+-	if sessionHash == "" || accountID <= 0 || s.cache == nil {
++// RollbackTentativeStickySession reverts a tentative sticky binding written
++// before forwarding when the request fails without serving the session. Only a
++// key still pointing to expectedAccountID is modified; a binding written by a
++// concurrent request survives untouched. When restoreAccountID > 0, the key is
++// restored to restoreAccountID; otherwise it is deleted.
++func (s *GatewayService) RollbackTentativeStickySession(ctx context.Context, groupID *int64, sessionHash string, expectedAccountID int64, restoreAccountID int64) error {
++	if sessionHash == "" || expectedAccountID <= 0 || s.cache == nil {
++		return nil
++	}
++	if expectedAccountID == restoreAccountID {
+ 		return nil
+ 	}
++	gid := derefGroupID(groupID)
++	if cache, ok := s.cache.(GatewayStickySessionRollbackCache); ok {
++		_, err := cache.CompareAndRollbackSessionAccountID(ctx, gid, sessionHash, expectedAccountID, restoreAccountID, stickySessionTTL)
++		return err
++	}
++	current, err := s.cache.GetSessionAccountID(ctx, gid, sessionHash)
++	if err != nil || current != expectedAccountID {
++		return nil
++	}
++	if restoreAccountID > 0 {
++		return s.cache.SetSessionAccountID(ctx, gid, sessionHash, restoreAccountID, stickySessionTTL)
++	}
++	return s.cache.DeleteSessionAccountID(ctx, gid, sessionHash)
++}
++
++// RefreshStickySessionIfBound refreshes the sticky session TTL when the session
++// is still bound to accountID (or writes it when absent), without overwriting a
++// concurrent rebinding to a different account.
++func (s *GatewayService) RefreshStickySessionIfBound(ctx context.Context, groupID *int64, sessionHash string, accountID int64) error {
++	return s.BindStickySessionUnlessRebound(ctx, groupID, sessionHash, accountID, nil)
++}
++
++// BindStickySessionAfterProfitAdmissionStatus records a terminally admitted
++// account and reports whether this call wrote a binding to cache. Without a
++// profit gate it writes unconditionally. With a gate it writes only when no
++// binding currently exists (or already holds accountID) so a temporarily
++// ineligible sticky account remains bound.
++func (s *GatewayService) BindStickySessionAfterProfitAdmissionStatus(ctx context.Context, groupID *int64, sessionHash string, accountID int64) (bool, error) {
++	if sessionHash == "" || accountID <= 0 || s.cache == nil {
++		return false, nil
++	}
+ 	if !gatewayProfitControlGateActive(ctx) {
+-		return s.BindStickySession(ctx, groupID, sessionHash, accountID)
++		err := s.BindStickySession(ctx, groupID, sessionHash, accountID)
++		return err == nil, err
+ 	}
+ 	existingAccountID, err := s.cache.GetSessionAccountID(ctx, derefGroupID(groupID), sessionHash)
+ 	if err != nil && !errors.Is(err, ErrStickySessionNotFound) {
+ 		// 读失败时无法判断既有绑定，保守跳过而不是冒着覆盖健康绑定的风险写入。
+ 		slog.Warn("profit_control_sticky_binding_read_failed", "group_id", derefGroupID(groupID), "account_id", accountID, "error", err)
+-		return nil
++		return false, nil
+ 	}
+ 	if existingAccountID > 0 && existingAccountID != accountID {
+-		return nil
++		return false, nil
+ 	}
+-	return s.BindStickySession(ctx, groupID, sessionHash, accountID)
++	err = s.BindStickySession(ctx, groupID, sessionHash, accountID)
++	return err == nil, err
++}
++
++// BindStickySessionAfterProfitAdmission records a terminally admitted account.
++func (s *GatewayService) BindStickySessionAfterProfitAdmission(ctx context.Context, groupID *int64, sessionHash string, accountID int64) error {
++	_, err := s.BindStickySessionAfterProfitAdmissionStatus(ctx, groupID, sessionHash, accountID)
++	return err
++}
++
++// ShouldClearStickyAccount reports whether account is currently unschedulable
++// or model-rate-limited for requestedModel and should clear its sticky binding.
++func (s *GatewayService) ShouldClearStickyAccount(account *Account, requestedModel string) bool {
++	return shouldClearStickySession(account, requestedModel)
+ }
+ 
+ // GetCachedSessionAccountID retrieves the account ID bound to a sticky session.

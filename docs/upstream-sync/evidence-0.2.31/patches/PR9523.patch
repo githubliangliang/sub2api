@@ -1,0 +1,281 @@
+diff --git a/backend/internal/service/openai_gateway_grok.go b/backend/internal/service/openai_gateway_grok.go
+index 5a7e078f6..53ece9997 100644
+--- a/backend/internal/service/openai_gateway_grok.go
++++ b/backend/internal/service/openai_gateway_grok.go
+@@ -371,31 +371,58 @@ func sanitizeGrokCompactionReplayBody(body []byte) ([]byte, bool, error) {
+ }
+ 
+ func dropEmptyGrokReplayReasoning(requestBody map[string]any) bool {
+-	items, ok := requestBody["input"].([]any)
+-	if !ok {
+-		return false
+-	}
+-	filtered := items[:0]
+-	changed := false
+-	for _, rawItem := range items {
+-		item, ok := rawItem.(map[string]any)
+-		if !ok || strings.TrimSpace(grokStringValue(item["type"])) != "reasoning" {
++	switch input := requestBody["input"].(type) {
++	case []any:
++		filtered := input[:0]
++		changed := false
++		for _, rawItem := range input {
++			if isEmptyGrokReplayReasoningItem(rawItem) {
++				changed = true
++				continue
++			}
+ 			filtered = append(filtered, rawItem)
+-			continue
+ 		}
+-		summary, _ := item["summary"].([]any)
+-		content, hasContent := item["content"]
+-		_, hasEncrypted := item["encrypted_content"]
+-		if hasEncrypted || len(summary) > 0 || (hasContent && content != nil) {
+-			filtered = append(filtered, rawItem)
+-			continue
++		if !changed {
++			return false
++		}
++		if len(filtered) == 0 {
++			delete(requestBody, "input")
++			return true
+ 		}
+-		changed = true
+-	}
+-	if changed {
+ 		requestBody["input"] = filtered
++		return true
++	case map[string]any:
++		if !isEmptyGrokReplayReasoningItem(input) {
++			return false
++		}
++		delete(requestBody, "input")
++		return true
++	default:
++		return false
++	}
++}
++
++func isEmptyGrokReplayReasoningItem(rawItem any) bool {
++	item, ok := rawItem.(map[string]any)
++	if !ok || !strings.EqualFold(strings.TrimSpace(grokStringValue(item["type"])), "reasoning") {
++		return false
++	}
++	summary, _ := item["summary"].([]any)
++	_, hasEncrypted := item["encrypted_content"]
++	return !hasEncrypted && len(summary) == 0 && !grokReasoningItemHasContent(item["content"])
++}
++
++func grokReasoningItemHasContent(content any) bool {
++	switch typed := content.(type) {
++	case nil:
++		return false
++	case string:
++		return strings.TrimSpace(typed) != ""
++	case []any:
++		return len(typed) > 0
++	default:
++		return true
+ 	}
+-	return changed
+ }
+ 
+ // requestHasGrokEncryptedReasoning reports whether the outbound Responses body
+@@ -509,6 +536,11 @@ func trimGrokInvalidEncryptedContentRetryBody(body []byte) ([]byte, bool, error)
+ 	if !trimOpenAIEncryptedReasoningItems(requestBody) {
+ 		return body, false, nil
+ 	}
++	// sanitizeGrokResponsesModelInput injects an empty summary array on reasoning
++	// items for xAI's ModelInput decoder. Drop reasoning items that become empty
++	// after stripping encrypted_content so retry payloads do not retain hollow
++	// reasoning shells.
++	dropEmptyGrokReplayReasoning(requestBody)
+ 
+ 	retryBody, err := marshalOpenAIUpstreamJSON(requestBody)
+ 	if err != nil {
+diff --git a/backend/internal/service/openai_gateway_grok_model_input.go b/backend/internal/service/openai_gateway_grok_model_input.go
+index 809e3c5fa..e5f4e1015 100644
+--- a/backend/internal/service/openai_gateway_grok_model_input.go
++++ b/backend/internal/service/openai_gateway_grok_model_input.go
+@@ -129,6 +129,11 @@ func sanitizeGrokResponsesModelInput(body []byte) ([]byte, error) {
+ 			if content, exists := item["content"]; exists && content == nil {
+ 				delete(item, "content")
+ 			}
++			// xAI's ModelInput decoder requires summary on every reasoning item
++			// (e.g. Anthropic thinking blocks with signature convert without one).
++			if _, ok := item["summary"].([]any); !ok {
++				item["summary"] = []any{}
++			}
+ 		} else if itemType == "function_call" {
+ 			name := strings.TrimSpace(grokStringValue(item["name"]))
+ 			arguments := item["arguments"]
+diff --git a/backend/internal/service/openai_gateway_grok_model_input_test.go b/backend/internal/service/openai_gateway_grok_model_input_test.go
+index 4190a40e3..7bb052e94 100644
+--- a/backend/internal/service/openai_gateway_grok_model_input_test.go
++++ b/backend/internal/service/openai_gateway_grok_model_input_test.go
+@@ -286,3 +286,29 @@ func TestGrokDecoderCompatibility422FailsOverWithoutCooldown(t *testing.T) {
+ 	require.False(t, isGrokDecoderCompatibilityError(http.StatusUnprocessableEntity, []byte(`{"error":"messages[1].content is required"}`)))
+ 	require.False(t, isGrokDecoderCompatibilityError(http.StatusBadRequest, body))
+ }
++
++func TestSanitizeGrokResponsesModelInputEnsuresReasoningSummary(t *testing.T) {
++	body := []byte(`{"input":[
++		{"type":"message","role":"user","content":"hi"},
++		{"type":"reasoning","encrypted_content":"enc-missing-summary"},
++		{"type":"reasoning","encrypted_content":"enc-null-summary","summary":null},
++		{"type":"reasoning","encrypted_content":"enc-malformed-summary","summary":"invalid"},
++		{"type":"reasoning","encrypted_content":"enc-keep-summary","summary":[{"type":"summary_text","text":"keep"}]},
++		{"type":"message","role":"user","content":"again"}
++	]}`)
++
++	patched, err := patchGrokResponsesBody(body, "grok-4.7")
++	require.NoError(t, err)
++
++	require.Equal(t, "enc-missing-summary", gjson.GetBytes(patched, "input.1.encrypted_content").String())
++	require.JSONEq(t, `[]`, gjson.GetBytes(patched, "input.1.summary").Raw)
++
++	require.Equal(t, "enc-null-summary", gjson.GetBytes(patched, "input.2.encrypted_content").String())
++	require.JSONEq(t, `[]`, gjson.GetBytes(patched, "input.2.summary").Raw)
++
++	require.Equal(t, "enc-malformed-summary", gjson.GetBytes(patched, "input.3.encrypted_content").String())
++	require.JSONEq(t, `[]`, gjson.GetBytes(patched, "input.3.summary").Raw)
++
++	require.Equal(t, "enc-keep-summary", gjson.GetBytes(patched, "input.4.encrypted_content").String())
++	require.JSONEq(t, `[{"type":"summary_text","text":"keep"}]`, gjson.GetBytes(patched, "input.4.summary").Raw)
++}
+diff --git a/backend/internal/service/openai_gateway_grok_test.go b/backend/internal/service/openai_gateway_grok_test.go
+index 1382139fb..554cac3c3 100644
+--- a/backend/internal/service/openai_gateway_grok_test.go
++++ b/backend/internal/service/openai_gateway_grok_test.go
+@@ -3867,3 +3867,131 @@ func TestBuildGrokSchedulerExtraUpdates_NilWhenNoQuotaWindows(t *testing.T) {
+ 	require.Nil(t, buildGrokSchedulerExtraUpdates(&xai.QuotaSnapshot{}))
+ 	require.Nil(t, buildGrokSchedulerExtraUpdates(nil))
+ }
++
++func TestForwardGrokMessagesReplayedThinkingSignatureIncludesEmptySummary(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++	body := []byte(`{
++		"model":"grok-4.7","max_tokens":64,"stream":true,
++		"messages":[
++			{"role":"user","content":"hi"},
++			{"role":"assistant","content":[
++				{"type":"thinking","thinking":"step","signature":"enc-grok-sig-1"},
++				{"type":"text","text":"hello"}
++			]},
++			{"role":"user","content":"again"}
++		]
++	}`)
++	recorder := httptest.NewRecorder()
++	c, _ := gin.CreateTestContext(recorder)
++	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewReader(body))
++	c.Set("api_key", &APIKey{ID: 9519})
++
++	account := healthyGrokOAuthGatewayTestAccount(802, "access-token")
++	repo := &grokQuotaAccountRepo{mockAccountRepoForPlatform: &mockAccountRepoForPlatform{
++		accountsByID: map[int64]*Account{account.ID: account},
++	}}
++	upstream := &httpUpstreamRecorder{resp: grokMessagesSSECompletedResponse("resp_messages_reasoning_summary", 0)}
++	svc := &OpenAIGatewayService{
++		httpUpstream:      upstream,
++		grokTokenProvider: NewGrokTokenProvider(repo, nil),
++		accountRepo:       repo,
++	}
++
++	result, err := svc.ForwardAsAnthropic(context.Background(), c, account, body, "", "")
++	require.NoError(t, err)
++	require.NotNil(t, result)
++	require.Equal(t, xai.DefaultCLIBaseURL+"/responses", upstream.lastReq.URL.String())
++
++	reasoning := gjson.GetBytes(upstream.lastBody, `input.#(type=="reasoning")`)
++	require.True(t, reasoning.Exists(), "expected reasoning item in upstream input: %s", string(upstream.lastBody))
++	require.Equal(t, "enc-grok-sig-1", reasoning.Get("encrypted_content").String())
++	require.True(t, reasoning.Get("summary").Exists())
++	require.JSONEq(t, `[]`, reasoning.Get("summary").Raw)
++}
++
++func TestForwardGrokMessagesReplayedThinkingSignatureRetryDropsEmptyReasoning(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++	body := []byte(`{
++		"model":"grok-4.7","max_tokens":64,"stream":true,
++		"messages":[
++			{"role":"user","content":"hi"},
++			{"role":"assistant","content":[
++				{"type":"thinking","thinking":"step","signature":"enc-grok-sig-1"},
++				{"type":"text","text":"hello"}
++			]},
++			{"role":"user","content":"again"}
++		]
++	}`)
++	recorder := httptest.NewRecorder()
++	c, _ := gin.CreateTestContext(recorder)
++	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewReader(body))
++	c.Set("api_key", &APIKey{ID: 9523})
++
++	account := healthyGrokOAuthGatewayTestAccount(803, "access-token")
++	repo := &grokQuotaAccountRepo{mockAccountRepoForPlatform: &mockAccountRepoForPlatform{
++		accountsByID: map[int64]*Account{account.ID: account},
++	}}
++	upstream := &httpUpstreamRecorder{responses: []*http.Response{
++		{
++			StatusCode: http.StatusBadRequest,
++			Header:     http.Header{"Content-Type": []string{"application/json"}},
++			Body:       io.NopCloser(strings.NewReader(`{"code":"invalid-argument","error":"Could not decrypt the provided encrypted_content."}`)),
++		},
++		grokMessagesSSECompletedResponse("resp_messages_retry_recovered", 0),
++	}}
++	svc := &OpenAIGatewayService{
++		httpUpstream:      upstream,
++		grokTokenProvider: NewGrokTokenProvider(repo, nil),
++		accountRepo:       repo,
++	}
++
++	result, err := svc.ForwardAsAnthropic(context.Background(), c, account, body, "", "")
++	require.NoError(t, err)
++	require.NotNil(t, result)
++	require.Len(t, upstream.bodies, 2)
++
++	firstReasoning := gjson.GetBytes(upstream.bodies[0], `input.#(type=="reasoning")`)
++	require.True(t, firstReasoning.Exists())
++	require.Equal(t, "enc-grok-sig-1", firstReasoning.Get("encrypted_content").String())
++	require.JSONEq(t, `[]`, firstReasoning.Get("summary").Raw)
++
++	require.False(t, gjson.GetBytes(upstream.bodies[1], `input.#(type=="reasoning")`).Exists(),
++		"retry body must drop empty reasoning shell after stripping encrypted_content: %s", string(upstream.bodies[1]))
++	require.Equal(t, int64(3), gjson.GetBytes(upstream.bodies[1], "input.#").Int())
++}
++
++func TestTrimGrokInvalidEncryptedContentRetryBodyDropsEmptySummaryReasoning(t *testing.T) {
++	body := []byte(`{"model":"grok-4.7","input":[
++		{"type":"reasoning","id":"rs_empty","encrypted_content":"enc-empty"},
++		{"type":"reasoning","id":"rs_empty_content","encrypted_content":"enc-empty-content","content":[]},
++		{"type":"reasoning","id":"rs_summary","encrypted_content":"enc-keep","summary":[{"type":"summary_text","text":"visible"}]},
++		{"type":"reasoning","id":"rs_content","encrypted_content":"enc-content","content":"visible content"},
++		{"type":"message","role":"user","content":"continue"}
++	]}`)
++
++	patched, err := patchGrokResponsesBody(body, "grok-4.7")
++	require.NoError(t, err)
++	require.JSONEq(t, `[]`, gjson.GetBytes(patched, "input.0.summary").Raw)
++
++	retry, changed, err := trimGrokInvalidEncryptedContentRetryBody(patched)
++	require.NoError(t, err)
++	require.True(t, changed)
++
++	items := gjson.GetBytes(retry, "input").Array()
++	require.Len(t, items, 3)
++	require.Equal(t, "rs_summary", items[0].Get("id").String())
++	require.False(t, items[0].Get("encrypted_content").Exists())
++	require.Equal(t, "visible", items[0].Get("summary.0.text").String())
++	require.Equal(t, "rs_content", items[1].Get("id").String())
++	require.False(t, items[1].Get("encrypted_content").Exists())
++	require.Equal(t, "visible content", items[1].Get("content").String())
++	require.JSONEq(t, `[]`, items[1].Get("summary").Raw)
++	require.Equal(t, "message", items[2].Get("type").String())
++
++	// Single-object input containing only an empty reasoning item deletes input cleanly.
++	singleObj := []byte(`{"model":"grok-4.7","input":{"type":"reasoning","encrypted_content":"enc-only","summary":[]}}`)
++	retrySingle, changedSingle, err := trimGrokInvalidEncryptedContentRetryBody(singleObj)
++	require.NoError(t, err)
++	require.True(t, changedSingle)
++	require.False(t, gjson.GetBytes(retrySingle, "input").Exists())
++}

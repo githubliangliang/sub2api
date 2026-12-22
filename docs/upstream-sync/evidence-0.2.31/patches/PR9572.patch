@@ -1,0 +1,576 @@
+diff --git a/backend/internal/service/openai_gateway_request_body.go b/backend/internal/service/openai_gateway_request_body.go
+index 99ce76c34..5f14dfeda 100644
+--- a/backend/internal/service/openai_gateway_request_body.go
++++ b/backend/internal/service/openai_gateway_request_body.go
+@@ -1709,6 +1709,97 @@ func extractOpenAIRequestMetaFromBody(body []byte) (model string, stream bool, p
+ 	return view.Model, view.Stream, view.PromptCacheKey
+ }
+ 
++func collectOpenAIContentBreakpointEdits(content gjson.Result, edits *[]jsonSpanEdit) error {
++	if !content.IsArray() {
++		return nil
++	}
++	var editErr error
++	content.ForEach(func(_, part gjson.Result) bool {
++		if !part.IsObject() || !part.Get("prompt_cache_breakpoint").Exists() {
++			return true
++		}
++		cleaned, err := sjson.Delete(part.Raw, "prompt_cache_breakpoint")
++		if err != nil {
++			editErr = err
++			return false
++		}
++		edit, ok := newJSONSpanEdit(part, cleaned)
++		if !ok {
++			editErr = fmt.Errorf("locate prompt_cache_breakpoint content part")
++			return false
++		}
++		*edits = append(*edits, edit)
++		return true
++	})
++	return editErr
++}
++
++func stripOpenAIInputFieldsAndContentBreakpoints(body []byte, itemKeys ...string) ([]byte, bool, error) {
++	input := parseRawJSONView(body).Get("input")
++	if !input.IsArray() {
++		return body, false, nil
++	}
++	var edits []jsonSpanEdit
++	var editErr error
++	input.ForEach(func(_, item gjson.Result) bool {
++		if !item.IsObject() {
++			return true
++		}
++		raw := item.Raw
++		itemChanged := false
++		for _, key := range itemKeys {
++			if !item.Get(key).Exists() {
++				continue
++			}
++			var err error
++			raw, err = sjson.Delete(raw, key)
++			if err != nil {
++				editErr = err
++				return false
++			}
++			itemChanged = true
++		}
++		if itemChanged {
++			var innerEdits []jsonSpanEdit
++			if err := collectOpenAIContentBreakpointEdits(gjson.Parse(raw).Get("content"), &innerEdits); err != nil {
++				editErr = err
++				return false
++			}
++			if len(innerEdits) > 0 {
++				next, ok := applyJSONSpanEdits([]byte(raw), innerEdits)
++				if !ok {
++					editErr = fmt.Errorf("apply prompt_cache_breakpoint edits on content")
++					return false
++				}
++				raw = string(next)
++			}
++			edit, ok := newJSONSpanEdit(item, raw)
++			if !ok {
++				editErr = fmt.Errorf("locate input item edit")
++				return false
++			}
++			edits = append(edits, edit)
++			return true
++		}
++		if err := collectOpenAIContentBreakpointEdits(item.Get("content"), &edits); err != nil {
++			editErr = err
++			return false
++		}
++		return true
++	})
++	if editErr != nil {
++		return nil, false, editErr
++	}
++	if len(edits) == 0 {
++		return body, false, nil
++	}
++	out, ok := applyJSONSpanEdits(body, edits)
++	if !ok {
++		return nil, false, fmt.Errorf("apply input field edits")
++	}
++	return out, true, nil
++}
++
+ func normalizeOpenAIOAuthResponsesCompatibilityFields(reqBody map[string]any) bool {
+ 	if reqBody == nil {
+ 		return false
+@@ -1727,6 +1818,11 @@ func normalizeOpenAIOAuthResponsesCompatibilityFields(reqBody map[string]any) bo
+ 		delete(reqBody, "commands")
+ 		changed = true
+ 	}
++	// ChatGPT's Codex endpoint rejects explicit prompt_cache_breakpoint hints.
++	if _, exists := reqBody["prompt_cache_breakpoint"]; exists {
++		delete(reqBody, "prompt_cache_breakpoint")
++		changed = true
++	}
+ 	// Codex can attach internal message metadata when a custom provider is
+ 	// named OpenAI. ChatGPT rejects this field on input items (#7066).
+ 	input, _ := reqBody["input"].([]any)
+@@ -1739,6 +1835,21 @@ func normalizeOpenAIOAuthResponsesCompatibilityFields(reqBody map[string]any) bo
+ 			delete(item, "internal_chat_message_metadata_passthrough")
+ 			changed = true
+ 		}
++		if _, exists := item["prompt_cache_breakpoint"]; exists {
++			delete(item, "prompt_cache_breakpoint")
++			changed = true
++		}
++		content, _ := item["content"].([]any)
++		for _, partValue := range content {
++			part, ok := partValue.(map[string]any)
++			if !ok {
++				continue
++			}
++			if _, exists := part["prompt_cache_breakpoint"]; exists {
++				delete(part, "prompt_cache_breakpoint")
++				changed = true
++			}
++		}
+ 	}
+ 	return changed
+ }
+@@ -1774,40 +1885,31 @@ func normalizeOpenAIOAuthResponsesCompatibilityBody(body []byte) ([]byte, bool,
+ 		normalized = next
+ 		changed = true
+ 	}
+-	// Only remove the input-item field, never same-named user content.
+-	input := parseRawJSONView(normalized).Get("input")
+-	if !input.IsArray() {
+-		return normalized, changed, nil
+-	}
+-	const field = "internal_chat_message_metadata_passthrough"
+-	hasMetadata := false
+-	input.ForEach(func(_, item gjson.Result) bool {
+-		hasMetadata = item.IsObject() && item.Get(field).Exists()
+-		return !hasMetadata
+-	})
+-	if !hasMetadata {
+-		return normalized, changed, nil
++	mayEscape := JSONMayEscapePlainASCII(normalized)
++	hasBreakpoint := mayEscape || bytes.Contains(normalized, []byte("prompt_cache_breakpoint"))
++	if hasBreakpoint && parseRawJSONView(normalized).Get("prompt_cache_breakpoint").Exists() {
++		next, err := sjson.DeleteBytes(normalized, "prompt_cache_breakpoint")
++		if err != nil {
++			return body, false, fmt.Errorf("normalize oauth responses delete prompt_cache_breakpoint: %w", err)
++		}
++		normalized = next
++		changed = true
+ 	}
+-
+-	// Clean each item locally, then rebuild the request once. Deleting by
+-	// input.N on the full body copies the entire history for every message.
+-	var items []string
+-	var normalizeErr error
+-	input.ForEach(func(_, item gjson.Result) bool {
+-		raw := item.Raw
+-		if item.IsObject() && item.Get(field).Exists() {
+-			raw, normalizeErr = sjson.Delete(raw, field)
+-			if normalizeErr != nil {
+-				return false
+-			}
++	// Only remove compatibility fields on input items (and prompt_cache_breakpoint on content parts), never same-named user content.
++	if hasBreakpoint || bytes.Contains(normalized, []byte("internal_chat_message_metadata_passthrough")) {
++		next, inputChanged, err := stripOpenAIInputFieldsAndContentBreakpoints(
++			normalized,
++			"internal_chat_message_metadata_passthrough",
++			"prompt_cache_breakpoint",
++		)
++		if err != nil {
++			return body, false, fmt.Errorf("normalize oauth input compatibility fields: %w", err)
++		}
++		if inputChanged {
++			return next, true, nil
+ 		}
+-		items = append(items, raw)
+-		return true
+-	})
+-	if normalizeErr != nil {
+-		return body, false, fmt.Errorf("normalize oauth input metadata: %w", normalizeErr)
+ 	}
+-	return replaceOpenAIRawInput(normalized, input, items), true, nil
++	return normalized, changed, nil
+ }
+ 
+ func normalizeGPT63ResponsesRequest(body []byte, model string) ([]byte, error) {
+diff --git a/backend/internal/service/openai_oauth_input_metadata_test.go b/backend/internal/service/openai_oauth_input_metadata_test.go
+index d23483168..a3268d5c0 100644
+--- a/backend/internal/service/openai_oauth_input_metadata_test.go
++++ b/backend/internal/service/openai_oauth_input_metadata_test.go
+@@ -108,15 +108,14 @@ func BenchmarkOAuthInputInternalMetadataHistory(b *testing.B) {
+ 	}
+ }
+ 
+-func TestOAuthInputInternalMetadata(t *testing.T) {
+-	const field = "internal_chat_message_metadata_passthrough"
+-	// The identically named field in user content must not be recursively stripped.
+-	const body = `{"model":"gpt-5.5","input":[{"role":"user","content":[{"type":"input_text","text":"hello","internal_chat_message_metadata_passthrough":{"keep":true}}],"internal_chat_message_metadata_passthrough":{"content_item_kinds":["text"]}},{"type":"function_call","call_id":"fc_123","name":"echo","arguments":"{\"internal_chat_message_metadata_passthrough\":true}","internal_chat_message_metadata_passthrough":null},{"type":"function_call_output","call_id":"fc_123","output":"result"}],"internal_chat_message_metadata_passthrough":{"keep":true}}`
+-	tests := []struct {
+-		name      string
+-		normalize func([]byte) ([]byte, bool, error)
+-		strip     bool
+-	}{
++type oauthCompatNormalizeCase struct {
++	name      string
++	normalize func([]byte) ([]byte, bool, error)
++	strip     bool
++}
++
++func oauthCompatNormalizeCases() []oauthCompatNormalizeCase {
++	return []oauthCompatNormalizeCase{
+ 		{"transformed OAuth", func(b []byte) ([]byte, bool, error) {
+ 			var req map[string]any
+ 			if err := json.Unmarshal(b, &req); err != nil {
+@@ -135,7 +134,13 @@ func TestOAuthInputInternalMetadata(t *testing.T) {
+ 			return normalizeOpenAIResponsesWebSocketCompatibilityBody(b, &Account{Platform: PlatformOpenAI, Type: AccountTypeAPIKey}, false)
+ 		}, false},
+ 	}
+-	for _, tt := range tests {
++}
++
++func TestOAuthInputInternalMetadata(t *testing.T) {
++	const field = "internal_chat_message_metadata_passthrough"
++	// The identically named field in user content must not be recursively stripped.
++	const body = `{"model":"gpt-5.5","input":[{"role":"user","content":[{"type":"input_text","text":"hello","internal_chat_message_metadata_passthrough":{"keep":true}}],"internal_chat_message_metadata_passthrough":{"content_item_kinds":["text"]}},{"type":"function_call","call_id":"fc_123","name":"echo","arguments":"{\"internal_chat_message_metadata_passthrough\":true}","internal_chat_message_metadata_passthrough":null},{"type":"function_call_output","call_id":"fc_123","output":"result"}],"internal_chat_message_metadata_passthrough":{"keep":true}}`
++	for _, tt := range oauthCompatNormalizeCases() {
+ 		t.Run(tt.name, func(t *testing.T) {
+ 			out, _, err := tt.normalize([]byte(body))
+ 			require.NoError(t, err)
+@@ -157,6 +162,7 @@ func TestOAuthInputInternalMetadataCompatibility(t *testing.T) {
+ 		`{"input":{"internal_chat_message_metadata_passthrough":true}}`,
+ 		`{"input":[null,"hello",{"role":"user","content":"hello"}]}`,
+ 		`{"input":[{"content":{"internal_chat_message_metadata_passthrough":true}}]}`,
++		`{"input":[{"role":"user","content":{"prompt_cache_breakpoint":{"mode":"explicit"}}}]}`,
+ 	} {
+ 		t.Run(body, func(t *testing.T) {
+ 			out, changed, err := normalizeOpenAIOAuthResponsesCompatibilityBody([]byte(body))
+@@ -182,3 +188,41 @@ func TestOAuthInputInternalMetadataCompatibility(t *testing.T) {
+ 	require.True(t, ok)
+ 	require.NotContains(t, input[0], "internal_chat_message_metadata_passthrough")
+ }
++
++func TestOAuthPromptCacheBreakpoint(t *testing.T) {
++	const body = `{"model":"gpt-6.3-astra","prompt_cache_key":"copilot-key","prompt_cache_breakpoint":{"mode":"explicit"},"tools":[{"type":"function","name":"echo","parameters":{"type":"object","properties":{"prompt_cache_breakpoint":{"type":"string"}}}}],"input":[{"role":"system","content":[{"type":"input_text","text":"sys-1","prompt_cache_breakpoint":{"mode":"explicit"}},{"type":"input_text","text":"sys-2","prompt_cache_breakpoint":{"mode":"explicit"}}]},{"role":"user","prompt_cache_breakpoint":{"mode":"explicit"},"content":[{"type":"input_text","text":"mention prompt_cache_breakpoint"}]},{"type":"function_call","call_id":"fc_1","name":"echo","arguments":"{\"prompt_cache_breakpoint\":true}"}]}`
++	for _, tt := range oauthCompatNormalizeCases() {
++		t.Run(tt.name, func(t *testing.T) {
++			out, _, err := tt.normalize([]byte(body))
++			require.NoError(t, err)
++			require.True(t, gjson.ValidBytes(out))
++			require.Equal(t, !tt.strip, gjson.GetBytes(out, "prompt_cache_breakpoint").Exists())
++			require.Equal(t, !tt.strip, gjson.GetBytes(out, "input.0.content.0.prompt_cache_breakpoint").Exists())
++			require.Equal(t, !tt.strip, gjson.GetBytes(out, "input.0.content.1.prompt_cache_breakpoint").Exists())
++			require.Equal(t, !tt.strip, gjson.GetBytes(out, "input.1.prompt_cache_breakpoint").Exists())
++			require.Equal(t, "sys-1", gjson.GetBytes(out, "input.0.content.0.text").String())
++			require.Equal(t, "sys-2", gjson.GetBytes(out, "input.0.content.1.text").String())
++			require.Equal(t, "mention prompt_cache_breakpoint", gjson.GetBytes(out, "input.1.content.0.text").String())
++			require.Equal(t, `{"prompt_cache_breakpoint":true}`, gjson.GetBytes(out, "input.2.arguments").String())
++			require.Equal(t, "string", gjson.GetBytes(out, "tools.0.parameters.properties.prompt_cache_breakpoint.type").String())
++			require.Equal(t, "copilot-key", gjson.GetBytes(out, "prompt_cache_key").String())
++			if tt.name == "transformed OAuth" {
++				require.Equal(t, "developer", gjson.GetBytes(out, "input.0.role").String())
++			}
++		})
++	}
++}
++
++func TestOAuthPromptCacheBreakpointMixedItemAndContent(t *testing.T) {
++	const raw = `{"input":[{"role":"system","prompt_cache_breakpoint":{"mode":"explicit"},"content":[null,"keep",{"type":"input_text","text":"a","prompt_cache_breakpoint":{"mode":"explicit"}},{"type":"input_text","text":"b","prompt_cache_breakpoint":{"mode":"explicit"}}]}]}`
++	out, changed, err := normalizeOpenAIOAuthResponsesCompatibilityBody([]byte(raw))
++	require.NoError(t, err)
++	require.True(t, changed)
++	require.True(t, gjson.ValidBytes(out))
++	require.False(t, gjson.GetBytes(out, "input.0.prompt_cache_breakpoint").Exists())
++	require.False(t, gjson.GetBytes(out, "input.0.content.2.prompt_cache_breakpoint").Exists())
++	require.False(t, gjson.GetBytes(out, "input.0.content.3.prompt_cache_breakpoint").Exists())
++	require.Equal(t, "a", gjson.GetBytes(out, "input.0.content.2.text").String())
++	require.Equal(t, "b", gjson.GetBytes(out, "input.0.content.3.text").String())
++	require.Equal(t, "keep", gjson.GetBytes(out, "input.0.content.1").String())
++}
+diff --git a/backend/internal/service/openai_responses_rejected_field_retry.go b/backend/internal/service/openai_responses_rejected_field_retry.go
+index 2afc1a22f..e0fde06fb 100644
+--- a/backend/internal/service/openai_responses_rejected_field_retry.go
++++ b/backend/internal/service/openai_responses_rejected_field_retry.go
+@@ -17,16 +17,17 @@ import (
+ const maxOpenAIResponsesRejectedFieldRetries = 6
+ 
+ var (
+-	openAIResponsesRejectedNamespaceParamPattern  = regexp.MustCompile(`(?i)^input\[(\d+)\]\.namespace$`)
+-	openAIResponsesRejectedStatusParamPattern     = regexp.MustCompile(`(?i)^input\[(\d+)\]\.status$`)
+-	openAIResponsesRejectedContentParamPattern    = regexp.MustCompile(`(?i)^input\[(\d+)\]\.content$`)
+-	openAIResponsesRejectedCacheParamPattern      = regexp.MustCompile(`(?i)^input\[(\d+)\]\.prompt_cache_breakpoint$`)
+-	openAIResponsesRejectedMessageParamPattern    = regexp.MustCompile(`(?i)(?:unknown|unsupported)[ _-]+parameter\s*(?::|=|is)?\s*["']?(max_output_tokens|truncation|input\[\d+\]\.(?:namespace|status))(?:["']|\b)`)
+-	openAIResponsesInvalidTypeMessageParamPattern = regexp.MustCompile(`(?i)invalid[ _-]+type\s+for\s+["']?(input\[\d+\]\.content)(?:["']|\b)[^\n]*\b(?:got|received)\s+null\b`)
+-	openAIResponsesMaxZeroContentMessagePattern   = regexp.MustCompile(`(?i)invalid\s+["']?(input\[\d+\]\.content)["']?\s*:\s*array too long\.[^\n]*maximum length 0\b`)
+-	openAIResponsesCacheModelRejectionPattern     = regexp.MustCompile(`(?i)["']?(prompt_cache_breakpoint|input\[\d+\]\.prompt_cache_breakpoint)["']?\s+is\s+not\s+supported\s+on\s+this\s+model\b`)
+-	openAIResponsesToolParametersParamPattern     = regexp.MustCompile(`(?i)^(?:tools|input)\[\d+\](?:\.tools\[\d+\])*(?:\.function)?\.parameters$`)
+-	openAIResponsesMissingSchemaTypePattern       = regexp.MustCompile(`(?i)\bgot\s+["']?type\s*:\s*["']?none["']?`)
++	openAIResponsesRejectedNamespaceParamPattern    = regexp.MustCompile(`(?i)^input\[(\d+)\]\.namespace$`)
++	openAIResponsesRejectedStatusParamPattern       = regexp.MustCompile(`(?i)^input\[(\d+)\]\.status$`)
++	openAIResponsesRejectedContentParamPattern      = regexp.MustCompile(`(?i)^input\[(\d+)\]\.content$`)
++	openAIResponsesRejectedCacheParamPattern        = regexp.MustCompile(`(?i)^input\[(\d+)\]\.prompt_cache_breakpoint$`)
++	openAIResponsesRejectedContentCacheParamPattern = regexp.MustCompile(`(?i)^input\[(\d+)\]\.content\[(\d+)\]\.prompt_cache_breakpoint$`)
++	openAIResponsesRejectedMessageParamPattern      = regexp.MustCompile(`(?i)(?:unknown|unsupported)[ _-]+parameter\s*(?::|=|is)?\s*["']?(max_output_tokens|truncation|prompt_cache_breakpoint|input\[\d+\]\.(?:namespace|status|prompt_cache_breakpoint|content\[\d+\]\.prompt_cache_breakpoint))(?:["']|\b)`)
++	openAIResponsesInvalidTypeMessageParamPattern   = regexp.MustCompile(`(?i)invalid[ _-]+type\s+for\s+["']?(input\[\d+\]\.content)(?:["']|\b)[^\n]*\b(?:got|received)\s+null\b`)
++	openAIResponsesMaxZeroContentMessagePattern     = regexp.MustCompile(`(?i)invalid\s+["']?(input\[\d+\]\.content)["']?\s*:\s*array too long\.[^\n]*maximum length 0\b`)
++	openAIResponsesCacheModelRejectionPattern       = regexp.MustCompile(`(?i)(?:^|[^a-z0-9_.\[\]"'])["']?(input\[\d+\]\.content\[\d+\]\.prompt_cache_breakpoint|input\[\d+\]\.prompt_cache_breakpoint|prompt_cache_breakpoint)["']?\s+is\s+not\s+supported\s+on\s+this\s+model\b`)
++	openAIResponsesToolParametersParamPattern       = regexp.MustCompile(`(?i)^(?:tools|input)\[\d+\](?:\.tools\[\d+\])*(?:\.function)?\.parameters$`)
++	openAIResponsesMissingSchemaTypePattern         = regexp.MustCompile(`(?i)\bgot\s+["']?type\s*:\s*["']?none["']?`)
+ )
+ 
+ type openAIResponsesRejectedFieldRetryState struct {
+@@ -150,15 +151,8 @@ func normalizeOpenAIResponsesRejectedFieldRetryBody(statusCode int, body, respon
+ 	cacheParamMatchesMessage := cacheMessageParam == "" || cacheParam == cacheMessageParam
+ 	cacheModelRejection := code == "invalid_parameter" || cacheMessageParam != ""
+ 	if cacheParam != "" && cacheParamMatchesMessage && cacheModelRejection {
+-		if cacheParam == "prompt_cache_breakpoint" && gjson.GetBytes(body, cacheParam).Exists() {
+-			retryBody, err := sjson.DeleteBytes(body, cacheParam)
+-			if err != nil {
+-				return nil, "", false, fmt.Errorf("delete rejected prompt_cache_breakpoint: %w", err)
+-			}
+-			return retryBody, "prompt_cache_breakpoint parameter rejection", true, nil
+-		}
+-		if index, ok := openAIResponsesRejectedCacheIndex(cacheParam); ok {
+-			return removeOpenAIResponsesRejectedCacheAtIndex(body, index)
++		if retryBody, reason, changed, err := removeOpenAIResponsesRejectedCacheParam(body, cacheParam); changed || err != nil {
++			return retryBody, reason, changed, err
+ 		}
+ 	}
+ 	if isExplicitOpenAIResponsesFieldRejection(code, message) {
+@@ -166,6 +160,9 @@ func normalizeOpenAIResponsesRejectedFieldRetryBody(statusCode int, body, respon
+ 		if param != "" && messageParam != "" && param != messageParam {
+ 			return nil, "", false, nil
+ 		}
++		if param != "" && cacheMessageParam != "" && param != cacheMessageParam {
++			return nil, "", false, nil
++		}
+ 		if param == "" {
+ 			param = messageParam
+ 		}
+@@ -189,6 +186,9 @@ func normalizeOpenAIResponsesRejectedFieldRetryBody(statusCode int, body, respon
+ 			}
+ 			return retryBody, "truncation parameter rejection", true, nil
+ 		}
++		if retryBody, reason, changed, err := removeOpenAIResponsesRejectedCacheParam(body, param); changed || err != nil {
++			return retryBody, reason, changed, err
++		}
+ 	}
+ 
+ 	messageContentParam := openAIResponsesInvalidTypeParamFromMessage(message)
+@@ -271,6 +271,22 @@ func openAIResponsesRejectedCacheIndex(param string) (int, bool) {
+ 	return openAIResponsesRejectedInputIndex(openAIResponsesRejectedCacheParamPattern, param)
+ }
+ 
++func openAIResponsesRejectedContentCacheIndex(param string) (int, int, bool) {
++	match := openAIResponsesRejectedContentCacheParamPattern.FindStringSubmatch(strings.TrimSpace(param))
++	if len(match) != 3 {
++		return 0, 0, false
++	}
++	itemIndex, err := strconv.Atoi(match[1])
++	if err != nil || itemIndex < 0 {
++		return 0, 0, false
++	}
++	contentIndex, err := strconv.Atoi(match[2])
++	if err != nil || contentIndex < 0 {
++		return 0, 0, false
++	}
++	return itemIndex, contentIndex, true
++}
++
+ func openAIResponsesRejectedInputIndex(pattern *regexp.Regexp, param string) (int, bool) {
+ 	match := pattern.FindStringSubmatch(strings.TrimSpace(param))
+ 	if len(match) != 2 {
+@@ -357,6 +373,66 @@ func removeOpenAIResponsesRejectedStatusAtIndex(body []byte, index int) ([]byte,
+ 	return retryBody, "indexed status parameter rejection", true, nil
+ }
+ 
++func removeOpenAIResponsesRejectedCacheParam(body []byte, cacheParam string) ([]byte, string, bool, error) {
++	if cacheParam == "prompt_cache_breakpoint" {
++		retryBody, changed, err := removeOpenAIResponsesAllPromptCacheBreakpoints(body)
++		if err != nil {
++			return nil, "", false, err
++		}
++		if changed {
++			return retryBody, "prompt_cache_breakpoint parameter rejection", true, nil
++		}
++		return nil, "", false, nil
++	}
++	if itemIndex, contentIndex, ok := openAIResponsesRejectedContentCacheIndex(cacheParam); ok {
++		return removeOpenAIResponsesRejectedContentCaches(body, itemIndex, contentIndex)
++	}
++	if index, ok := openAIResponsesRejectedCacheIndex(cacheParam); ok {
++		return removeOpenAIResponsesRejectedCacheAtIndex(body, index)
++	}
++	return nil, "", false, nil
++}
++
++func removeOpenAIResponsesAllPromptCacheBreakpoints(body []byte) ([]byte, bool, error) {
++	retryBody := body
++	changed := false
++	if parseRawJSONView(retryBody).Get("prompt_cache_breakpoint").Exists() {
++		next, err := sjson.DeleteBytes(retryBody, "prompt_cache_breakpoint")
++		if err != nil {
++			return nil, false, fmt.Errorf("delete rejected prompt_cache_breakpoint: %w", err)
++		}
++		retryBody = next
++		changed = true
++	}
++	next, inputChanged, err := stripOpenAIInputFieldsAndContentBreakpoints(retryBody, "prompt_cache_breakpoint")
++	if err != nil {
++		return nil, false, fmt.Errorf("delete rejected prompt_cache_breakpoint on input: %w", err)
++	}
++	if inputChanged {
++		return next, true, nil
++	}
++	return retryBody, changed, nil
++}
++
++// removeOpenAIResponsesRejectedContentCaches clears prompt_cache_breakpoint from
++// all input content parts after verifying the rejected index exists. Clients can
++// attach breakpoints to multiple content blocks, so clearing one per retry would
++// add unnecessary round trips and can hit maxOpenAIResponsesRejectedFieldRetries.
++func removeOpenAIResponsesRejectedContentCaches(body []byte, itemIndex, contentIndex int) ([]byte, string, bool, error) {
++	rejectedPart := parseRawJSONView(body).Get(fmt.Sprintf("input.%d.content.%d", itemIndex, contentIndex))
++	if !rejectedPart.IsObject() || !rejectedPart.Get("prompt_cache_breakpoint").Exists() {
++		return nil, "", false, nil
++	}
++	retryBody, changed, err := stripOpenAIInputFieldsAndContentBreakpoints(body)
++	if err != nil {
++		return nil, "", false, fmt.Errorf("delete rejected content prompt_cache_breakpoint: %w", err)
++	}
++	if !changed {
++		return nil, "", false, nil
++	}
++	return retryBody, "indexed content prompt_cache_breakpoint parameter rejection", true, nil
++}
++
+ func removeOpenAIResponsesRejectedCacheAtIndex(body []byte, index int) ([]byte, string, bool, error) {
+ 	itemPath := fmt.Sprintf("input.%d", index)
+ 	if !gjson.GetBytes(body, itemPath).IsObject() {
+diff --git a/backend/internal/service/openai_responses_rejected_field_retry_test.go b/backend/internal/service/openai_responses_rejected_field_retry_test.go
+index 7712cf356..f4155e0c6 100644
+--- a/backend/internal/service/openai_responses_rejected_field_retry_test.go
++++ b/backend/internal/service/openai_responses_rejected_field_retry_test.go
+@@ -471,7 +471,7 @@ func TestNormalizeOpenAIResponsesRejectedFieldRetryBodyRemovesModelRejectedPromp
+ }
+ 
+ func TestNormalizeOpenAIResponsesRejectedFieldRetryBodyRejectsAmbiguousPromptCacheBreakpointErrors(t *testing.T) {
+-	body := []byte(`{"prompt_cache_breakpoint":{"type":"message_start"},"input":[{"type":"message","prompt_cache_breakpoint":{"type":"message_end"}}]}`)
++	body := []byte(`{"prompt_cache_breakpoint":{"type":"message_start"},"input":[{"type":"message","prompt_cache_breakpoint":{"type":"message_end"},"content":[{"type":"input_text","text":"hi","prompt_cache_breakpoint":{"mode":"explicit"}}]}]}`)
+ 	tests := []struct {
+ 		name         string
+ 		responseBody []byte
+@@ -484,6 +484,18 @@ func TestNormalizeOpenAIResponsesRejectedFieldRetryBodyRejectsAmbiguousPromptCac
+ 			name:         "index out of bounds",
+ 			responseBody: []byte(`{"error":{"code":"invalid_parameter","message":"input[4].prompt_cache_breakpoint is not supported on this model","param":"input[4].prompt_cache_breakpoint"}}`),
+ 		},
++		{
++			name:         "content path disagrees with param",
++			responseBody: []byte(`{"error":{"code":"invalid_parameter","message":"input[0].content[0].prompt_cache_breakpoint is not supported on this model","param":"prompt_cache_breakpoint"}}`),
++		},
++		{
++			name:         "content path disagrees on unknown_parameter",
++			responseBody: []byte(`{"error":{"code":"unknown_parameter","message":"input[0].content[0].prompt_cache_breakpoint is not supported on this model","param":"prompt_cache_breakpoint"}}`),
++		},
++		{
++			name:         "content index out of bounds",
++			responseBody: []byte(`{"error":{"code":"invalid_parameter","message":"input[0].content[5].prompt_cache_breakpoint is not supported on this model","param":"input[0].content[5].prompt_cache_breakpoint"}}`),
++		},
+ 	}
+ 
+ 	for _, tt := range tests {
+@@ -767,3 +779,91 @@ func TestNormalizeOpenAIResponsesRejectedFieldRetryBodyClearsUntypedStatusAtInde
+ 	require.Equal(t, "keep_a", gjson.GetBytes(retryBody, "input.0.status").String())
+ 	require.False(t, gjson.GetBytes(retryBody, "input.1.status").Exists())
+ }
++
++func TestNormalizeOpenAIResponsesRejectedFieldRetryBodyRemovesNestedPromptCacheBreakpoints(t *testing.T) {
++	body := []byte(`{"model":"gpt-6.3-astra","prompt_cache_key":"k1","input":[{"role":"system","content":[{"type":"input_text","text":"sys1","prompt_cache_breakpoint":{"mode":"explicit"}},{"type":"input_text","text":"sys2","prompt_cache_breakpoint":{"mode":"explicit"}}]},{"role":"user","prompt_cache_breakpoint":{"mode":"explicit"},"content":[{"type":"input_text","text":"hi","prompt_cache_breakpoint":{"mode":"explicit"}}]},{"type":"function_call","call_id":"fc_1","name":"echo","arguments":"{\"prompt_cache_breakpoint\":true}"}]}`)
++
++	t.Run("unqualified rejection removes nested breakpoints", func(t *testing.T) {
++		for _, resp := range [][]byte{
++			[]byte(`{"error":{"code":"invalid_parameter","message":"prompt_cache_breakpoint is not supported on this model","param":"prompt_cache_breakpoint"}}`),
++			[]byte(`{"detail":"prompt_cache_breakpoint is not supported on this model"}`),
++		} {
++			retryBody, reason, changed, err := normalizeOpenAIResponsesRejectedFieldRetryBody(http.StatusBadRequest, body, resp)
++			require.NoError(t, err)
++			require.True(t, changed)
++			require.Equal(t, "prompt_cache_breakpoint parameter rejection", reason)
++			require.False(t, gjson.GetBytes(retryBody, "input.0.content.0.prompt_cache_breakpoint").Exists())
++			require.False(t, gjson.GetBytes(retryBody, "input.0.content.1.prompt_cache_breakpoint").Exists())
++			require.False(t, gjson.GetBytes(retryBody, "input.1.prompt_cache_breakpoint").Exists())
++			require.False(t, gjson.GetBytes(retryBody, "input.1.content.0.prompt_cache_breakpoint").Exists())
++			require.Equal(t, "sys1", gjson.GetBytes(retryBody, "input.0.content.0.text").String())
++			require.Equal(t, "sys2", gjson.GetBytes(retryBody, "input.0.content.1.text").String())
++			require.Equal(t, "k1", gjson.GetBytes(retryBody, "prompt_cache_key").String())
++			require.Equal(t, `{"prompt_cache_breakpoint":true}`, gjson.GetBytes(retryBody, "input.2.arguments").String())
++		}
++	})
++
++	t.Run("indexed content rejection clears content breakpoints in one pass", func(t *testing.T) {
++		for _, resp := range [][]byte{
++			[]byte(`{"error":{"code":"invalid_parameter","message":"input[0].content[0].prompt_cache_breakpoint is not supported on this model","param":"input[0].content[0].prompt_cache_breakpoint"}}`),
++			[]byte(`{"error":{"code":"invalid_request_error","message":"input[0].content[1].prompt_cache_breakpoint is not supported on this model"}}`),
++			[]byte(`{"error":{"code":"unknown_parameter","message":"Unknown parameter: 'input[0].content[0].prompt_cache_breakpoint'.","param":"input[0].content[0].prompt_cache_breakpoint"}}`),
++		} {
++			retryBody, reason, changed, err := normalizeOpenAIResponsesRejectedFieldRetryBody(http.StatusBadRequest, body, resp)
++			require.NoError(t, err)
++			require.True(t, changed)
++			require.Equal(t, "indexed content prompt_cache_breakpoint parameter rejection", reason)
++			require.False(t, gjson.GetBytes(retryBody, "input.0.content.0.prompt_cache_breakpoint").Exists())
++			require.False(t, gjson.GetBytes(retryBody, "input.0.content.1.prompt_cache_breakpoint").Exists())
++			require.False(t, gjson.GetBytes(retryBody, "input.1.content.0.prompt_cache_breakpoint").Exists())
++			require.True(t, gjson.GetBytes(retryBody, "input.1.prompt_cache_breakpoint").Exists())
++			require.Equal(t, `{"prompt_cache_breakpoint":true}`, gjson.GetBytes(retryBody, "input.2.arguments").String())
++		}
++	})
++}
++
++func TestOpenAIGatewayService_OAuthStripsNestedPromptCacheBreakpoints(t *testing.T) {
++	body := []byte(`{"model":"gpt-6.3-astra","stream":false,"prompt_cache_key":"copilot-key","input":[{"role":"system","content":[{"type":"input_text","text":"sys1","prompt_cache_breakpoint":{"mode":"explicit"}},{"type":"input_text","text":"sys2","prompt_cache_breakpoint":{"mode":"explicit"}}]},{"role":"user","content":[{"type":"input_text","text":"hello"}]}]}`)
++	upstream := &httpUpstreamRecorder{responses: []*http.Response{
++		newOpenAIRejectedFieldTestResponse(http.StatusOK, `{"output":[],"usage":{"input_tokens":1,"output_tokens":1,"input_tokens_details":{"cached_tokens":0}}}`),
++	}}
++
++	result, err := newOpenAIRejectedFieldTestService(upstream).Forward(
++		context.Background(),
++		newOpenAIRejectedFieldTestContext(body),
++		newOpenAIOAuthNamespaceTestAccount(),
++		body,
++	)
++
++	require.NoError(t, err)
++	require.NotNil(t, result)
++	require.Len(t, upstream.bodies, 1)
++	require.Equal(t, "developer", gjson.GetBytes(upstream.bodies[0], "input.0.role").String())
++	require.False(t, gjson.GetBytes(upstream.bodies[0], "input.0.content.0.prompt_cache_breakpoint").Exists())
++	require.False(t, gjson.GetBytes(upstream.bodies[0], "input.0.content.1.prompt_cache_breakpoint").Exists())
++	require.Equal(t, "sys1", gjson.GetBytes(upstream.bodies[0], "input.0.content.0.text").String())
++	require.Equal(t, "sys2", gjson.GetBytes(upstream.bodies[0], "input.0.content.1.text").String())
++}
++
++func TestOpenAIGatewayService_APIKeyRetriesRejectedNestedPromptCacheBreakpoints(t *testing.T) {
++	body := []byte(`{"model":"gpt-6.3-astra","stream":false,"prompt_cache_key":"copilot-key","input":[{"role":"system","content":[{"type":"input_text","text":"sys1","prompt_cache_breakpoint":{"mode":"explicit"}},{"type":"input_text","text":"sys2","prompt_cache_breakpoint":{"mode":"explicit"}}]},{"role":"user","content":[{"type":"input_text","text":"hello"}]}]}`)
++	upstream := &httpUpstreamRecorder{responses: []*http.Response{
++		newOpenAIRejectedFieldTestResponse(http.StatusBadRequest, `{"error":{"code":"invalid_parameter","message":"prompt_cache_breakpoint is not supported on this model","param":"prompt_cache_breakpoint"}}`),
++		newOpenAIRejectedFieldTestResponse(http.StatusOK, `{"output":[],"usage":{"input_tokens":1,"output_tokens":1,"input_tokens_details":{"cached_tokens":0}}}`),
++	}}
++
++	result, err := newOpenAIRejectedFieldTestService(upstream).Forward(
++		context.Background(),
++		newOpenAIRejectedFieldTestContext(body),
++		newOpenAIRejectedFieldTestAccount(),
++		body,
++	)
++
++	require.NoError(t, err)
++	require.NotNil(t, result)
++	require.Len(t, upstream.bodies, 2)
++	require.True(t, gjson.GetBytes(upstream.bodies[0], "input.0.content.0.prompt_cache_breakpoint").Exists())
++	require.True(t, gjson.GetBytes(upstream.bodies[0], "input.0.content.1.prompt_cache_breakpoint").Exists())
++	require.False(t, gjson.GetBytes(upstream.bodies[1], "input.0.content.0.prompt_cache_breakpoint").Exists())
++	require.False(t, gjson.GetBytes(upstream.bodies[1], "input.0.content.1.prompt_cache_breakpoint").Exists())
++}

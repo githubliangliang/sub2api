@@ -141,6 +141,7 @@
 import { ref, computed, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import type { Account } from '@/types'
+import { extractApiErrorCode, extractApiErrorMetadata } from '@/utils/apiError'
 import {
   refreshOpenAIQuota,
   resetOpenAIQuota,
@@ -155,6 +156,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   'account-updated': [account: Account]
+  'account-error': [failure: { id: number; message: string }]
 }>()
 
 const { t } = useI18n()
@@ -322,13 +324,15 @@ const toggleResetCreditDetails = () => {
 
 const handleQuery = async () => {
   if (loading.value) return
+  const accountID = props.account.id
   loading.value = true
   error.value = null
   resetMessage.value = null
   resetWarning.value = null
   showResetCreditDetails.value = false
   try {
-    const result = await refreshOpenAIQuota(props.account.id)
+    const result = await refreshOpenAIQuota(accountID)
+    if (props.account.id !== accountID) return
     // The upstream read succeeded even when the snapshot write was rejected, so
     // the live count is always adopted. Only the persisted view is left alone,
     // which keeps the displayed expirations consistent with what is stored.
@@ -339,9 +343,17 @@ const handleQuery = async () => {
       resetWarning.value = t('admin.accounts.openaiQuotaReset.refreshCachePersistFailed')
     }
   } catch (e) {
+    if (props.account.id !== accountID) return
     error.value = extractErrorMessage(e)
+    // Only patch the credential owner after the server confirms the status write.
+    const ownerID = props.account.parent_account_id ?? accountID
+    if (extractApiErrorCode(e) === 'OPENAI_QUOTA_UPSTREAM_ERROR' &&
+        extractApiErrorMetadata(e)?.account_error_id === String(ownerID)) {
+      emit('account-error', { id: ownerID, message: error.value })
+      error.value = t('admin.accounts.needsReauth')
+    }
   } finally {
-    loading.value = false
+    if (props.account.id === accountID) loading.value = false
   }
 }
 

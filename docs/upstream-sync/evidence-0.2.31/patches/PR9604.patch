@@ -1,0 +1,898 @@
+diff --git a/backend/internal/handler/gateway_inflight_reservation.go b/backend/internal/handler/gateway_inflight_reservation.go
+index 45c23a57c..e3734f980 100644
+--- a/backend/internal/handler/gateway_inflight_reservation.go
++++ b/backend/internal/handler/gateway_inflight_reservation.go
+@@ -99,7 +99,7 @@ func tokenInflightEstimate(model string, body []byte) service.InflightEstimateRe
+ }
+ 
+ // videoReadInflightEstimate 为服务端多轮 video_read 循环估算在途预留输入（最多 5 轮 + 16 MiB 抽帧预算）。
+-// Codex OAuth 转换在每轮转发前都会剥离客户端传入的 max_output_tokens，因此忽略客户端输出上限，统一按配置的默认输出估算。
++// 为防止小额 max_output_tokens 绕过多轮在途预留且兼容回退剥离上限的上游，统一按配置的默认输出估算。
+ func videoReadInflightEstimate(model string, body []byte) service.InflightEstimateRequest {
+ 	var serviceTier, reasoningEffort string
+ 	if len(body) > 0 {
+diff --git a/backend/internal/service/openai_codex_max_output_tokens_test.go b/backend/internal/service/openai_codex_max_output_tokens_test.go
+new file mode 100644
+index 000000000..20583b9ef
+--- /dev/null
++++ b/backend/internal/service/openai_codex_max_output_tokens_test.go
+@@ -0,0 +1,477 @@
++package service
++
++import (
++	"bytes"
++	"context"
++	"encoding/json"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"testing"
++
++	"github.com/Wei-Shaw/sub2api/internal/config"
++	"github.com/gin-gonic/gin"
++	"github.com/stretchr/testify/require"
++	"github.com/tidwall/gjson"
++)
++
++func newCodexMaxOutputTokensTestOAuthAccount() *Account {
++	return &Account{
++		ID:          6101,
++		Name:        "openai-codex-oauth",
++		Platform:    PlatformOpenAI,
++		Type:        AccountTypeOAuth,
++		Concurrency: 1,
++		Credentials: map[string]any{
++			"access_token":       "oauth-token",
++			"chatgpt_account_id": "chatgpt-acc",
++		},
++		Status:      StatusActive,
++		Schedulable: true,
++	}
++}
++
++func newCodexMaxOutputTokensIncompleteSSE(model string, outputTokens int) string {
++	return "event: response.created\n" +
++		`data: {"type":"response.created","response":{"id":"resp_trunc","object":"response","model":"` + model + `","status":"in_progress","output":[]}}` + "\n\n" +
++		"event: response.output_text.delta\n" +
++		`data: {"type":"response.output_text.delta","delta":"truncated output"}` + "\n\n" +
++		"event: response.incomplete\n" +
++		`data: {"type":"response.incomplete","response":{"id":"resp_trunc","object":"response","model":"` + model + `","status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"truncated output"}]}],"usage":{"input_tokens":10,"output_tokens":` + gjson.Result{Type: gjson.Number, Num: float64(outputTokens)}.String() + `,"total_tokens":` + gjson.Result{Type: gjson.Number, Num: float64(10 + outputTokens)}.String() + `}}}` + "\n\n"
++}
++
++func TestApplyCodexOAuthTransform_PreservesMaxOutputTokensAndStripsCompactOrNull(t *testing.T) {
++	t.Run("preserves positive max_output_tokens while stripping unsupported fields", func(t *testing.T) {
++		reqBody := map[string]any{
++			"model":                 "gpt-5.6-sol",
++			"max_output_tokens":     json.Number("32"),
++			"max_completion_tokens": json.Number("64"),
++			"temperature":           0.7,
++			"top_p":                 0.9,
++			"input": []any{
++				map[string]any{"role": "user", "content": "hi"},
++			},
++		}
++
++		res := applyCodexOAuthTransform(reqBody, false, false)
++		require.NoError(t, res.Error)
++		require.Equal(t, json.Number("32"), reqBody["max_output_tokens"])
++		require.NotContains(t, reqBody, "max_completion_tokens")
++		require.NotContains(t, reqBody, "temperature")
++		require.NotContains(t, reqBody, "top_p")
++	})
++
++	t.Run("strips explicit null max_output_tokens", func(t *testing.T) {
++		reqBody := map[string]any{
++			"model":             "gpt-5.6-sol",
++			"max_output_tokens": nil,
++			"input": []any{
++				map[string]any{"role": "user", "content": "hi"},
++			},
++		}
++
++		res := applyCodexOAuthTransform(reqBody, false, false)
++		require.NoError(t, res.Error)
++		require.True(t, res.Modified)
++		require.NotContains(t, reqBody, "max_output_tokens")
++	})
++
++	t.Run("strips max_output_tokens for compact requests", func(t *testing.T) {
++		reqBody := map[string]any{
++			"model":             "gpt-5.6-sol",
++			"max_output_tokens": 32,
++			"store":             false,
++			"stream":            true,
++			"input": []any{
++				map[string]any{"role": "user", "content": "hi"},
++			},
++		}
++
++		res := applyCodexOAuthTransform(reqBody, true, true)
++		require.NoError(t, res.Error)
++		require.True(t, res.Modified)
++		require.NotContains(t, reqBody, "max_output_tokens")
++		require.NotContains(t, reqBody, "store")
++		require.NotContains(t, reqBody, "stream")
++	})
++}
++
++func TestOpenAIGatewayService_Forward_CodexOAuthPreservesMaxOutputTokens(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++
++	cases := []struct {
++		name         string
++		userAgent    string
++		accountType  string
++		body         string
++		wantUpstream int64
++	}{
++		{
++			name:         "non-codex client preserves max_output_tokens",
++			userAgent:    "curl/8.0",
++			accountType:  AccountTypeOAuth,
++			body:         `{"model":"gpt-5.6-sol","input":"write a long essay","max_output_tokens":32,"stream":false}`,
++			wantUpstream: 32,
++		},
++		{
++			name:         "codex cli preserves max_output_tokens",
++			userAgent:    CodexCanonicalUserAgent(),
++			accountType:  AccountTypeOAuth,
++			body:         `{"model":"gpt-5.6-sol","input":"write a long essay","max_output_tokens":32,"stream":false}`,
++			wantUpstream: 32,
++		},
++		{
++			name:         "openai setup_token preserves max_output_tokens",
++			userAgent:    "curl/8.0",
++			accountType:  AccountTypeSetupToken,
++			body:         `{"model":"gpt-5.6-sol","input":"write a long essay","max_output_tokens":32,"stream":false}`,
++			wantUpstream: 32,
++		},
++		{
++			name:         "chat-style max_tokens normalizes to max_output_tokens",
++			userAgent:    "curl/8.0",
++			accountType:  AccountTypeOAuth,
++			body:         `{"model":"gpt-5.6-sol","input":"write a long essay","max_tokens":32,"stream":false}`,
++			wantUpstream: 32,
++		},
++		{
++			name:         "null max_output_tokens falls back to max_tokens",
++			userAgent:    "curl/8.0",
++			accountType:  AccountTypeOAuth,
++			body:         `{"model":"gpt-5.6-sol","input":"write a long essay","max_output_tokens":null,"max_tokens":32,"stream":false}`,
++			wantUpstream: 32,
++		},
++	}
++
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			upstream := &httpUpstreamRecorder{
++				resp: &http.Response{
++					StatusCode: http.StatusOK,
++					Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
++					Body:       io.NopCloser(strings.NewReader(newCodexMaxOutputTokensIncompleteSSE("gpt-5.6-sol", 32))),
++				},
++			}
++			svc := &OpenAIGatewayService{
++				cfg:          &config.Config{},
++				httpUpstream: upstream,
++			}
++			account := newCodexMaxOutputTokensTestOAuthAccount()
++			account.Type = tc.accountType
++
++			rec := httptest.NewRecorder()
++			c, _ := gin.CreateTestContext(rec)
++			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(tc.body))
++			c.Request.Header.Set("Content-Type", "application/json")
++			c.Request.Header.Set("User-Agent", tc.userAgent)
++			SetOpenAIClientTransport(c, OpenAIClientTransportHTTP)
++
++			res, err := svc.Forward(context.Background(), c, account, []byte(tc.body))
++			require.NoError(t, err)
++			require.NotNil(t, res)
++			require.Len(t, upstream.bodies, 1)
++			require.Equal(t, tc.wantUpstream, gjson.GetBytes(upstream.bodies[0], "max_output_tokens").Int())
++			require.False(t, gjson.GetBytes(upstream.bodies[0], "max_tokens").Exists())
++			require.Equal(t, "incomplete", gjson.GetBytes(rec.Body.Bytes(), "status").String())
++			require.Equal(t, "max_output_tokens", gjson.GetBytes(rec.Body.Bytes(), "incomplete_details.reason").String())
++			require.Equal(t, int64(32), gjson.GetBytes(rec.Body.Bytes(), "usage.output_tokens").Int())
++		})
++	}
++}
++
++func TestOpenAIGatewayService_Forward_CodexOAuthCompactStripsMaxOutputTokens(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++
++	for _, body := range []string{
++		`{"model":"gpt-5.6-sol","input":[{"type":"message","role":"user","content":"hi"}],"max_output_tokens":32}`,
++		`{"model":"gpt-5.6-sol","input":[{"type":"message","role":"user","content":"hi"}],"max_tokens":32}`,
++	} {
++		upstream := &httpUpstreamRecorder{
++			resp: &http.Response{
++				StatusCode: http.StatusOK,
++				Header:     http.Header{"Content-Type": []string{"application/json"}},
++				Body:       io.NopCloser(strings.NewReader(`{"id":"resp_cmp","object":"response.compaction","output":[],"usage":{"input_tokens":5,"output_tokens":2}}`)),
++			},
++		}
++		svc := &OpenAIGatewayService{
++			cfg:          &config.Config{},
++			httpUpstream: upstream,
++		}
++		rec := httptest.NewRecorder()
++		c, _ := gin.CreateTestContext(rec)
++		c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses/compact", strings.NewReader(body))
++		c.Request.Header.Set("Content-Type", "application/json")
++		c.Request.Header.Set("User-Agent", "curl/8.0")
++		SetOpenAIClientTransport(c, OpenAIClientTransportHTTP)
++
++		res, err := svc.Forward(context.Background(), c, newCodexMaxOutputTokensTestOAuthAccount(), []byte(body))
++		require.NoError(t, err)
++		require.NotNil(t, res)
++		require.Len(t, upstream.bodies, 1)
++		require.False(t, gjson.GetBytes(upstream.bodies[0], "max_output_tokens").Exists())
++		require.False(t, gjson.GetBytes(upstream.bodies[0], "max_tokens").Exists())
++	}
++}
++
++func TestOpenAIGatewayService_Forward_CodexOAuthRetriesMaxOutputTokensRejection(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++
++	body := []byte(`{"model":"gpt-5.6-sol","input":"hi","max_output_tokens":32,"stream":false}`)
++	upstream := &httpUpstreamRecorder{
++		responses: []*http.Response{
++			newOpenAIRejectedFieldTestResponse(http.StatusBadRequest, `{"error":{"code":"unsupported_parameter","message":"Unsupported parameter: max_output_tokens","param":"max_output_tokens","type":"invalid_request_error"}}`),
++			{
++				StatusCode: http.StatusOK,
++				Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
++				Body:       io.NopCloser(strings.NewReader("event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_ok\",\"object\":\"response\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":5,\"output_tokens\":2}}}\n\n")),
++			},
++		},
++	}
++	svc := &OpenAIGatewayService{
++		cfg:          &config.Config{},
++		httpUpstream: upstream,
++	}
++	rec := httptest.NewRecorder()
++	c, _ := gin.CreateTestContext(rec)
++	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(body))
++	c.Request.Header.Set("Content-Type", "application/json")
++	c.Request.Header.Set("User-Agent", "curl/8.0")
++	SetOpenAIClientTransport(c, OpenAIClientTransportHTTP)
++
++	res, err := svc.Forward(context.Background(), c, newCodexMaxOutputTokensTestOAuthAccount(), body)
++	require.NoError(t, err)
++	require.NotNil(t, res)
++	require.Len(t, upstream.bodies, 2)
++	require.Equal(t, int64(32), gjson.GetBytes(upstream.bodies[0], "max_output_tokens").Int())
++	require.False(t, gjson.GetBytes(upstream.bodies[1], "max_output_tokens").Exists())
++}
++
++func TestForwardAsChatCompletions_CodexOAuthPreservesMaxOutputTokens(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++
++	tests := []struct {
++		name            string
++		minOutputTokens int
++		body            string
++		wantUpstream    int64
++	}{
++		{
++			name:            "max_tokens=32 with min_output_tokens=16",
++			minOutputTokens: 16,
++			body:            `{"model":"gpt-5.6-sol","messages":[{"role":"user","content":"write a long essay"}],"max_tokens":32,"stream":false}`,
++			wantUpstream:    32,
++		},
++		{
++			name:            "max_completion_tokens=32 preferred over max_tokens",
++			minOutputTokens: 16,
++			body:            `{"model":"gpt-5.6-sol","messages":[{"role":"user","content":"write a long essay"}],"max_tokens":200,"max_completion_tokens":32,"stream":false}`,
++			wantUpstream:    32,
++		},
++		{
++			name:            "default floor keeps 128 for small max_tokens",
++			minOutputTokens: 0,
++			body:            `{"model":"gpt-5.6-sol","messages":[{"role":"user","content":"write a long essay"}],"max_tokens":32,"stream":false}`,
++			wantUpstream:    128,
++		},
++		{
++			name:            "tiny probe max_tokens=1 raised to minimum floor 16",
++			minOutputTokens: 16,
++			body:            `{"model":"gpt-5.6-sol","messages":[{"role":"user","content":"hi"}],"max_tokens":1,"stream":false}`,
++			wantUpstream:    16,
++		},
++		{
++			name:            "responses-shaped payload preserves max_output_tokens",
++			minOutputTokens: 16,
++			body:            `{"model":"gpt-5.6-sol","input":[{"role":"user","content":"hi"}],"max_output_tokens":32,"stream":false}`,
++			wantUpstream:    32,
++		},
++	}
++
++	for _, tc := range tests {
++		t.Run(tc.name, func(t *testing.T) {
++			upstream := &httpUpstreamRecorder{
++				resp: &http.Response{
++					StatusCode: http.StatusOK,
++					Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
++					Body:       io.NopCloser(strings.NewReader(newCodexMaxOutputTokensIncompleteSSE("gpt-5.6-sol", int(tc.wantUpstream)))),
++				},
++			}
++			cfg := &config.Config{}
++			cfg.Gateway.MinOutputTokens = tc.minOutputTokens
++			svc := &OpenAIGatewayService{
++				cfg:          cfg,
++				httpUpstream: upstream,
++			}
++
++			rec := httptest.NewRecorder()
++			c, _ := gin.CreateTestContext(rec)
++			c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(tc.body))
++			c.Request.Header.Set("Content-Type", "application/json")
++
++			res, err := svc.ForwardAsChatCompletions(context.Background(), c, newCodexMaxOutputTokensTestOAuthAccount(), []byte(tc.body), "", "")
++			require.NoError(t, err)
++			require.NotNil(t, res)
++			require.Len(t, upstream.bodies, 1)
++			require.Equal(t, tc.wantUpstream, gjson.GetBytes(upstream.bodies[0], "max_output_tokens").Int())
++			require.False(t, gjson.GetBytes(upstream.bodies[0], "max_tokens").Exists())
++			require.False(t, gjson.GetBytes(upstream.bodies[0], "max_completion_tokens").Exists())
++			require.Equal(t, "length", gjson.GetBytes(rec.Body.Bytes(), "choices.0.finish_reason").String())
++			require.Equal(t, tc.wantUpstream, gjson.GetBytes(rec.Body.Bytes(), "usage.completion_tokens").Int())
++		})
++	}
++}
++
++func TestForwardAsChatCompletions_CodexOAuthRetriesMaxOutputTokensRejection(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++
++	t.Run("strips rejected max_output_tokens and retries once", func(t *testing.T) {
++		body := []byte(`{"model":"gpt-5.6-sol","messages":[{"role":"user","content":"hi"}],"max_tokens":32,"stream":false}`)
++		upstream := &httpUpstreamRecorder{
++			responses: []*http.Response{
++				newOpenAIRejectedFieldTestResponse(http.StatusBadRequest, `{"error":{"code":"unsupported_parameter","message":"Unsupported parameter: max_output_tokens","param":"max_output_tokens","type":"invalid_request_error"}}`),
++				{
++					StatusCode: http.StatusOK,
++					Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
++					Body:       io.NopCloser(strings.NewReader("event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_ok\",\"object\":\"response\",\"model\":\"gpt-5.6-sol\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}],\"usage\":{\"input_tokens\":5,\"output_tokens\":2}}}\n\n")),
++				},
++			},
++		}
++		cfg := &config.Config{}
++		cfg.Gateway.MinOutputTokens = 16
++		svc := &OpenAIGatewayService{cfg: cfg, httpUpstream: upstream}
++
++		rec := httptest.NewRecorder()
++		c, _ := gin.CreateTestContext(rec)
++		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(body))
++		c.Request.Header.Set("Content-Type", "application/json")
++
++		res, err := svc.ForwardAsChatCompletions(context.Background(), c, newCodexMaxOutputTokensTestOAuthAccount(), body, "", "")
++		require.NoError(t, err)
++		require.NotNil(t, res)
++		require.Len(t, upstream.bodies, 2)
++		require.Equal(t, int64(32), gjson.GetBytes(upstream.bodies[0], "max_output_tokens").Int())
++		require.False(t, gjson.GetBytes(upstream.bodies[1], "max_output_tokens").Exists())
++		require.Equal(t, "ok", gjson.GetBytes(rec.Body.Bytes(), "choices.0.message.content").String())
++	})
++
++	t.Run("does not retry non-rejected-field 400 error", func(t *testing.T) {
++		body := []byte(`{"model":"gpt-5.6-sol","messages":[{"role":"user","content":"hi"}],"max_tokens":32,"stream":false}`)
++		upstream := &httpUpstreamRecorder{
++			responses: []*http.Response{
++				newOpenAIRejectedFieldTestResponse(http.StatusBadRequest, `{"error":{"code":"invalid_value","message":"Invalid 'max_output_tokens': integer below minimum value.","param":"max_output_tokens","type":"invalid_request_error"}}`),
++			},
++		}
++		cfg := &config.Config{}
++		cfg.Gateway.MinOutputTokens = 16
++		svc := &OpenAIGatewayService{cfg: cfg, httpUpstream: upstream}
++
++		rec := httptest.NewRecorder()
++		c, _ := gin.CreateTestContext(rec)
++		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(body))
++		c.Request.Header.Set("Content-Type", "application/json")
++
++		res, err := svc.ForwardAsChatCompletions(context.Background(), c, newCodexMaxOutputTokensTestOAuthAccount(), body, "", "")
++		require.Error(t, err)
++		require.Nil(t, res)
++		require.Len(t, upstream.bodies, 1)
++		require.Equal(t, http.StatusBadRequest, rec.Code)
++	})
++}
++
++func TestForwardAsAnthropic_CodexOAuthPreservesMaxOutputTokensAndRetriesRejection(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++
++	t.Run("preserves max_tokens as max_output_tokens and maps incomplete to max_tokens stop_reason", func(t *testing.T) {
++		body := []byte(`{"model":"gpt-5.6-sol","max_tokens":32,"stream":false,"messages":[{"role":"user","content":"write a long essay"}]}`)
++		upstream := &httpUpstreamRecorder{
++			resp: &http.Response{
++				StatusCode: http.StatusOK,
++				Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
++				Body:       io.NopCloser(strings.NewReader(newCodexMaxOutputTokensIncompleteSSE("gpt-5.6-sol", 32))),
++			},
++		}
++		cfg := &config.Config{}
++		cfg.Gateway.MinOutputTokens = 16
++		svc := &OpenAIGatewayService{cfg: cfg, httpUpstream: upstream}
++
++		rec := httptest.NewRecorder()
++		c, _ := gin.CreateTestContext(rec)
++		c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewReader(body))
++		c.Request.Header.Set("Content-Type", "application/json")
++
++		res, err := svc.ForwardAsAnthropic(context.Background(), c, newCodexMaxOutputTokensTestOAuthAccount(), body, "", "")
++		require.NoError(t, err)
++		require.NotNil(t, res)
++		require.Len(t, upstream.bodies, 1)
++		require.Equal(t, int64(32), gjson.GetBytes(upstream.bodies[0], "max_output_tokens").Int())
++		require.Equal(t, "max_tokens", gjson.GetBytes(rec.Body.Bytes(), "stop_reason").String())
++		require.Equal(t, int64(32), gjson.GetBytes(rec.Body.Bytes(), "usage.output_tokens").Int())
++	})
++
++	t.Run("claude code max_tokens=1 probe is raised to floor and never sent as 1", func(t *testing.T) {
++		for _, tc := range []struct {
++			name            string
++			minOutputTokens int
++			want            int64
++		}{
++			{name: "default_floor_128", minOutputTokens: 0, want: 128},
++			{name: "min_floor_16", minOutputTokens: 16, want: 16},
++		} {
++			t.Run(tc.name, func(t *testing.T) {
++				body := []byte(`{"model":"gpt-5.6-sol","max_tokens":1,"stream":false,"messages":[{"role":"user","content":"hi"}]}`)
++				upstream := &httpUpstreamRecorder{
++					resp: &http.Response{
++						StatusCode: http.StatusOK,
++						Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
++						Body:       io.NopCloser(strings.NewReader("event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_probe\",\"object\":\"response\",\"model\":\"gpt-5.6-sol\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"hi\"}]}],\"usage\":{\"input_tokens\":5,\"output_tokens\":2}}}\n\n")),
++					},
++				}
++				cfg := &config.Config{}
++				cfg.Gateway.MinOutputTokens = tc.minOutputTokens
++				svc := &OpenAIGatewayService{cfg: cfg, httpUpstream: upstream}
++
++				rec := httptest.NewRecorder()
++				c, _ := gin.CreateTestContext(rec)
++				c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewReader(body))
++				c.Request.Header.Set("Content-Type", "application/json")
++
++				res, err := svc.ForwardAsAnthropic(context.Background(), c, newCodexMaxOutputTokensTestOAuthAccount(), body, "", "")
++				require.NoError(t, err)
++				require.NotNil(t, res)
++				require.Len(t, upstream.bodies, 1)
++				require.Equal(t, tc.want, gjson.GetBytes(upstream.bodies[0], "max_output_tokens").Int())
++			})
++		}
++	})
++
++	t.Run("strips rejected max_output_tokens and retries with Codex headers intact", func(t *testing.T) {
++		body := []byte(`{"model":"gpt-5.6-sol","max_tokens":256,"stream":false,"messages":[{"role":"user","content":"hi"}]}`)
++		upstream := &httpUpstreamRecorder{
++			responses: []*http.Response{
++				newOpenAIRejectedFieldTestResponse(http.StatusBadRequest, `{"error":{"code":"unsupported_parameter","message":"Unsupported parameter: max_output_tokens","param":"max_output_tokens","type":"invalid_request_error"}}`),
++				{
++					StatusCode: http.StatusOK,
++					Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
++					Body:       io.NopCloser(strings.NewReader("event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_ok\",\"object\":\"response\",\"model\":\"gpt-5.6-sol\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}],\"usage\":{\"input_tokens\":5,\"output_tokens\":2}}}\n\n")),
++				},
++			},
++		}
++		svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream}
++
++		rec := httptest.NewRecorder()
++		c, _ := gin.CreateTestContext(rec)
++		c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewReader(body))
++		c.Request.Header.Set("Content-Type", "application/json")
++
++		res, err := svc.ForwardAsAnthropic(context.Background(), c, newCodexMaxOutputTokensTestOAuthAccount(), body, "sess_1", "")
++		require.NoError(t, err)
++		require.NotNil(t, res)
++		require.Len(t, upstream.bodies, 2)
++		require.Equal(t, int64(256), gjson.GetBytes(upstream.bodies[0], "max_output_tokens").Int())
++		require.False(t, gjson.GetBytes(upstream.bodies[1], "max_output_tokens").Exists())
++		require.NotEmpty(t, upstream.requests[1].Header.Get("originator"))
++		require.Equal(t, upstream.requests[0].Header.Get("session_id"), upstream.requests[1].Header.Get("session_id"))
++		require.Equal(t, "ok", gjson.GetBytes(rec.Body.Bytes(), "content.0.text").String())
++	})
++}
+diff --git a/backend/internal/service/openai_codex_transform.go b/backend/internal/service/openai_codex_transform.go
+index 8cb68d12e..c867f4950 100644
+--- a/backend/internal/service/openai_codex_transform.go
++++ b/backend/internal/service/openai_codex_transform.go
+@@ -172,7 +172,6 @@ var openAIChatGPTInternalUnsupportedFields = []string{
+ }
+ 
+ var openAICodexOAuthUnsupportedFields = append([]string{
+-	"max_output_tokens",
+ 	"max_completion_tokens",
+ 	"temperature",
+ 	"top_p",
+@@ -209,13 +208,11 @@ func applyCodexOAuthTransformWithOptions(reqBody map[string]any, opts codexOAuth
+ 	}
+ 
+ 	if opts.IsCompact {
+-		if _, ok := reqBody["store"]; ok {
+-			delete(reqBody, "store")
+-			result.Modified = true
+-		}
+-		if _, ok := reqBody["stream"]; ok {
+-			delete(reqBody, "stream")
+-			result.Modified = true
++		for _, key := range []string{"store", "stream", "max_output_tokens"} {
++			if _, ok := reqBody[key]; ok {
++				delete(reqBody, key)
++				result.Modified = true
++			}
+ 		}
+ 	} else {
+ 		// OAuth 走 ChatGPT internal API 时，store 必须为 false；显式 true 也会强制覆盖。
+@@ -228,6 +225,13 @@ func applyCodexOAuthTransformWithOptions(reqBody map[string]any, opts codexOAuth
+ 			reqBody["stream"] = true
+ 			result.Modified = true
+ 		}
++		// ChatGPT internal Codex endpoint supports max_output_tokens, but drop an
++		// explicit JSON null so it stays equivalent to omitting the limit and
++		// cannot trigger type-validation 400s.
++		if val, ok := reqBody["max_output_tokens"]; ok && val == nil {
++			delete(reqBody, "max_output_tokens")
++			result.Modified = true
++		}
+ 	}
+ 
+ 	// Strip parameters unsupported by ChatGPT internal Codex endpoint.
+diff --git a/backend/internal/service/openai_gateway_chat_completions.go b/backend/internal/service/openai_gateway_chat_completions.go
+index 6dea9c874..e4421838c 100644
+--- a/backend/internal/service/openai_gateway_chat_completions.go
++++ b/backend/internal/service/openai_gateway_chat_completions.go
+@@ -393,45 +393,88 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
+ 		return nil, fmt.Errorf("get access token: %w", err)
+ 	}
+ 
+-	// 6. Build upstream request
+-	upstreamCtx, releaseUpstreamCtx := detachUpstreamContext(ctx)
+-	cancelUpstream := func() {}
+-	if clientStream {
+-		upstreamCtx, cancelUpstream = context.WithCancel(upstreamCtx)
+-	}
+-	defer cancelUpstream()
+-	upstreamReq, err := s.buildUpstreamRequest(upstreamCtx, c, account, responsesBody, token, true, promptCacheKey, false)
+-	releaseUpstreamCtx()
+-	if err != nil {
+-		return nil, fmt.Errorf("build upstream request: %w", err)
+-	}
+-
+-	if promptCacheKey != "" {
+-		apiKeyID := getAPIKeyIDFromContext(c)
+-		sessionKey := promptCacheKey
+-		if !compatPromptCacheTenantIsolated {
+-			sessionKey = isolateOpenAIUpstreamSessionID(apiKeyID, codexAccountIdentitySource(c, account), promptCacheKey)
+-		}
+-		upstreamReq.Header.Set("session_id", generateSessionUUID(sessionKey))
+-	}
+-
+-	// 7. Send request
++	// 6 & 7. Build and send upstream request, retrying boundedly if the upstream
++	// explicitly rejects a Responses-level field (e.g. max_output_tokens on a
++	// legacy Codex/OpenAI upstream).
+ 	proxyURL := ""
+ 	if account.ProxyID != nil && account.Proxy != nil {
+ 		proxyURL = account.Proxy.URL()
+ 	}
+-	resp, err := s.doOpenAIUpstream(upstreamReq, proxyURL, account)
+-	if err != nil {
+-		return nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, err, false)
+-	}
++	rejectedFieldRetryState := openAIResponsesRejectedFieldRetryStateForRequest(c, responsesBody)
++	var (
++		resp              *http.Response
++		cancelUpstream    = func() {}
++		respBody          []byte
++		upstreamMsg       string
++		completeErrorBody bool
++		errBodyRead       bool
++	)
+ 	defer func() {
+ 		cancelUpstream()
+-		_ = resp.Body.Close()
++		if resp != nil && resp.Body != nil {
++			_ = resp.Body.Close()
++		}
+ 	}()
++	for {
++		upstreamCtx, releaseUpstreamCtx := detachUpstreamContext(ctx)
++		attemptCancel := func() {}
++		if clientStream {
++			upstreamCtx, attemptCancel = context.WithCancel(upstreamCtx)
++		}
++		upstreamReq, buildErr := s.buildUpstreamRequest(upstreamCtx, c, account, responsesBody, token, true, promptCacheKey, false)
++		releaseUpstreamCtx()
++		if buildErr != nil {
++			attemptCancel()
++			return nil, fmt.Errorf("build upstream request: %w", buildErr)
++		}
++
++		if promptCacheKey != "" {
++			apiKeyID := getAPIKeyIDFromContext(c)
++			sessionKey := promptCacheKey
++			if !compatPromptCacheTenantIsolated {
++				sessionKey = isolateOpenAIUpstreamSessionID(apiKeyID, codexAccountIdentitySource(c, account), promptCacheKey)
++			}
++			upstreamReq.Header.Set("session_id", generateSessionUUID(sessionKey))
++		}
++
++		attemptResp, doErr := s.doOpenAIUpstream(upstreamReq, proxyURL, account)
++		if doErr != nil {
++			attemptCancel()
++			if attemptResp != nil && attemptResp.Body != nil {
++				_ = attemptResp.Body.Close()
++			}
++			return nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, doErr, false)
++		}
++		if attemptResp.StatusCode == http.StatusBadRequest {
++			errBody, errMsg, complete := s.readOpenAIUpstreamErrorWithCompleteness(attemptResp)
++			retryBody, reason, changed, retryErr := normalizeOpenAIResponsesRejectedFieldRetryBody(attemptResp.StatusCode, responsesBody, errBody)
++			if retryErr != nil {
++				attemptCancel()
++				_ = attemptResp.Body.Close()
++				return nil, fmt.Errorf("normalize chat completions rejected Responses field retry body: %w", retryErr)
++			}
++			if changed && rejectedFieldRetryState.Allow(retryBody) {
++				attemptCancel()
++				_ = attemptResp.Body.Close()
++				responsesBody = retryBody
++				logger.LegacyPrintf("service.openai_gateway", "[OpenAI] Retrying chat completions Responses request after %s (account: %s)", reason, account.Name)
++				continue
++			}
++			respBody = errBody
++			upstreamMsg = errMsg
++			completeErrorBody = complete
++			errBodyRead = true
++		}
++		resp = attemptResp
++		cancelUpstream = attemptCancel
++		break
++	}
+ 
+ 	// 8. Handle error response with failover
+ 	if resp.StatusCode >= 400 {
+-		respBody, upstreamMsg, completeErrorBody := s.readOpenAIUpstreamErrorWithCompleteness(resp)
++		if !errBodyRead {
++			respBody, upstreamMsg, completeErrorBody = s.readOpenAIUpstreamErrorWithCompleteness(resp)
++		}
+ 		if !agentIdentityTaskRecoveryWasTried(ctx) && s.isAgentIdentityAccount(ctx, account) && isAgentIdentityTaskInvalidHTTPResponse(resp.StatusCode, respBody) {
+ 			expectedTaskID := account.GetCredential("task_id")
+ 			if err := s.recoverAgentIdentityTask(ctx, account, expectedTaskID); err != nil {
+diff --git a/backend/internal/service/openai_gateway_forward.go b/backend/internal/service/openai_gateway_forward.go
+index 9f05de7aa..b43ecf259 100644
+--- a/backend/internal/service/openai_gateway_forward.go
++++ b/backend/internal/service/openai_gateway_forward.go
+@@ -675,6 +675,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
+ 
+ 	if !isCodexCLI {
+ 		maxOutputTokens := requestView.MaxOutputTokens
++		hasEffectiveMaxOutputTokens := maxOutputTokens.Exists() && maxOutputTokens.Type != gjson.Null
+ 		if maxOutputTokens.Exists() {
+ 			switch account.Platform {
+ 			case PlatformOpenAI, PlatformDeepseek, PlatformOllamaCloud:
+@@ -687,14 +688,18 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
+ 					return nil, decodeErr
+ 				}
+ 				delete(decoded, "max_output_tokens")
+-				if _, hasMaxTokens := decoded["max_tokens"]; !hasMaxTokens {
+-					decoded["max_tokens"] = maxOutputTokens.Value()
++				if hasEffectiveMaxOutputTokens {
++					if _, hasMaxTokens := decoded["max_tokens"]; !hasMaxTokens {
++						decoded["max_tokens"] = maxOutputTokens.Value()
++					}
+ 				}
+ 				markDecodedModified()
+ 			case PlatformGemini:
+ 				markPatchDelete("max_output_tokens")
+ 			default:
+-				markPatchDelete("max_output_tokens")
++				if !account.UsesOpenAICodexProtocol() {
++					markPatchDelete("max_output_tokens")
++				}
+ 			}
+ 		}
+ 		// /v1/responses 的规范输出上限字段是 max_output_tokens；部分客户端仍按
+@@ -703,7 +708,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
+ 		// 反向转换已在上方 switch 中处理。
+ 		if account.Platform == PlatformOpenAI {
+ 			if maxTokens := requestView.MaxTokens; maxTokens.Exists() {
+-				if !maxOutputTokens.Exists() {
++				if !hasEffectiveMaxOutputTokens && !isCompactRequest && maxTokens.Type != gjson.Null {
+ 					markPatchSet("max_output_tokens", maxTokens.Value())
+ 				}
+ 				markPatchDelete("max_tokens")
+diff --git a/backend/internal/service/openai_gateway_messages.go b/backend/internal/service/openai_gateway_messages.go
+index 987b61963..2a3906d99 100644
+--- a/backend/internal/service/openai_gateway_messages.go
++++ b/backend/internal/service/openai_gateway_messages.go
+@@ -390,44 +390,48 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
+ 		// 既有 body/session/conversation 行为。身份头在 post-build 阶段统一恢复。
+ 		setOpenAICompatMessagesBridgeContext(c, true)
+ 	}
+-	upstreamCtx, releaseUpstreamCtx := detachUpstreamContext(ctx)
+-	var upstreamReq *http.Request
+-	if account.Platform == PlatformGrok {
+-		upstreamReq, err = buildGrokResponsesRequest(upstreamCtx, c, account, responsesBody, token, grokCacheIdentity, s.cfg, s.settingService)
+-	} else {
+-		upstreamReq, err = s.buildUpstreamRequest(upstreamCtx, c, account, responsesBody, token, isStream, promptCacheKey, false)
+-	}
+-	releaseUpstreamCtx()
+-	if err != nil {
+-		return nil, fmt.Errorf("build upstream request: %w", err)
+-	}
+-
+-	// Override session_id with a deterministic UUID derived from the isolated
+-	// session key, ensuring different API keys produce different upstream sessions.
+-	if account.Platform != PlatformGrok && promptCacheKey != "" {
+-		isolatedSessionID := generateSessionUUID(isolateOpenAIUpstreamSessionID(apiKeyID, codexAccountIdentitySource(c, account), promptCacheKey))
+-		upstreamReq.Header.Set("session_id", isolatedSessionID)
+-		if upstreamReq.Header.Get("conversation_id") != "" {
+-			upstreamReq.Header.Set("conversation_id", isolatedSessionID)
++	buildMessagesUpstreamReq := func(payload []byte) (*http.Request, error) {
++		upstreamCtx, releaseUpstreamCtx := detachUpstreamContext(ctx)
++		var req *http.Request
++		var buildErr error
++		if account.Platform == PlatformGrok {
++			req, buildErr = buildGrokResponsesRequest(upstreamCtx, c, account, payload, token, grokCacheIdentity, s.cfg, s.settingService)
++		} else {
++			req, buildErr = s.buildUpstreamRequest(upstreamCtx, c, account, payload, token, isStream, promptCacheKey, false)
++		}
++		releaseUpstreamCtx()
++		if buildErr != nil {
++			return nil, fmt.Errorf("build upstream request: %w", buildErr)
++		}
++
++		// Override session_id with a deterministic UUID derived from the isolated
++		// session key, ensuring different API keys produce different upstream sessions.
++		if account.Platform != PlatformGrok && promptCacheKey != "" {
++			isolatedSessionID := generateSessionUUID(isolateOpenAIUpstreamSessionID(apiKeyID, codexAccountIdentitySource(c, account), promptCacheKey))
++			req.Header.Set("session_id", isolatedSessionID)
++			if req.Header.Get("conversation_id") != "" {
++				req.Header.Set("conversation_id", isolatedSessionID)
++			}
+ 		}
+-	}
+-	if account.UsesOpenAICodexProtocol() && account.Platform != PlatformGrok {
+-		// buildUpstreamRequest 保留 Messages bridge 的 body/session 兼容行为，并会先
+-		// 清除身份头。真正发送前恢复完整 Codex 身份，避免 ChatGPT Codex 上游因缺失
+-		// originator/OpenAI-Beta 返回 404（issue #3901）。
+-		ensureCodexIdentityHeaders(upstreamReq.Header)
+-		enforceCodexIdentityHeaders(upstreamReq.Header)
+-		logger.L().Debug("openai messages: upstream identity restored",
+-			zap.Int64("account_id", account.ID),
+-			zap.String("upstream_model", upstreamModel),
+-			zap.Bool("compat_identity_restored", true),
+-		)
+-	}
+-	if account.UsesOpenAICodexProtocol() && promptCacheKey != "" && strings.TrimSpace(c.GetHeader("conversation_id")) == "" {
+-		upstreamReq.Header.Del("conversation_id")
+-	}
+-	if compatTurnState != "" && upstreamReq.Header.Get("x-codex-turn-state") == "" {
+-		upstreamReq.Header.Set("x-codex-turn-state", compatTurnState)
++		if account.UsesOpenAICodexProtocol() && account.Platform != PlatformGrok {
++			// buildUpstreamRequest 保留 Messages bridge 的 body/session 兼容行为，并会先
++			// 清除身份头。真正发送前恢复完整 Codex 身份，避免 ChatGPT Codex 上游因缺失
++			// originator/OpenAI-Beta 返回 404（issue #3901）。
++			ensureCodexIdentityHeaders(req.Header)
++			enforceCodexIdentityHeaders(req.Header)
++			logger.L().Debug("openai messages: upstream identity restored",
++				zap.Int64("account_id", account.ID),
++				zap.String("upstream_model", upstreamModel),
++				zap.Bool("compat_identity_restored", true),
++			)
++		}
++		if account.UsesOpenAICodexProtocol() && promptCacheKey != "" && strings.TrimSpace(c.GetHeader("conversation_id")) == "" {
++			req.Header.Del("conversation_id")
++		}
++		if compatTurnState != "" && req.Header.Get("x-codex-turn-state") == "" {
++			req.Header.Set("x-codex-turn-state", compatTurnState)
++		}
++		return req, nil
+ 	}
+ 
+ 	// 7. Send request
+@@ -441,53 +445,72 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
+ 	// Grok may reject encrypted reasoning replayed under a different OAuth
+ 	// account/cache identity. Match forwardGrokResponses: one strip+retry before
+ 	// treating the 400 as a hard failure / failover trigger.
++	// Non-Grok Responses upstreams may also explicitly reject optional fields
++	// (such as max_output_tokens on legacy upstreams); strip and retry boundedly.
++	rejectedFieldRetryState := openAIResponsesRejectedFieldRetryStateForRequest(c, responsesBody)
+ 	var resp *http.Response
+ 	for attempt := 0; ; attempt++ {
+-		if attempt > 0 {
+-			if account.Platform != PlatformGrok {
+-				break
+-			}
+-			upstreamCtxRetry, releaseRetry := detachUpstreamContext(ctx)
+-			upstreamReq, err = buildGrokResponsesRequest(upstreamCtxRetry, c, account, responsesBody, token, grokCacheIdentity, s.cfg, s.settingService)
+-			releaseRetry()
+-			if err != nil {
+-				return nil, fmt.Errorf("build grok retry request: %w", err)
+-			}
++		upstreamReq, buildErr := buildMessagesUpstreamReq(responsesBody)
++		if buildErr != nil {
++			return nil, buildErr
+ 		}
+ 		resp, err = s.doOpenAIUpstream(upstreamReq, proxyURL, account)
+ 		if err != nil {
++			if resp != nil && resp.Body != nil {
++				_ = resp.Body.Close()
++			}
+ 			return nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, err, false)
+ 		}
+-		if account.Platform != PlatformGrok || attempt > 0 || resp.StatusCode != http.StatusBadRequest {
++		if resp.StatusCode != http.StatusBadRequest {
+ 			break
+ 		}
++		if account.Platform == PlatformGrok {
++			if attempt > 0 {
++				break
++			}
++			respBody := s.readUpstreamErrorBody(resp)
++			if resp.Body != nil {
++				_ = resp.Body.Close()
++			}
++			// Prefer explicit decrypt errors; also strip once on any 400 when the
++			// outbound body still carries reasoning.encrypted_content (account
++			// switch often returns opaque "Upstream error: 400").
++			shouldStrip := isGrokInvalidEncryptedContentResponse(resp.StatusCode, respBody) ||
++				requestHasGrokEncryptedReasoning(responsesBody)
++			if !shouldStrip {
++				resp.Body = io.NopCloser(bytes.NewReader(respBody))
++				break
++			}
++			retryBody, changed, trimErr := trimGrokInvalidEncryptedContentRetryBody(responsesBody)
++			if trimErr != nil {
++				return nil, fmt.Errorf("prepare Grok invalid encrypted_content retry: %w", trimErr)
++			}
++			if !changed {
++				resp.Body = io.NopCloser(bytes.NewReader(respBody))
++				break
++			}
++			responsesBody = retryBody
++			logger.L().Info("openai messages: retrying after stripping invalid Grok encrypted_content",
++				zap.Int64("account_id", account.ID),
++				zap.Bool("cache_identity_present", strings.TrimSpace(grokCacheIdentity) != ""),
++				zap.String("upstream_error_preview", truncateOpenAIWSLogValue(string(respBody), 240)),
++			)
++			continue
++		}
+ 		respBody := s.readUpstreamErrorBody(resp)
+ 		if resp.Body != nil {
+ 			_ = resp.Body.Close()
+ 		}
+-		// Prefer explicit decrypt errors; also strip once on any 400 when the
+-		// outbound body still carries reasoning.encrypted_content (account
+-		// switch often returns opaque "Upstream error: 400").
+-		shouldStrip := isGrokInvalidEncryptedContentResponse(resp.StatusCode, respBody) ||
+-			requestHasGrokEncryptedReasoning(responsesBody)
+-		if !shouldStrip {
+-			resp.Body = io.NopCloser(bytes.NewReader(respBody))
+-			break
++		retryBody, reason, changed, retryErr := normalizeOpenAIResponsesRejectedFieldRetryBody(resp.StatusCode, responsesBody, respBody)
++		if retryErr != nil {
++			return nil, fmt.Errorf("normalize messages rejected Responses field retry body: %w", retryErr)
+ 		}
+-		retryBody, changed, trimErr := trimGrokInvalidEncryptedContentRetryBody(responsesBody)
+-		if trimErr != nil {
+-			return nil, fmt.Errorf("prepare Grok invalid encrypted_content retry: %w", trimErr)
+-		}
+-		if !changed {
++		if !changed || !rejectedFieldRetryState.Allow(retryBody) {
+ 			resp.Body = io.NopCloser(bytes.NewReader(respBody))
+ 			break
+ 		}
+ 		responsesBody = retryBody
+-		logger.L().Info("openai messages: retrying after stripping invalid Grok encrypted_content",
+-			zap.Int64("account_id", account.ID),
+-			zap.Bool("cache_identity_present", strings.TrimSpace(grokCacheIdentity) != ""),
+-			zap.String("upstream_error_preview", truncateOpenAIWSLogValue(string(respBody), 240)),
+-		)
++		logger.LegacyPrintf("service.openai_gateway", "[OpenAI] Retrying messages Responses request after %s (account: %s)", reason, account.Name)
+ 	}
+ 	defer func() { _ = resp.Body.Close() }()
+ 

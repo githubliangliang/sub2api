@@ -1,0 +1,212 @@
+diff --git a/backend/cmd/server/wire_gen.go b/backend/cmd/server/wire_gen.go
+index 959138257..591e34144 100644
+--- a/backend/cmd/server/wire_gen.go
++++ b/backend/cmd/server/wire_gen.go
+@@ -321,7 +321,7 @@ func initializeApplication(buildInfo handler.BuildInfo) (*Application, error) {
+ 	modelPlazaService := service.NewModelPlazaService(channelRepository, groupRepository, pricingService, billingService, modelPricingResolver)
+ 	modelPlazaHandler := handler.NewModelPlazaHandler(modelPlazaService, apiKeyService, settingService)
+ 	imageTaskStore := repository.NewImageTaskStore(redisClient)
+-	imageTaskService := service.ProvideImageTaskService(imageTaskStore, imageStorageSettingService)
++	imageTaskService := service.ProvideImageTaskService(imageTaskStore, imageStorageSettingService, configConfig)
+ 	asyncImageHandler := handler.NewAsyncImageHandler(imageTaskService, openAIGatewayHandler)
+ 	batchImageRepository := repository.NewBatchImageRepository(db)
+ 	batchImageQueue := repository.NewBatchImageQueue(redisClient, configConfig)
+diff --git a/backend/internal/config/config.go b/backend/internal/config/config.go
+index c2f9db7c7..32be8cf2f 100644
+--- a/backend/internal/config/config.go
++++ b/backend/internal/config/config.go
+@@ -111,6 +111,8 @@ type Config struct {
+ 	ImageStorage            ImageStorageConfig            `mapstructure:"image_storage"`
+ 	Plugins                 PluginConfig                  `mapstructure:"plugins"`
+ 
++	ImageTaskResultTTLSeconds int `mapstructure:"image_task_result_ttl_seconds"`
++
+ 	// Enforce only API-key spending windows in simple mode.
+ 	SimpleModeKeyRateLimitEnabled bool `mapstructure:"simple_mode_key_rate_limit_enabled" yaml:"simple_mode_key_rate_limit_enabled"`
+ }
+@@ -2426,6 +2428,9 @@ func setDefaults() {
+ 	viper.SetDefault("batch_image.vertex_batch_prediction_base_url", "")
+ 	viper.SetDefault("batch_image.vertex_gcs_base_url", "")
+ 
++	// Async image task result retention.
++	viper.SetDefault("image_task_result_ttl_seconds", 86400)
++
+ 	// Image storage (async image task result offload to S3-compatible object storage)
+ 	viper.SetDefault("image_storage.enabled", false)
+ 	viper.SetDefault("image_storage.region", "auto")
+diff --git a/backend/internal/config/config_test.go b/backend/internal/config/config_test.go
+index 2c13ec744..662fc343c 100644
+--- a/backend/internal/config/config_test.go
++++ b/backend/internal/config/config_test.go
+@@ -117,6 +117,31 @@ func TestLoadDefaultModelsListReadMaxBytes(t *testing.T) {
+ 	require.Equal(t, DefaultModelsListReadMaxBytes, cfg.Gateway.ModelsListReadMaxBytes)
+ }
+ 
++func TestLoadImageTaskResultTTLSupportsDefaultAndEnvironmentOverride(t *testing.T) {
++	t.Run("default", func(t *testing.T) {
++		resetViperWithJWTSecret(t)
++		cfg, err := Load()
++		require.NoError(t, err)
++		require.Equal(t, 24*60*60, cfg.ImageTaskResultTTLSeconds)
++	})
++
++	t.Run("configured", func(t *testing.T) {
++		resetViperWithJWTSecret(t)
++		t.Setenv("IMAGE_TASK_RESULT_TTL_SECONDS", "3600")
++		cfg, err := Load()
++		require.NoError(t, err)
++		require.Equal(t, 3600, cfg.ImageTaskResultTTLSeconds)
++	})
++
++	t.Run("non-positive is accepted for service fallback", func(t *testing.T) {
++		resetViperWithJWTSecret(t)
++		t.Setenv("IMAGE_TASK_RESULT_TTL_SECONDS", "0")
++		cfg, err := Load()
++		require.NoError(t, err)
++		require.Zero(t, cfg.ImageTaskResultTTLSeconds)
++	})
++}
++
+ func TestLoadDefaultMinOutputTokens(t *testing.T) {
+ 	resetViperWithJWTSecret(t)
+ 	cfg, err := Load()
+diff --git a/backend/internal/service/image_task.go b/backend/internal/service/image_task.go
+index 58f294e00..a1254b01e 100644
+--- a/backend/internal/service/image_task.go
++++ b/backend/internal/service/image_task.go
+@@ -89,6 +89,7 @@ type ImageTaskService struct {
+ 	enabled          bool
+ 	resolve          ImageStorageResolver
+ 	ttl              time.Duration
++	resultTTL        time.Duration
+ 	executionTimeout time.Duration
+ }
+ 
+@@ -97,13 +98,20 @@ func NewImageTaskService(store ImageTaskStore) *ImageTaskService {
+ }
+ 
+ func NewImageTaskServiceWithOptions(store ImageTaskStore, ttl, executionTimeout time.Duration) *ImageTaskService {
++	return NewImageTaskServiceWithResultTTL(store, ttl, executionTimeout, ttl)
++}
++
++func NewImageTaskServiceWithResultTTL(store ImageTaskStore, ttl, executionTimeout, resultTTL time.Duration) *ImageTaskService {
+ 	if ttl <= 0 {
+ 		ttl = defaultImageTaskTTL
+ 	}
++	if resultTTL <= 0 {
++		resultTTL = defaultImageTaskTTL
++	}
+ 	if executionTimeout <= 0 {
+ 		executionTimeout = defaultImageTaskExecutionTimeout
+ 	}
+-	return &ImageTaskService{store: store, ttl: ttl, executionTimeout: executionTimeout}
++	return &ImageTaskService{store: store, ttl: ttl, resultTTL: resultTTL, executionTimeout: executionTimeout}
+ }
+ 
+ // NewImageTaskServiceWithUploader 构造一个已启用的图片任务服务：结果会先经 uploader
+@@ -123,6 +131,12 @@ func NewImageTaskServiceWithResolver(store ImageTaskStore, resolve ImageStorageR
+ 	return s
+ }
+ 
++func NewImageTaskServiceWithResolverAndResultTTL(store ImageTaskStore, resolve ImageStorageResolver, ttl, executionTimeout, resultTTL time.Duration) *ImageTaskService {
++	s := NewImageTaskServiceWithResultTTL(store, ttl, executionTimeout, resultTTL)
++	s.resolve = resolve
++	return s
++}
++
+ // current 返回当前生效的 uploader 与启用状态。
+ // 注入了 resolver 时以 resolver 为准（后台设置可热切换），否则回落到构造时固定的值。
+ func (s *ImageTaskService) current() (*ImageResultUploader, bool) {
+@@ -310,8 +324,8 @@ func (s *ImageTaskService) finish(ctx context.Context, task *ImageTaskRecord, st
+ 	next.Status, next.HTTPStatus = status, statusCode
+ 	next.Result, next.Error = result, taskErr
+ 	next.CompletedAt = &completedAt
+-	next.ExpiresAt = now.Add(s.ttl).Unix()
+-	if _, err := s.store.CompareAndSwap(ctx, task, &next, s.ttl); err != nil {
++	next.ExpiresAt = now.Add(s.resultTTL).Unix()
++	if _, err := s.store.CompareAndSwap(ctx, task, &next, s.resultTTL); err != nil {
+ 		return imageTaskStoreError(err)
+ 	}
+ 	return nil
+diff --git a/backend/internal/service/image_task_test.go b/backend/internal/service/image_task_test.go
+index 433d0ee4f..39362fab6 100644
+--- a/backend/internal/service/image_task_test.go
++++ b/backend/internal/service/image_task_test.go
+@@ -80,6 +80,29 @@ func TestImageTaskServiceLifecycleAndOwnership(t *testing.T) {
+ 	require.NotNil(t, completed.CompletedAt)
+ }
+ 
++func TestImageTaskServiceConfiguredResultTTLIsUsedForTerminalRetention(t *testing.T) {
++	store := &imageTaskMemoryStore{}
++	processingTTL := 2 * time.Hour
++	resultTTL := 7 * time.Minute
++	svc := NewImageTaskServiceWithResultTTL(store, processingTTL, 10*time.Minute, resultTTL)
++	created, err := svc.Create(context.Background(), ImageTaskOwner{UserID: 1, APIKeyID: 2})
++	require.NoError(t, err)
++	require.Equal(t, processingTTL, store.ttl)
++
++	require.NoError(t, svc.Complete(context.Background(), created.ID, http.StatusOK, json.RawMessage(`{"data":[]}`)))
++	require.Equal(t, resultTTL, store.ttl)
++	require.InDelta(t, time.Now().Add(resultTTL).Unix(), store.task.ExpiresAt, 2)
++}
++
++func TestImageTaskServiceInvalidResultTTLFallsBackWithoutChangingExecutionTimeout(t *testing.T) {
++	svc := NewImageTaskServiceWithResultTTL(&imageTaskMemoryStore{}, time.Hour, 10*time.Minute, 0)
++	require.Equal(t, defaultImageTaskTTL, svc.resultTTL)
++	require.Equal(t, 10*time.Minute, svc.ExecutionTimeout())
++
++	svc = NewImageTaskServiceWithResultTTL(&imageTaskMemoryStore{}, time.Hour, 10*time.Minute, -time.Second)
++	require.Equal(t, defaultImageTaskTTL, svc.resultTTL)
++}
++
+ func TestImageTaskServiceInvalidResultBecomesFailed(t *testing.T) {
+ 	store := &imageTaskMemoryStore{}
+ 	svc := NewImageTaskServiceWithOptions(store, time.Hour, time.Minute)
+diff --git a/backend/internal/service/wire.go b/backend/internal/service/wire.go
+index 97ca115e4..4796eba3d 100644
+--- a/backend/internal/service/wire.go
++++ b/backend/internal/service/wire.go
+@@ -721,8 +721,12 @@ func ProvideImageStorageSettingService(
+ // 对象存储是异步图片任务的启用前提：仅当开关打开且凭证齐全时功能才可用，否则整体禁用
+ // （handler 返回 404，不创建任务、不写 Redis），从而避免大 base64 结果撑爆 Redis。
+ // 启用状态由 settings 服务在运行时解析，因此后台改开关后无需重启即可生效。
+-func ProvideImageTaskService(store ImageTaskStore, settings *ImageStorageSettingService) *ImageTaskService {
+-	return NewImageTaskServiceWithResolver(store, settings.Resolver(), defaultImageTaskTTL, defaultImageTaskExecutionTimeout)
++func ProvideImageTaskService(store ImageTaskStore, settings *ImageStorageSettingService, cfg *config.Config) *ImageTaskService {
++	resultTTL := defaultImageTaskTTL
++	if cfg.ImageTaskResultTTLSeconds > 0 {
++		resultTTL = time.Duration(cfg.ImageTaskResultTTLSeconds) * time.Second
++	}
++	return NewImageTaskServiceWithResolverAndResultTTL(store, settings.Resolver(), defaultImageTaskTTL, defaultImageTaskExecutionTimeout, resultTTL)
+ }
+ 
+ // ProvideBackupService creates and starts BackupService
+diff --git a/deploy/config.example.yaml b/deploy/config.example.yaml
+index aeee4e6b7..ff0ca4047 100644
+--- a/deploy/config.example.yaml
++++ b/deploy/config.example.yaml
+@@ -1380,6 +1380,7 @@ update:
+ #
+ # 换其它厂商对象存储：只要它兼容 S3 API 即可直接用；如需完全自定义，实现
+ # service.ImageStorage 接口（Save(ctx, key, contentType, data) -> url）即可。
++image_task_result_ttl_seconds: 86400
+ image_storage:
+   enabled: false
+   # S3 兼容端点。AWS 官方可留空；R2 形如 https://<account_id>.r2.cloudflarestorage.com
+diff --git a/docs/ASYNC_IMAGE_TASKS.md b/docs/ASYNC_IMAGE_TASKS.md
+index 542723312..9d1844205 100644
+--- a/docs/ASYNC_IMAGE_TASKS.md
++++ b/docs/ASYNC_IMAGE_TASKS.md
+@@ -49,8 +49,12 @@ image_storage:
+   public_base_url: ""              # set to return public_base_url/key直链; empty → presigned URL
+   presign_expiry_hours: 24         # presigned link TTL when public_base_url is empty
+   max_download_bytes: 33554432     # cap when re-hosting an upstream image URL (32MB)
++
++image_task_result_ttl_seconds: 86400 # terminal task result retention; also accepts IMAGE_TASK_RESULT_TTL_SECONDS
+ ```
+ 
++`image_task_result_ttl_seconds` controls how long a completed or failed task remains in Redis after it reaches a terminal state. It defaults to 24 hours; non-positive values use the default. It does not change the processing-task retention or the image execution timeout. The same duration is used for Redis expiration and the returned `expires_at`.
++
+ When a task completes, each generated image is uploaded to the bucket and the result is rewritten to a compact form: `data[].url` points at the stored object (a permanent `public_base_url/key` link, or a time-limited presigned URL) and `b64_json` is removed. Only this small JSON is stored in Redis. If an upload fails, the task is marked `failed` rather than persisting the raw base64.
+ 
+ To support a different vendor beyond the S3-compatible client, implement the `service.ImageStorage` interface (`Save(ctx, key, contentType, data) (url, error)`) and provide it in place of the S3 implementation.

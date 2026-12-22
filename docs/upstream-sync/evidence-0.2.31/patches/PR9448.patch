@@ -1,0 +1,356 @@
+diff --git a/backend/internal/service/account_test_service.go b/backend/internal/service/account_test_service.go
+index 7805845bc..7cbc306f7 100644
+--- a/backend/internal/service/account_test_service.go
++++ b/backend/internal/service/account_test_service.go
+@@ -215,44 +215,14 @@ func (s *AccountTestService) FetchOpenAIAccountModels(ctx context.Context, accou
+ 		}
+ 	}
+ 	// Codex discovery lists Responses drivers, not image_generation tool models.
+-	// Add locally supported image choices only to the OAuth test picker; keep the
++	// Add locally supported image choices only for OAuth accounts; keep the
+ 	// shared upstream catalog and API-key discovery authoritative.
+ 	if account != nil && account.IsOpenAIOAuthLike() {
+-		passthrough := account.IsOpenAIPassthroughEnabled()
+-		seen := make(map[string]bool, len(payload.Data))
++		seen := make(map[string]struct{}, len(payload.Data))
+ 		for _, model := range payload.Data {
+-			seen[model.ID] = true
+-		}
+-		for _, model := range openai.DefaultModels {
+-			if IsGPTImageGenerationModel(model.ID) && account.IsModelSupported(model.ID) && !seen[model.ID] {
+-				if !passthrough && !IsGPTImageGenerationModel(account.GetMappedModel(model.ID)) {
+-					continue
+-				}
+-				payload.Data = append(payload.Data, model)
+-				seen[model.ID] = true
+-			}
+-		}
+-		// Image models that a configured alias points at are absent from the Codex
+-		// manifest, so the projection alone cannot surface them. Resolve each public
+-		// name to its target and keep the entry when that target is an image model.
+-		// Judging by the target rather than the public name keeps a lookalike name
+-		// (for example an alias spelled "gpt-image-*" that maps to a text model)
+-		// from being synthesized into the picker.
+-		// Passthrough keeps native image names without applying mapping targets.
+-		for publicID := range account.GetModelMapping() {
+-			if strings.Contains(publicID, "*") || seen[publicID] {
+-				continue
+-			}
+-			target := publicID
+-			if !passthrough {
+-				target = account.GetMappedModel(publicID)
+-			}
+-			if !IsGPTImageGenerationModel(target) {
+-				continue
+-			}
+-			payload.Data = append(payload.Data, openai.Model{ID: publicID, Object: "model", Type: "model", OwnedBy: "openai", DisplayName: openaiCodexDisplayName(publicID)})
+-			seen[publicID] = true
++			seen[model.ID] = struct{}{}
+ 		}
++		payload.Data = append(payload.Data, openAIOAuthSupplementImageModels(account, seen)...)
+ 	}
+ 	return payload.Data, nil
+ }
+diff --git a/backend/internal/service/openai_models_list.go b/backend/internal/service/openai_models_list.go
+index 7b2030dfa..ca325212b 100644
+--- a/backend/internal/service/openai_models_list.go
++++ b/backend/internal/service/openai_models_list.go
+@@ -11,6 +11,7 @@ import (
+ 	"strings"
+ 
+ 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
++	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
+ )
+ 
+ // FetchOpenAIModelsList discovers a single account's raw public model catalog.
+@@ -129,17 +130,25 @@ func standardOpenAIModelsBody(body []byte, fromManifest bool) ([]byte, error) {
+ 		if fromManifest {
+ 			// Codex manifest entries carry dozens of client-only fields (instructions,
+ 			// model_messages, reasoning levels) that must not reach the public catalog,
+-			// so the entry is rebuilt from scratch. The display name is the one manifest
+-			// field user-facing surfaces need (admin test picker, mapping aliases), so it
+-			// is carried over explicitly instead of being dropped with the rest.
++			// so the entry is rebuilt from scratch. Carry over the small subset of
++			// user-facing metadata (display_name, context_window, max_context_window)
++			// explicitly instead of dropping them with the rest.
+ 			var displayName string
+ 			if err := json.Unmarshal(entry["display_name"], &displayName); err == nil {
+ 				displayName = strings.TrimSpace(displayName)
+ 			}
++			contextWindow, hasContextWindow := parsePositiveJSONInt64(entry["context_window"])
++			maxContextWindow, hasMaxContextWindow := parsePositiveJSONInt64(entry["max_context_window"])
+ 			entry = make(map[string]json.RawMessage)
+ 			if displayName != "" {
+ 				entry["display_name"], _ = json.Marshal(displayName)
+ 			}
++			if hasContextWindow {
++				entry["context_window"], _ = json.Marshal(contextWindow)
++			}
++			if hasMaxContextWindow {
++				entry["max_context_window"], _ = json.Marshal(maxContextWindow)
++			}
+ 		}
+ 		entry["id"], _ = json.Marshal(id)
+ 		entry["object"] = json.RawMessage(`"model"`)
+@@ -333,6 +342,23 @@ func (s *OpenAIGatewayService) FetchPinnedOpenAIModelsList(ctx context.Context,
+ 			}
+ 		}
+ 	}
++	if GroupAllowsImageGeneration(group) {
++		seen := make(map[string]struct{}, len(byID))
++		for id := range byID {
++			seen[id] = struct{}{}
++		}
++		for _, result := range results {
++			for _, model := range openAIOAuthSupplementImageModels(result.account, seen) {
++				raw, marshalErr := json.Marshal(model)
++				if marshalErr != nil {
++					return nil, nil, marshalErr
++				}
++				byID[model.ID] = raw
++				modelIDs = append(modelIDs, model.ID)
++				models = append(models, raw)
++			}
++		}
++	}
+ 	if group.ModelAllowlistEnabled() {
+ 		models = selectModelCatalogEntries(byID, group.ModelAllowlist.FilterForListing(modelIDs))
+ 	}
+@@ -347,6 +373,85 @@ func (s *OpenAIGatewayService) FetchPinnedOpenAIModelsList(ctx context.Context,
+ 	return openAIModelsResponseForClient(response, ifNoneMatch), results[0].account, nil
+ }
+ 
++func parsePositiveJSONInt64(raw json.RawMessage) (int64, bool) {
++	if len(raw) == 0 {
++		return 0, false
++	}
++	var value int64
++	if err := json.Unmarshal(raw, &value); err != nil || value <= 0 {
++		return 0, false
++	}
++	return value, true
++}
++
++// openAIOAuthSupplementImageModels returns locally supported GPT image models
++// that OpenAI's Codex manifest omits (it lists Responses drivers, not
++// image_generation models). Shared by the admin test picker and pinned
++// /v1/models discovery so both apply identical passthrough and mapping rules.
++func openAIOAuthSupplementImageModels(account *Account, seen map[string]struct{}) []openai.Model {
++	if account == nil || !account.IsOpenAIOAuthLike() {
++		return nil
++	}
++	passthrough := account.IsOpenAIPassthroughEnabled()
++	if seen == nil {
++		seen = make(map[string]struct{})
++	}
++	supplemented := make([]openai.Model, 0)
++	for _, model := range openai.DefaultModels {
++		if _, exists := seen[model.ID]; exists {
++			continue
++		}
++		if !IsGPTImageGenerationModel(model.ID) || !account.IsModelSupported(model.ID) {
++			continue
++		}
++		if !passthrough && !IsGPTImageGenerationModel(account.GetMappedModel(model.ID)) {
++			continue
++		}
++		supplemented = append(supplemented, model)
++		seen[model.ID] = struct{}{}
++	}
++	// Image models that a configured alias points at are absent from the Codex
++	// manifest, so the projection alone cannot surface them. Resolve each public
++	// name to its target and keep the entry when that target is an image model.
++	// Judging by the target rather than the public name keeps a lookalike name
++	// (for example an alias spelled "gpt-image-*" that maps to a text model)
++	// from being synthesized. Passthrough keeps native image names without
++	// applying mapping targets.
++	mapping := account.GetModelMapping()
++	if len(mapping) == 0 {
++		return supplemented
++	}
++	publicIDs := make([]string, 0, len(mapping))
++	for publicID := range mapping {
++		publicIDs = append(publicIDs, publicID)
++	}
++	sort.Strings(publicIDs)
++	for _, publicID := range publicIDs {
++		if strings.Contains(publicID, "*") {
++			continue
++		}
++		if _, exists := seen[publicID]; exists {
++			continue
++		}
++		target := publicID
++		if !passthrough {
++			target = account.GetMappedModel(publicID)
++		}
++		if !IsGPTImageGenerationModel(target) {
++			continue
++		}
++		supplemented = append(supplemented, openai.Model{
++			ID:          publicID,
++			Object:      "model",
++			Type:        "model",
++			OwnedBy:     "openai",
++			DisplayName: openaiCodexDisplayName(publicID),
++		})
++		seen[publicID] = struct{}{}
++	}
++	return supplemented
++}
++
+ func selectModelCatalogEntries(byID map[string]json.RawMessage, selected []string) []json.RawMessage {
+ 	models := make([]json.RawMessage, 0, len(selected))
+ 	seen := make(map[string]struct{}, len(selected))
+diff --git a/backend/internal/service/openai_models_list_test.go b/backend/internal/service/openai_models_list_test.go
+index bac0195bf..ba011919d 100644
+--- a/backend/internal/service/openai_models_list_test.go
++++ b/backend/internal/service/openai_models_list_test.go
+@@ -383,3 +383,147 @@ func TestApplyCodexModelsMappingPreservesUnchangedBodyAndETag(t *testing.T) {
+ 		})
+ 	}
+ }
++
++func TestFetchOpenAIModelsListOAuthPreservesContextWindowMetadata(t *testing.T) {
++	_, calls := newCodexModelsOAuthCacheServer(t, `{"models":[
++		{"slug":"gpt-6.3-astra","display_name":"GPT-6.3 Astra","context_window":1050000,"max_context_window":1050000,"description":"manifest only","instructions":"secret"},
++		{"slug":"gpt-6.2-sol","display_name":"GPT-6.2 Sol","context_window":272000,"max_context_window":0},
++		{"slug":"gpt-invalid-meta","context_window":-100,"max_context_window":"invalid"}
++	]}`)
++	s := &OpenAIGatewayService{}
++	account := newCodexModelsTestAccount()
++	response, err := s.FetchOpenAIModelsList(context.Background(), account)
++	require.NoError(t, err)
++	require.JSONEq(t, `{"object":"list","data":[
++		{"id":"gpt-6.3-astra","object":"model","owned_by":"openai","created":0,"display_name":"GPT-6.3 Astra","context_window":1050000,"max_context_window":1050000},
++		{"id":"gpt-6.2-sol","object":"model","owned_by":"openai","created":0,"display_name":"GPT-6.2 Sol","context_window":272000},
++		{"id":"gpt-invalid-meta","object":"model","owned_by":"openai","created":0}
++	]}`, string(response.Body))
++	require.EqualValues(t, 1, calls.Load())
++}
++
++func TestPinnedOpenAIModelsListOAuthSupplementsImageModelsWhenAllowed(t *testing.T) {
++	_, _ = newCodexModelsOAuthCacheServer(t, `{"models":[{"slug":"gpt-6.3-astra","display_name":"GPT-6.3 Astra","context_window":1050000},{"slug":"gpt-reserve"}]}`)
++	var apiCalls atomic.Int32
++	s := newCodexModelsAPIKeyTestService(&codexModelsHTTPUpstreamStub{do: func(_ *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
++		apiCalls.Add(1)
++		return ordinaryModelsUpstreamResponse(`{"data":[{"id":"gpt-6.3-astra","owned_by":"api-provider"},{"id":"gpt-image-2","owned_by":"api-provider"}]}`), nil
++	}})
++
++	oauthAccount := newCodexModelsTestAccount()
++	oauthAccount.Status, oauthAccount.Schedulable = StatusActive, true
++	oauthAccount.Extra = map[string]any{"openai_passthrough": true}
++
++	mappedOAuth := newCodexModelsTestAccount()
++	mappedOAuth.ID = 3
++	mappedOAuth.Status, mappedOAuth.Schedulable = StatusActive, true
++	mappedOAuth.Credentials["model_mapping"] = map[string]any{
++		"gpt-6.3-astra":  "gpt-6.3-astra",
++		"custom-img":     "gpt-image-2",
++		"gpt-image-fake": "absent-text-model",
++	}
++
++	apiAccount := newCodexModelsAPIKeyTestAccount("https://models.example/v1")
++	apiAccount.Status, apiAccount.Schedulable = StatusActive, true
++
++	s.accountRepo = splitCodexModelsAccountRepo{all: map[int64][]Account{
++		20: {*oauthAccount},
++		21: {*oauthAccount},
++		22: {*oauthAccount},
++		23: {*mappedOAuth},
++		24: {*apiAccount},
++		25: {*apiAccount, *oauthAccount},
++	}}
++
++	listIDsAndMap := func(body []byte) ([]string, map[string]map[string]any) {
++		var catalog struct {
++			Data []map[string]any `json:"data"`
++		}
++		require.NoError(t, json.Unmarshal(body, &catalog))
++		ids := make([]string, 0, len(catalog.Data))
++		byID := make(map[string]map[string]any, len(catalog.Data))
++		for _, item := range catalog.Data {
++			id, _ := item["id"].(string)
++			ids = append(ids, id)
++			byID[id] = item
++		}
++		return ids, byID
++	}
++
++	t.Run("oauth with image generation enabled appends default image models and preserves context window", func(t *testing.T) {
++		group := &Group{
++			ID: 20, Platform: PlatformOpenAI, AllowImageGeneration: true,
++			CodexModelsManifestConfig: GroupCodexModelsManifestConfig{Enabled: true, AccountIDs: []int64{1}},
++		}
++		resp, _, err := s.FetchPinnedOpenAIModelsList(context.Background(), group, 3, "")
++		require.NoError(t, err)
++		ids, byID := listIDsAndMap(resp.Body)
++		require.Contains(t, ids, "gpt-6.3-astra")
++		require.Contains(t, ids, "gpt-reserve")
++		require.Contains(t, ids, "gpt-image-2")
++		require.Contains(t, ids, "gpt-image-2.6-flare")
++		require.EqualValues(t, 1050000, byID["gpt-6.3-astra"]["context_window"])
++	})
++
++	t.Run("oauth with image generation disabled does not append image models", func(t *testing.T) {
++		group := &Group{
++			ID: 21, Platform: PlatformOpenAI, AllowImageGeneration: false,
++			CodexModelsManifestConfig: GroupCodexModelsManifestConfig{Enabled: true, AccountIDs: []int64{1}},
++		}
++		resp, _, err := s.FetchPinnedOpenAIModelsList(context.Background(), group, 3, "")
++		require.NoError(t, err)
++		ids, _ := listIDsAndMap(resp.Body)
++		require.Equal(t, []string{"gpt-6.3-astra", "gpt-reserve"}, ids)
++	})
++
++	t.Run("group model allowlist filters and orders supplemented image models", func(t *testing.T) {
++		group := &Group{
++			ID: 22, Platform: PlatformOpenAI, AllowImageGeneration: true,
++			CodexModelsManifestConfig: GroupCodexModelsManifestConfig{Enabled: true, AccountIDs: []int64{1}},
++			ModelAllowlist:            GroupModelAllowlist{Enabled: true, Models: []string{"gpt-image-2.6-flare", "gpt-6.3-astra"}},
++		}
++		resp, _, err := s.FetchPinnedOpenAIModelsList(context.Background(), group, 3, "")
++		require.NoError(t, err)
++		ids, _ := listIDsAndMap(resp.Body)
++		require.Equal(t, []string{"gpt-image-2.6-flare", "gpt-6.3-astra"}, ids)
++	})
++
++	t.Run("mapped oauth account exposes image aliases and ignores text-target lookalikes", func(t *testing.T) {
++		group := &Group{
++			ID: 23, Platform: PlatformOpenAI, AllowImageGeneration: true,
++			CodexModelsManifestConfig: GroupCodexModelsManifestConfig{Enabled: true, AccountIDs: []int64{3}},
++		}
++		resp, _, err := s.FetchPinnedOpenAIModelsList(context.Background(), group, 3, "")
++		require.NoError(t, err)
++		ids, _ := listIDsAndMap(resp.Body)
++		require.Contains(t, ids, "gpt-6.3-astra")
++		require.Contains(t, ids, "custom-img")
++		require.NotContains(t, ids, "gpt-image-fake")
++		require.NotContains(t, ids, "gpt-image-1")
++	})
++
++	t.Run("api-key only pinned group keeps upstream list authoritative", func(t *testing.T) {
++		group := &Group{
++			ID: 24, Platform: PlatformOpenAI, AllowImageGeneration: true,
++			CodexModelsManifestConfig: GroupCodexModelsManifestConfig{Enabled: true, AccountIDs: []int64{2}},
++		}
++		resp, _, err := s.FetchPinnedOpenAIModelsList(context.Background(), group, 3, "")
++		require.NoError(t, err)
++		ids, _ := listIDsAndMap(resp.Body)
++		require.Equal(t, []string{"gpt-6.3-astra", "gpt-image-2"}, ids)
++	})
++
++	t.Run("mixed api-key and oauth preserves api-key image entry while supplementing missing oauth images", func(t *testing.T) {
++		group := &Group{
++			ID: 25, Platform: PlatformOpenAI, AllowImageGeneration: true,
++			CodexModelsManifestConfig: GroupCodexModelsManifestConfig{Enabled: true, AccountIDs: []int64{2, 1}},
++		}
++		resp, _, err := s.FetchPinnedOpenAIModelsList(context.Background(), group, 3, "")
++		require.NoError(t, err)
++		ids, byID := listIDsAndMap(resp.Body)
++		require.Contains(t, ids, "gpt-image-2")
++		require.Contains(t, ids, "gpt-image-2.6-flare")
++		require.Equal(t, "api-provider", byID["gpt-image-2"]["owned_by"])
++	})
++	require.EqualValues(t, 1, apiCalls.Load())
++}

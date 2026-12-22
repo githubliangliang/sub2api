@@ -1,0 +1,258 @@
+diff --git a/backend/internal/handler/admin/setting_handler_stepup_switch_test.go b/backend/internal/handler/admin/setting_handler_stepup_switch_test.go
+index 676252fc9..cc98b65c4 100644
+--- a/backend/internal/handler/admin/setting_handler_stepup_switch_test.go
++++ b/backend/internal/handler/admin/setting_handler_stepup_switch_test.go
+@@ -4,6 +4,7 @@ import (
+ 	"bytes"
+ 	"context"
+ 	"encoding/json"
++	"log/slog"
+ 	"net/http"
+ 	"net/http/httptest"
+ 	"testing"
+@@ -146,6 +147,28 @@ func TestUpdateSettingsOmittedSecuritySwitchesKeepStoredValues(t *testing.T) {
+ 	require.Equal(t, "true", repo.values[service.SettingKeySessionBindingEnabled])
+ }
+ 
++func TestUpdateSettingsAuditsOnlyExplicitTotpChanges(t *testing.T) {
++	h, repo := newStepUpSwitchTestHandler(t, map[string]string{
++		service.SettingKeyTotpEnabled: "true",
++	})
++	var logs bytes.Buffer
++	previous := slog.Default()
++	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
++	t.Cleanup(func() { slog.SetDefault(previous) })
++
++	rec := doUpdateSettings(t, h, map[string]any{"site_name": "Example"}, nil)
++	require.Equal(t, http.StatusOK, rec.Code)
++	require.Equal(t, "true", repo.values[service.SettingKeyTotpEnabled])
++	require.Contains(t, logs.String(), `"site_name"`)
++	require.NotContains(t, logs.String(), `"totp_enabled"`)
++
++	logs.Reset()
++	rec = doUpdateSettings(t, h, map[string]any{"totp_enabled": false}, nil)
++	require.Equal(t, http.StatusOK, rec.Code)
++	require.Equal(t, "false", repo.values[service.SettingKeyTotpEnabled])
++	require.Contains(t, logs.String(), `"totp_enabled"`)
++}
++
+ // 省略字段在开关本就关闭时同样保持关闭（默认值路径）。
+ func TestUpdateSettingsOmittedSecuritySwitchesKeepDisabled(t *testing.T) {
+ 	h, repo := newStepUpSwitchTestHandler(t, map[string]string{})
+diff --git a/backend/internal/handler/admin/setting_handler_update.go b/backend/internal/handler/admin/setting_handler_update.go
+index 673e08a11..60e15053c 100644
+--- a/backend/internal/handler/admin/setting_handler_update.go
++++ b/backend/internal/handler/admin/setting_handler_update.go
+@@ -515,7 +515,13 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
+ 		return
+ 	}
+ 
+-	// 两个安全开关的请求字段为指针：省略字段=保持现值，避免旧客户端/脚本
++	// totp_enabled 是值类型。省略时持久化层会跳过该键，审计也应使用原值，
++	// 避免将未提交的零值误报为关闭 TOTP。
++	if _, keep := omitted[service.SettingKeyTotpEnabled]; keep {
++		req.TotpEnabled = previousSettings.TotpEnabled
++	}
++
++	// 其余安全开关的请求字段为指针：省略字段=保持现值，避免旧客户端/脚本
+ 	// 用不含新字段的全量 payload 保存设置时把安全开关静默重置。
+ 	sessionBindingEnabled := previousSettings.SessionBindingEnabled
+ 	if req.SessionBindingEnabled != nil {
+diff --git a/frontend/src/views/admin/SettingsView.vue b/frontend/src/views/admin/SettingsView.vue
+index 0db478ce1..1d33d94d6 100644
+--- a/frontend/src/views/admin/SettingsView.vue
++++ b/frontend/src/views/admin/SettingsView.vue
+@@ -1603,6 +1603,7 @@
+                 </div>
+                 <Toggle
+                   v-model="form.totp_enabled"
++                  data-testid="totp-toggle"
+                   :disabled="!form.totp_encryption_key_configured"
+                 />
+               </div>
+@@ -1678,7 +1679,7 @@
+                     {{ t("admin.settings.security.stepUpHint") }}
+                   </p>
+                 </div>
+-                <Toggle v-model="form.step_up_enabled" />
++                <Toggle v-model="form.step_up_enabled" data-testid="step-up-toggle" />
+               </div>
+ 
+               <!-- 会话 IP/UA 绑定 -->
+@@ -11009,6 +11010,22 @@ const claudeSyncedVersionLabel = computed(() => {
+   });
+ });
+ 
++// Other tabs can save this form too. Only send a security switch if the
++// operator changed it since the last successful load or save in this view.
++const securitySwitchKeys = [
++  "totp_enabled",
++  "passkey_enabled",
++  "session_binding_enabled",
++  "step_up_enabled",
++] as const;
++const savedSecuritySwitches = new Map<(typeof securitySwitchKeys)[number], boolean>();
++
++function rememberSecuritySwitches() {
++  for (const key of securitySwitchKeys) {
++    savedSecuritySwitches.set(key, form[key]);
++  }
++}
++
+ async function loadSettings() {
+   loading.value = true;
+   loadFailed.value = false;
+@@ -11185,6 +11202,8 @@ async function loadSettings() {
+       openaiFastPolicyLoaded.value = true;
+     }
+ 
++    rememberSecuritySwitches();
++
+     // Load web search emulation config separately
+     await loadWebSearchConfig();
+   } catch (error: unknown) {
+@@ -11454,10 +11473,6 @@ async function saveSettings() {
+       promo_code_enabled: form.promo_code_enabled,
+       invitation_code_enabled: form.invitation_code_enabled,
+       password_reset_enabled: form.password_reset_enabled,
+-      totp_enabled: form.totp_enabled,
+-      passkey_enabled: form.passkey_enabled,
+-      session_binding_enabled: form.session_binding_enabled,
+-      step_up_enabled: form.step_up_enabled,
+       // 清空数字框时 v-model.number 会得到空串，后端 int 字段解析空串会 400 拒绝整次保存；
+       // 空/非法值回退默认 180（与后端 parseAuditLogRetentionDays("") 语义一致，0 仍表示永久保留）。
+       audit_log_retention_days: Number.isFinite(form.audit_log_retention_days)
+@@ -11809,6 +11824,12 @@ async function saveSettings() {
+     );
+     appendAuthSourceDefaultsToUpdateRequest(payload, authSourceDefaults);
+ 
++    for (const [key, saved] of savedSecuritySwitches) {
++      if (form[key] !== saved) {
++        payload[key] = form[key];
++      }
++    }
++
+     const updated = await settingsStepUp.run(() =>
+       adminAPI.settings.updateSettings(payload),
+     );
+@@ -11818,6 +11839,7 @@ async function saveSettings() {
+         (form as Record<string, unknown>)[key] = value;
+       }
+     }
++    rememberSecuritySwitches();
+     if (updated.openai_oauth_scheduling_rate_multiplier === null) {
+       form.openai_oauth_scheduling_rate_multiplier = null;
+     }
+diff --git a/frontend/src/views/admin/__tests__/SettingsView.spec.ts b/frontend/src/views/admin/__tests__/SettingsView.spec.ts
+index c3dcbfde1..ef2fe5184 100644
+--- a/frontend/src/views/admin/__tests__/SettingsView.spec.ts
++++ b/frontend/src/views/admin/__tests__/SettingsView.spec.ts
+@@ -6,6 +6,7 @@ import enCommon from "@/i18n/locales/en/common";
+ import enSettings from "@/i18n/locales/en/admin/settings";
+ import zhCommon from "@/i18n/locales/zh/common";
+ import zhSettings from "@/i18n/locales/zh/admin/settings";
++import TotpStepUpDialog from "@/components/auth/TotpStepUpDialog.vue";
+ import SettingsView from "../SettingsView.vue";
+ 
+ const {
+@@ -553,6 +554,7 @@ function mountView() {
+     global: {
+       stubs: {
+         AppLayout: AppLayoutStub,
++        AdminAccessKeysSettings: true,
+         Select: SelectStub,
+         Toggle: ToggleStub,
+         Icon: true,
+@@ -814,6 +816,92 @@ describe("admin SettingsView payment visible method controls", () => {
+     expect(wrapper.text()).not.toContain("支付来源");
+   });
+ 
++  it("does not replay stale security switches when saving another tab", async () => {
++    getSettings.mockResolvedValue({
++      ...baseSettingsResponse,
++      step_up_enabled: false,
++      session_binding_enabled: false,
++    });
++    const wrapper = mountView();
++    await flushPromises();
++
++    // Another admin changed these after the page loaded. Model a partial PUT.
++    const current = {
++      ...baseSettingsResponse,
++      totp_enabled: true,
++      step_up_enabled: true,
++      session_binding_enabled: true,
++      passkey_enabled: false,
++    };
++    updateSettings.mockImplementation(async (payload) => ({ ...current, ...payload }));
++    await wrapper.get('[data-testid="compact-home-toggle"]').setValue(true);
++    await wrapper.get("form").trigger("submit.prevent");
++    await flushPromises();
++
++    await openSecurityTab(wrapper);
++    expect(wrapper.get<HTMLInputElement>('[data-testid="totp-toggle"]').element.checked).toBe(true);
++    expect(wrapper.get<HTMLInputElement>('[data-testid="step-up-toggle"]').element.checked).toBe(true);
++    await wrapper.get('[data-testid="compact-home-toggle"]').setValue(false);
++    await wrapper.get("form").trigger("submit.prevent");
++    await flushPromises();
++
++    expect(updateSettings.mock.calls.map(([payload]) => payload.compact_home_enabled)).toEqual([
++      true, false,
++    ]);
++    for (const [payload] of updateSettings.mock.calls) {
++      expect(payload).not.toHaveProperty("totp_enabled");
++      expect(payload).not.toHaveProperty("step_up_enabled");
++      expect(payload).not.toHaveProperty("passkey_enabled");
++      expect(payload).not.toHaveProperty("session_binding_enabled");
++    }
++  });
++
++  it("keeps an explicit step-up disable across verification without replaying TOTP", async () => {
++    getSettings.mockResolvedValue({
++      ...baseSettingsResponse,
++      step_up_enabled: true,
++      totp_enabled: true,
++      totp_encryption_key_configured: true,
++    });
++    const wrapper = mountView();
++    await flushPromises();
++    await openSecurityTab(wrapper);
++    const totp = wrapper.get('[data-testid="totp-toggle"]');
++    await totp.setValue(false);
++    await totp.setValue(true);
++    await wrapper.get('[data-testid="step-up-toggle"]').setValue(false);
++    updateSettings.mockRejectedValueOnce({ reason: "STEP_UP_REQUIRED" });
++    await wrapper.get("form").trigger("submit.prevent");
++    await flushPromises();
++    expect(updateSettings).toHaveBeenCalledTimes(1);
++    const prompt = wrapper.getComponent(TotpStepUpDialog).props("controller");
++    expect(prompt.visible.value).toBe(true);
++    prompt.onVerified();
++    await flushPromises();
++
++    expect(updateSettings).toHaveBeenCalledTimes(2);
++    for (const [payload] of updateSettings.mock.calls) {
++      expect(payload.step_up_enabled).toBe(false);
++      expect(payload).not.toHaveProperty("totp_enabled");
++    }
++  });
++
++  it("retries explicit TOTP edits after a failed save and clears them only on success", async () => {
++    getSettings.mockResolvedValue({ ...baseSettingsResponse, totp_encryption_key_configured: true });
++    const wrapper = mountView();
++    await flushPromises();
++    await openSecurityTab(wrapper);
++    await wrapper.get('[data-testid="totp-toggle"]').setValue(true);
++    updateSettings.mockRejectedValueOnce(new Error("save failed"));
++    for (let i = 0; i < 3; i++) {
++      await wrapper.get("form").trigger("submit.prevent");
++      await flushPromises();
++    }
++    expect(updateSettings.mock.calls.map(([payload]) => payload.totp_enabled)).toEqual([
++      true, true, undefined,
++    ]);
++  });
++
+   it("shows valid passkey RP configuration and persists the sign-in toggle", async () => {
+     const wrapper = mountView();
+ 

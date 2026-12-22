@@ -175,6 +175,10 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 		APIKeyID:  apiKey.ID,
 	}
 	sessionHash := h.gatewayService.GenerateSessionHash(parsedReq)
+	stickyGuard := newStickySessionRollbackGuard(h.gatewayService, sessionHash)
+	defer func() {
+		stickyGuard.RollbackIfUnserved(requestCtx, reqLog)
+	}()
 
 	// 3. Account selection + failover loop
 	fs := NewFailoverState(h.maxAccountSwitches, false)
@@ -217,6 +221,7 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 			}
 		}
 		account := selection.Account
+		stickyGuard.RecordSelection(apiKey.GroupID, selection)
 		setOpsSelectedAccount(c, account.ID, account.Platform)
 
 		// 4. Acquire account concurrency slot
@@ -261,8 +266,11 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 		account = latest
 		selection.Account = latest
 		if selection.ProfitGateActive() {
-			if err := h.gatewayService.BindStickySessionAfterProfitAdmission(admissionCtx, apiKey.GroupID, sessionHash, account.ID); err != nil {
+			bound, err := h.gatewayService.BindAdmittedStickySession(admissionCtx, apiKey.GroupID, sessionHash, account.ID)
+			if err != nil {
 				reqLog.Warn("gateway.responses.bind_sticky_session_after_profit_admission_failed", zap.Int64("account_id", account.ID), zap.Error(err))
+			} else {
+				stickyGuard.RecordPostAdmissionBind(apiKey.GroupID, bound, account.ID)
 			}
 		}
 		accountReleaseFunc = wrapReleaseOnDone(c.Request.Context(), accountReleaseFunc)
@@ -340,6 +348,9 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 				action := fs.HandleFailoverError(requestCtx, h.gatewayService, account.ID, account.Platform, account.GetPoolModeRetryCount(), failoverErr)
 				switch action {
 				case FailoverContinue:
+					if h.gatewayService.ShouldClearStickyAccount(account, reqModel) {
+						stickyGuard.MarkAccountCleared(apiKey.GroupID, account.ID)
+					}
 					continue
 				case FailoverExhausted:
 					h.handleResponsesFailoverExhausted(c, fs.LastFailoverErr, streamStarted)
@@ -354,6 +365,9 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 			if !upstreamErrorAlreadyCommunicated {
 				wroteFallback = h.ensureForwardErrorResponse(c, streamStarted)
 			}
+			if result != nil {
+				stickyGuard.MarkServed()
+			}
 			recordUsage()
 			reqLog.Error("gateway.responses.forward_failed",
 				zap.Int64("account_id", account.ID),
@@ -362,6 +376,16 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 				zap.Error(err),
 			)
 			return
+		}
+
+		stickyGuard.MarkServed()
+		if stickyGuard.ShouldRefreshOnSuccess(apiKey.GroupID, account.ID) {
+			bindCtx, cancelBind := context.WithTimeout(context.WithoutCancel(requestCtx), 5*time.Second)
+			replaceable := stickyGuard.ReplaceableAccountIDs(apiKey.GroupID, account.ID, nil)
+			if bindErr := h.gatewayService.CompleteStickySession(bindCtx, apiKey.GroupID, sessionHash, account.ID, replaceable); bindErr != nil {
+				reqLog.Warn("gateway.responses.bind_sticky_session_failed", zap.Int64("account_id", account.ID), zap.Error(bindErr))
+			}
+			cancelBind()
 		}
 
 		// 6. Record usage

@@ -183,6 +183,33 @@ func TestAccountRepository_SetGrokOAuthErrorIfCredentialsUnchanged_AppliedWrites
 	require.Contains(t, normalized, "SELECT $8, updated.id, NULL, NULL FROM updated")
 }
 
+func TestAccountRepository_SetOpenAIOAuthErrorIfCredentialsUnchanged(t *testing.T) {
+	for _, affected := range []int64{0, 1} {
+		exec := &recordingSQLExecutor{result: rowsAffectedResult(affected)}
+		repo := newAccountRepositoryWithSQL(nil, exec, nil)
+		proxyID := int64(17)
+		applied, err := repo.SetOpenAIOAuthErrorIfCredentialsUnchanged(context.Background(), 42,
+			map[string]any{"access_token": "observed"}, &proxyID, "revoked")
+		require.NoError(t, err)
+		require.Equal(t, affected == 1, applied)
+		if affected == 0 {
+			require.Len(t, exec.execQueries, 1)
+		} else {
+			require.Len(t, exec.execQueries, 2)
+			outboxSQL := normalizeSQLWhitespace(exec.execQueries[1])
+			require.Contains(t, outboxSQL, "INSERT INTO scheduler_outbox")
+			require.Equal(t, []any{service.SchedulerOutboxEventAccountChanged, int64(42)}, exec.execArgs[1])
+		}
+		sql := normalizeSQLWhitespace(exec.execQueries[0])
+		require.Contains(t, sql, "schedulable = FALSE")
+		require.Contains(t, sql, "a.status = $6")
+		require.Contains(t, sql, "json(a.credentials) = json($7)")
+		require.Contains(t, sql, "a.proxy_id IS $8")
+		require.Equal(t, []any{service.StatusError, "revoked", int64(42), service.PlatformOpenAI,
+			service.AccountTypeOAuth, service.StatusActive, `{"access_token":"observed"}`, &proxyID}, exec.execArgs[0])
+	}
+}
+
 func TestAccountRepository_SetGrokOAuthRefreshErrorIfCredentialsUnchanged_UsesAttemptCredentialsAndProxy(t *testing.T) {
 	exec := &recordingSQLExecutor{result: rowsAffectedResult(0)}
 	repo := newAccountRepositoryWithSQL(nil, exec, nil)

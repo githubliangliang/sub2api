@@ -10,6 +10,7 @@ import (
 	"time"
 
 	sqlmock "github.com/DATA-DOG/go-sqlmock"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/stretchr/testify/require"
 	_ "modernc.org/sqlite"
@@ -22,6 +23,43 @@ func TestBuildContentModerationLogWhere_BlockedIncludesAllBlockActions(t *testin
 	sql := strings.Join(where, " AND ")
 	require.Contains(t, sql, "l.action IN ('block', 'keyword_block', 'hash_block')")
 	require.NotContains(t, sql, "l.action = 'block'")
+}
+
+func TestBuildContentModerationLogWhere_ErrorExcludesCyberPolicy(t *testing.T) {
+	where, args := buildContentModerationLogWhere(service.ContentModerationLogFilter{Result: "error"})
+
+	require.Empty(t, args)
+	clause := strings.Join(where, " AND ")
+	require.Contains(t, clause, "l.error <> '' AND l.action <> 'cyber_policy'")
+}
+
+func TestContentModerationRepositoryListErrorExcludesCyberPolicyOnSQLite(t *testing.T) {
+	db, err := sql.Open("sqlite", fmt.Sprintf("file:%s?mode=memory&cache=shared&_time_format=sqlite", t.Name()))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	db.SetMaxOpenConns(1)
+	require.NoError(t, ApplyMigrations(context.Background(), db))
+
+	now := time.Date(2026, 8, 13, 12, 0, 0, 0, time.UTC)
+	_, err = db.Exec(`INSERT INTO content_moderation_logs
+		(user_id, request_id, flagged, action, error, auto_banned, created_at)
+		VALUES
+		(1001, 'req-real-err', 0, 'pass', 'provider timeout', 0, ?),
+		(1001, 'req-cyber-err', 1, 'cyber_policy', 'cyber policy triggered', 0, ?),
+		(1001, 'req-clean', 0, 'pass', '', 0, ?)`,
+		now, now.Add(time.Minute), now.Add(2*time.Minute))
+	require.NoError(t, err)
+
+	repo := NewContentModerationRepository(db)
+	items, pageResult, err := repo.ListLogs(context.Background(), service.ContentModerationLogFilter{
+		Result:     "error",
+		Pagination: pagination.PaginationParams{Page: 1, PageSize: 10},
+	})
+	require.NoError(t, err)
+	require.NotNil(t, pageResult)
+	require.Equal(t, int64(1), pageResult.Total)
+	require.Len(t, items, 1)
+	require.Equal(t, "req-real-err", items[0].RequestID)
 }
 
 func TestContentModerationRepositoryCountFlaggedByUserSinceRunsOnSQLite(t *testing.T) {

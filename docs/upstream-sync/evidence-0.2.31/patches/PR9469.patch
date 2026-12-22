@@ -1,0 +1,111 @@
+diff --git a/backend/internal/service/openai_codex_version_floor_test.go b/backend/internal/service/openai_codex_version_floor_test.go
+new file mode 100644
+index 000000000..d1c6740bf
+--- /dev/null
++++ b/backend/internal/service/openai_codex_version_floor_test.go
+@@ -0,0 +1,32 @@
++//go:build unit
++
++package service
++
++import (
++	"encoding/json"
++	"testing"
++
++	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
++	"github.com/stretchr/testify/require"
++)
++
++// 内置常量是同步失败或停滞时的出站版本，必须满足随网关内嵌的每个官方模型描述的最低客户端版本，
++// 否则这些模型在同步不可用时会按旧客户端被对待（#9427：6.3 Astra 要求 0.177.0，常量曾停在 0.146.0）。
++func TestCodexCLIVersionMeetsEmbeddedModelMinimums(t *testing.T) {
++	descriptors := map[string][]byte{
++		"codex_gpt63_astra.json": openai.CodexGPT63AstraMetadata,
++		"codex_gpt62_sol.json":   openai.CodexGPT62SolMetadata,
++		"codex_gpt62_astra.json": openai.CodexGPT62AstraMetadata,
++		"codex_gpt61_sol.json":   openai.CodexGPT61SolMetadata,
++		"codex_gpt61_terra.json": openai.CodexGPT61TerraMetadata,
++	}
++	for name, raw := range descriptors {
++		var descriptor struct {
++			MinimalClientVersion string `json:"minimal_client_version"`
++		}
++		require.NoError(t, json.Unmarshal(raw, &descriptor), name)
++		require.NotEmpty(t, descriptor.MinimalClientVersion, name)
++		require.GreaterOrEqual(t, CompareVersions(codexCLIVersion, descriptor.MinimalClientVersion), 0,
++			"codexCLIVersion %s is below %s minimal_client_version %s", codexCLIVersion, name, descriptor.MinimalClientVersion)
++	}
++}
+diff --git a/backend/internal/service/openai_codex_version_sync_service_test.go b/backend/internal/service/openai_codex_version_sync_service_test.go
+index 76dbfe84d..9780e4362 100644
+--- a/backend/internal/service/openai_codex_version_sync_service_test.go
++++ b/backend/internal/service/openai_codex_version_sync_service_test.go
+@@ -303,11 +303,13 @@ func TestGetOpenAICodexClientVersionPriority(t *testing.T) {
+ 		synced   string
+ 		want     string
+ 	}{
+-		{name: "面板覆写优先", override: "0.150.0", synced: "0.146.0", want: "0.150.0"},
+-		{name: "覆写为空时用同步值", synced: "0.146.0", want: "0.146.0"},
++		{name: "面板覆写优先", override: "0.190.0", synced: "0.180.0", want: "0.190.0"},
++		{name: "面板覆写不受内置常量下限约束", override: "0.150.0", synced: "0.180.0", want: "0.150.0"},
++		{name: "覆写为空时用同步值", synced: "0.180.0", want: "0.180.0"},
+ 		{name: "两者皆空时用内置常量", want: codexCLIVersion},
+-		{name: "非法覆写回退同步值", override: "latest", synced: "0.146.0", want: "0.146.0"},
++		{name: "非法覆写回退同步值", override: "latest", synced: "0.180.0", want: "0.180.0"},
+ 		{name: "非法同步值回退内置常量", synced: "not-a-version", want: codexCLIVersion},
++		{name: "同步值低于内置常量时用内置常量", synced: "0.146.0", want: codexCLIVersion},
+ 	}
+ 
+ 	for _, tt := range tests {
+@@ -489,9 +491,9 @@ func TestGetOpenAICodexCanonicalUserAgentOutboundIdentity(t *testing.T) {
+ 	for _, version := range []struct {
+ 		name, manual, synced, want string
+ 	}{
+-		{"manual", "0.154.0", "0.155.1", "0.154.0"},
+-		{"synced", "", "0.155.1", "0.155.1"},
+-		{"invalid_manual", "latest", "0.155.1", "0.155.1"},
++		{"manual", "0.154.0", "0.180.1", "0.154.0"},
++		{"synced", "", "0.180.1", "0.180.1"},
++		{"invalid_manual", "latest", "0.180.1", "0.180.1"},
+ 		{"default", "", "", codexCLIVersion},
+ 		{"invalid_versions", "latest", "invalid", codexCLIVersion},
+ 	} {
+diff --git a/backend/internal/service/openai_gateway_service.go b/backend/internal/service/openai_gateway_service.go
+index 59efc3cdf..5d33f8c56 100644
+--- a/backend/internal/service/openai_gateway_service.go
++++ b/backend/internal/service/openai_gateway_service.go
+@@ -61,7 +61,7 @@ const (
+ 	// 陈旧版本可能被优先丢弃（HTTP 200 + 流内 server_is_overloaded）；非官方客户端配不出
+ 	// 官方身份时整体回退到本常量，因此它必须跟随官方 CLI 的当前发布版本，
+ 	// 落后多个版本会让这些请求稳定落在被优先丢弃的一侧。
+-	codexCLIVersion = "0.146.0"
++	codexCLIVersion = "0.177.3"
+ 	// Codex 限额快照仅用于后台展示/诊断，不需要每个成功请求都立即落库。
+ 	openAICodexSnapshotPersistMinInterval = 30 * time.Second
+ 	// 配额自动暂停时，超过该时长仍未刷新的 used% 快照视为陈旧，不再据此暂停账号。
+diff --git a/backend/internal/service/setting_gateway_runtime.go b/backend/internal/service/setting_gateway_runtime.go
+index 4e91284c9..96f06bdee 100644
+--- a/backend/internal/service/setting_gateway_runtime.go
++++ b/backend/internal/service/setting_gateway_runtime.go
+@@ -338,7 +338,8 @@ func (s *SettingService) GetOpenAICodexUserAgent(ctx context.Context) string {
+ }
+ 
+ // GetOpenAICodexClientVersion 返回出站声明的 Codex 客户端版本号。
+-// 优先级：管理员在面板覆写的版本 → 自动同步到的官方最新稳定版 → 内置常量。
++// 优先级：管理员在面板覆写的版本 → 自动同步到的官方最新稳定版 → 内置常量；
++// 同步值低于内置常量时按内置常量处理，管理员覆写不受此下限约束。
+ // 上游会按客户端身份进行风控分层，陈旧版本可能被优先丢弃，故该值需保持跟随官方发布；
+ // 自动同步让运维不必为了跟版本而发新版本。
+ func (s *SettingService) GetOpenAICodexClientVersion(ctx context.Context) string {
+@@ -378,6 +379,11 @@ func (s *SettingService) GetOpenAICodexClientVersion(ctx context.Context) string
+ 		version := NormalizeCodexClientVersion(values[SettingKeyOpenAICodexClientVersion])
+ 		if version == "" {
+ 			version = NormalizeCodexClientVersion(values[SettingKeyOpenAICodexClientVersionSynced])
++			// 同步值是某次取到的官方最新稳定版，不应比随网关发布的内置常量还旧；
++			// 更旧说明同步已停滞（例如 GitHub 不可达），继续声明它会让新模型按旧客户端对待。
++			if version != "" && CompareVersions(version, fallback) < 0 {
++				version = fallback
++			}
+ 		}
+ 		if version == "" {
+ 			version = fallback

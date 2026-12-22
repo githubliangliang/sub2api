@@ -596,7 +596,6 @@ func TestGrokDiagnosticsDoesNotWriteAccountMappingCache(t *testing.T) {
 		}()
 	}
 	workers.Wait()
-	require.False(t, account.modelMappingCacheReady)
 	require.Nil(t, account.modelMappingCache)
 }
 

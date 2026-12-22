@@ -1,0 +1,95 @@
+diff --git a/backend/internal/handler/gemini_mixed_models_test.go b/backend/internal/handler/gemini_mixed_models_test.go
+index 70252639c..dbb92c9ba 100644
+--- a/backend/internal/handler/gemini_mixed_models_test.go
++++ b/backend/internal/handler/gemini_mixed_models_test.go
+@@ -141,11 +141,15 @@ func TestGeminiNativeModelsMergesNativeUpstream(t *testing.T) {
+ 
+ type geminiModelsUpstreamCounter struct {
+ 	service.HTTPUpstream
+-	calls int
++	calls     int
++	byAccount map[int64]string
+ }
+ 
+-func (u *geminiModelsUpstreamCounter) Do(_ *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
++func (u *geminiModelsUpstreamCounter) Do(_ *http.Request, _ string, accountID int64, _ int) (*http.Response, error) {
+ 	u.calls++
++	if body, ok := u.byAccount[accountID]; ok {
++		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(body))}, nil
++	}
+ 	return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"models":[{"name":"gemini-4-argon-high"}]}`))}, nil
+ }
+ 
+@@ -363,3 +367,39 @@ func TestGeminiV1BetaListModels_PaginationQueryForwarding(t *testing.T) {
+ 		require.JSONEq(t, upstream.body, rec.Body.String())
+ 	})
+ }
++
++func TestGeminiNativeModelsMixedMappingsUseUnrestrictedSource(t *testing.T) {
++	// The first upstream also offers a tier that its local mapping omits.
++	mapped := service.Account{
++		ID: 1, Platform: service.PlatformGemini, Type: service.AccountTypeAPIKey, Priority: 1,
++		Credentials: map[string]any{"api_key": "a", "model_mapping": map[string]any{"gemini-4-carbon": "gemini-4-carbon"}},
++	}
++	unmapped := service.Account{
++		ID: 2, Platform: service.PlatformGemini, Type: service.AccountTypeAPIKey, Priority: 2,
++		Credentials: map[string]any{"api_key": "b"},
++	}
++	for _, tc := range []struct {
++		name     string
++		accounts []service.Account
++		calls    int
++	}{
++		{"mapped only", []service.Account{mapped}, 0},
++		{"mixed", []service.Account{mapped, unmapped}, 1},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			f := newGeminiDeclaredModelsFixture(t, tc.accounts)
++			f.upstream.byAccount = map[int64]string{
++				1: `{"models":[{"name":"models/gemini-4-carbon"},{"name":"models/gemini-4-carbon-high"}]}`,
++				2: `{"models":[{"name":"models/gemini-4-carbon"}]}`,
++			}
++			c, rec := f.context("/v1beta/models?pageSize=1000", "", service.GroupModelAllowlist{})
++			f.handler.GeminiV1BetaListModels(c)
++			require.Equal(t, http.StatusOK, rec.Code)
++			require.Equal(t, tc.calls, f.upstream.calls)
++			var got gemini.ModelsListResponse
++			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &got))
++			require.Len(t, got.Models, 1)
++			require.Equal(t, "models/gemini-4-carbon", got.Models[0].Name)
++		})
++	}
++}
+diff --git a/backend/internal/service/gemini_models_endpoints.go b/backend/internal/service/gemini_models_endpoints.go
+index 1893808f2..ca024d4c8 100644
+--- a/backend/internal/service/gemini_models_endpoints.go
++++ b/backend/internal/service/gemini_models_endpoints.go
+@@ -129,7 +129,7 @@ func DeclaredModelsCover(declared []string, model string) bool {
+ 	return false
+ }
+ 
+-// SelectAccountForModelsEndpoints 为模型列表与模型详情接口选择账号。
++// SelectAccountForModelsEndpoints 只从未声明模型映射的 Gemini 账号中选择上游目录来源。
+ //
+ // 优先级：
+ //  1. 配置了 api_key 的 API Key 账号
+@@ -140,7 +140,7 @@ func DeclaredModelsCover(declared []string, model string) bool {
+ //  6. Vertex 服务账号（服务账号 JSON 认证，读取 Google 发布方模型列表）
+ //  7. Vertex API Key 账号（列表接口不接受 API Key，只能返回内置列表）
+ //
+-// Vertex 账号排在所有 AI Studio 兼容账号之后，混合分组始终由 AI Studio 兼容账号应答。
++// 在符合条件的账号中，Vertex 账号排在所有 AI Studio 兼容账号之后。
+ // 同级账号按 priority、最近使用时间挑选。DeclaredModelIDs 非空时模型接口按声明的模型应答，不经过选号。
+ func (s *GeminiMessagesCompatService) SelectAccountForModelsEndpoints(ctx context.Context, groupID *int64) (*Account, error) {
+ 	accounts, err := s.listSchedulableAccountsOnce(ctx, groupID, PlatformGemini, true)
+@@ -154,6 +154,10 @@ func (s *GeminiMessagesCompatService) SelectAccountForModelsEndpoints(ctx contex
+ 	var selected *Account
+ 	for i := range accounts {
+ 		acc := &accounts[i]
++		// 避免高优先级账号的上游目录包含其 model_mapping 未公开的模型。
++		if acc.Platform != PlatformGemini || len(acc.GetModelMapping()) != 0 {
++			continue
++		}
+ 		if selected == nil {
+ 			selected = acc
+ 			continue

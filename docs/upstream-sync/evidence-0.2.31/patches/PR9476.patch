@@ -1,0 +1,194 @@
+diff --git a/frontend/src/utils/__tests__/ccswitchImport.spec.ts b/frontend/src/utils/__tests__/ccswitchImport.spec.ts
+index 769d2a3d8..ca6b52ffd 100644
+--- a/frontend/src/utils/__tests__/ccswitchImport.spec.ts
++++ b/frontend/src/utils/__tests__/ccswitchImport.spec.ts
+@@ -130,6 +130,56 @@ describe('ccswitchImport utils', () => {
+     expect(params.has('model')).toBe(false)
+     expect(params.has('config')).toBe(false)
+   })
++
++  it('imports composite keys as Claude Code when Claude Code is chosen', () => {
++    const params = paramsFromDeeplink(
++      buildCcSwitchImportDeeplink({
++        ...baseInput,
++        platform: 'composite',
++        clientType: 'claude'
++      })
++    )
++
++    expect(params.get('app')).toBe('claude')
++    expect(params.get('endpoint')).toBe(baseInput.baseUrl)
++    expect(params.has('model')).toBe(false)
++    expect(params.has('config')).toBe(false)
++  })
++
++  it('imports composite keys as Gemini CLI when Gemini CLI is chosen', () => {
++    const params = paramsFromDeeplink(
++      buildCcSwitchImportDeeplink({
++        ...baseInput,
++        platform: 'composite',
++        clientType: 'gemini'
++      })
++    )
++
++    expect(params.get('app')).toBe('gemini')
++    expect(params.get('endpoint')).toBe(baseInput.baseUrl)
++    expect(params.has('config')).toBe(false)
++  })
++
++  it('imports composite keys as Codex over HTTP when Codex is chosen', () => {
++    const params = paramsFromDeeplink(
++      buildCcSwitchImportDeeplink({
++        ...baseInput,
++        baseUrl: 'https://api.example.com/',
++        platform: 'composite',
++        clientType: 'codex-http'
++      })
++    )
++
++    expect(params.get('app')).toBe('codex')
++    expect(params.get('endpoint')).toBe('https://api.example.com')
++    expect(params.get('model')).toBe(OPENAI_CC_SWITCH_CODEX_MODEL)
++    const payload = JSON.parse(atob(params.get('config') || '')) as { config: string }
++    expect(payload.config).toContain('base_url = "https://api.example.com"')
++    expect(payload.config).toContain(`model = "${OPENAI_CC_SWITCH_CODEX_MODEL}"`)
++    expect(payload.config).toContain('wire_api = "responses"')
++    expect(payload.config).toContain('\nsupports_websockets = false\n')
++    expect(payload.config).toContain('experimental_bearer_token = "sk-test"')
++  })
+ })
+ 
+ describe('CC Switch usage script', () => {
+diff --git a/frontend/src/utils/ccswitchImport.ts b/frontend/src/utils/ccswitchImport.ts
+index 939b3a7aa..803f86604 100644
+--- a/frontend/src/utils/ccswitchImport.ts
++++ b/frontend/src/utils/ccswitchImport.ts
+@@ -74,6 +74,26 @@ export function resolveCcSwitchImportConfig(
+         endpoint: withoutTrailingSlashes(baseUrl),
+         model: OPENAI_CC_SWITCH_CODEX_MODEL
+       }
++    case 'composite':
++      // Composite keys serve /v1/messages, /v1/responses and /v1beta, so the
++      // client chosen in the import dialog decides the CC Switch app.
++      if (clientType === 'gemini') {
++        return {
++          app: 'gemini',
++          endpoint: baseUrl
++        }
++      }
++      if (clientType === 'codex-http' || clientType === 'codex-websocket') {
++        return {
++          app: 'codex',
++          endpoint: withoutTrailingSlashes(baseUrl),
++          model: OPENAI_CC_SWITCH_CODEX_MODEL
++        }
++      }
++      return {
++        app: 'claude',
++        endpoint: baseUrl
++      }
+     case 'gemini':
+       return {
+         app: 'gemini',
+diff --git a/frontend/src/views/user/KeysView.vue b/frontend/src/views/user/KeysView.vue
+index 58c5b379a..32c316c71 100644
+--- a/frontend/src/views/user/KeysView.vue
++++ b/frontend/src/views/user/KeysView.vue
+@@ -1408,15 +1408,27 @@ const showUseKeyModal = ref(false)
+ const showColumnDropdown = ref(false)
+ const pendingCcsRow = ref<ApiKey | null>(null)
+ const selectingCodexTransport = computed(() => pendingCcsRow.value?.group?.platform === 'openai')
+-const ccsClientOptions = computed(() => selectingCodexTransport.value
+-  ? [
++const ccsClientOptions = computed(() => {
++  if (selectingCodexTransport.value) {
++    return [
+       { clientType: 'codex-http', icon: 'terminal', label: 'codexHttp' },
+       { clientType: 'codex-websocket', icon: 'terminal', label: 'codexWebSocket' }
+     ] as const
+-  : [
++  }
++  if (pendingCcsRow.value?.group?.platform === 'composite') {
++    // Composite Responses WebSocket only reaches OpenAI/Grok targets, so Codex
++    // is imported over HTTP (same as the composite Codex config in UseKeyModal).
++    return [
+       { clientType: 'claude', icon: 'terminal', label: 'claudeCode' },
++      { clientType: 'codex-http', icon: 'terminal', label: 'codexHttp' },
+       { clientType: 'gemini', icon: 'sparkles', label: 'geminiCli' }
+-    ] as const)
++    ] as const
++  }
++  return [
++    { clientType: 'claude', icon: 'terminal', label: 'claudeCode' },
++    { clientType: 'gemini', icon: 'sparkles', label: 'geminiCli' }
++  ] as const
++})
+ const selectedKey = ref<ApiKey | null>(null)
+ const copiedKeyId = ref<number | null>(null)
+ const groupSelectorKeyId = ref<number | null>(null)
+@@ -2034,7 +2046,7 @@ const resetRateLimitUsage = async () => {
+ const importToCcswitch = (row: ApiKey) => {
+   const platform = row.group?.platform || 'anthropic'
+ 
+-  if (platform === 'antigravity' || platform === 'openai') {
++  if (platform === 'antigravity' || platform === 'openai' || platform === 'composite') {
+     pendingCcsRow.value = row
+     return
+   }
+diff --git a/frontend/src/views/user/__tests__/KeysView.spec.ts b/frontend/src/views/user/__tests__/KeysView.spec.ts
+index 517b5a00e..90478a3eb 100644
+--- a/frontend/src/views/user/__tests__/KeysView.spec.ts
++++ b/frontend/src/views/user/__tests__/KeysView.spec.ts
+@@ -347,6 +347,52 @@ describe('user KeysView column settings', () => {
+     }
+   })
+ 
++  it.each([
++    { choice: 'claudeCode', app: 'claude' },
++    { choice: 'codexHttp', app: 'codex' },
++    { choice: 'geminiCli', app: 'gemini' },
++  ])('imports a composite key to CC Switch as $app after choosing $choice', async ({ choice, app }) => {
++    listKeys.mockResolvedValueOnce({
++      items: [{ ...createApiKey(), group_id: 1, group: { id: 1, name: 'Composite group', platform: 'composite' } }],
++      total: 1,
++      page: 1,
++      page_size: 20,
++      pages: 1,
++    })
++    const wrapper = await mountView()
++    const open = vi.spyOn(window, 'open').mockReturnValue(null)
++
++    try {
++      await getButtonByText(wrapper, 'keys.importToCcSwitch').trigger('click')
++      expect(wrapper.find('[role="dialog"]').exists()).toBe(true)
++      expect(open).not.toHaveBeenCalled()
++      const dialogText = wrapper.get('[role="dialog"]').text()
++      expect(dialogText).toContain('keys.ccsClientSelect.claudeCode')
++      expect(dialogText).toContain('keys.ccsClientSelect.codexHttp')
++      expect(dialogText).toContain('keys.ccsClientSelect.geminiCli')
++      expect(dialogText).not.toContain('keys.ccsClientSelect.codexWebSocket')
++
++      await getButtonByText(wrapper, `keys.ccsClientSelect.${choice}`).trigger('click')
++      expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
++      expect(open).toHaveBeenCalledTimes(1)
++      const params = new URL(open.mock.calls[0][0] as string).searchParams
++      expect(params.get('app')).toBe(app)
++
++      if (app === 'claude' || app === 'gemini') {
++        expect(params.get('endpoint')).toBe(window.location.origin)
++        expect(params.has('config')).toBe(false)
++      } else {
++        const { config } = JSON.parse(atob(params.get('config') || '')) as { config: string }
++        const [, provider] = config.split('[model_providers.sub2api]\n')
++        expect(provider).toContain('\nsupports_websockets = false\n')
++        expect(provider).toContain(`base_url = "${window.location.origin}"`)
++      }
++    } finally {
++      open.mockRestore()
++      wrapper.unmount()
++    }
++  })
++
+   it.each([
+     { initialStatus: 'quota_exhausted', status: 'active', formStatus: 'active' },
+     { initialStatus: 'inactive', status: 'inactive', formStatus: 'inactive' },

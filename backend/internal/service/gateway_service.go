@@ -512,6 +512,17 @@ type StickySessionAccountCompareBinder interface {
 	CompareAndBindSessionAccountID(ctx context.Context, groupID int64, sessionHash string, accountID int64, replaceableAccountIDs []int64, ttl time.Duration) (bool, error)
 }
 
+// GatewayStickySessionRollbackCache is an optional GatewayCache capability for
+// atomically rolling back a tentative sticky binding written before forwarding.
+type GatewayStickySessionRollbackCache interface {
+	// CompareAndRollbackSessionAccountID checks whether the key still holds
+	// expectedAccountID. When it matches, the key is deleted if restoreAccountID
+	// <= 0, or restored to restoreAccountID preserving remaining TTL (falling
+	// back to fallbackTTL when the key has no positive TTL). When the key holds
+	// any other value, it is left untouched and false is returned.
+	CompareAndRollbackSessionAccountID(ctx context.Context, groupID int64, sessionHash string, expectedAccountID int64, restoreAccountID int64, fallbackTTL time.Duration) (bool, error)
+}
+
 // derefGroupID safely dereferences *int64 to int64, returning 0 if nil
 func derefGroupID(groupID *int64) int64 {
 	if groupID == nil {
@@ -591,6 +602,14 @@ type AccountSelectionResult struct {
 	WaitPlan    *AccountWaitPlan // nil means no wait allowed
 	// stickySessionHit 标记账号来自会话粘性绑定命中，供非高级调度路径回填决策标签。
 	stickySessionHit bool
+	// stickyInitialAccountID 记录选号入口在实际生效分组上观测到的既有粘性绑定账号 ID。
+	stickyInitialAccountID int64
+	// stickyInitialKnown 标记选号入口是否明确观测到了既有绑定状态（命中或确认不存在，非读取失败）。
+	stickyInitialKnown bool
+	// stickySessionCleared 标记本次选号因原绑定账号不可用而主动删除了既有粘性绑定。
+	stickySessionCleared bool
+	// stickySessionBound 标记本次选号在转发前向缓存写入了当前选中账号的临时粘性绑定。
+	stickySessionBound bool
 	// profitGate 携带本次选号真实生效的利润门（无门为 nil）。门安装在调度栈的
 	// 局部 ctx 上，handler 必须经 ContextWithSelectionProfitGate 重放后才能在
 	// 调度栈之外做抢槽后终检与准入后粘性绑定。
@@ -600,6 +619,29 @@ type AccountSelectionResult struct {
 // ProfitGateActive 报告本次选号是否处于利润门之下。
 func (r *AccountSelectionResult) ProfitGateActive() bool {
 	return r != nil && r.profitGate != nil
+}
+
+// StickyInitialAccountID 返回选号入口在实际生效分组上观测到的既有粘性绑定账号 ID。
+func (r *AccountSelectionResult) StickyInitialAccountID() int64 {
+	if r == nil {
+		return 0
+	}
+	return r.stickyInitialAccountID
+}
+
+// StickyInitialKnown 报告选号入口是否明确观测到了既有绑定状态（非缓存读取错误）。
+func (r *AccountSelectionResult) StickyInitialKnown() bool {
+	return r != nil && r.stickyInitialKnown
+}
+
+// StickySessionCleared 报告本次选号是否因既有绑定账号不可用而主动删除了粘性绑定。
+func (r *AccountSelectionResult) StickySessionCleared() bool {
+	return r != nil && r.stickySessionCleared
+}
+
+// StickySessionBound 报告本次选号是否在转发前向缓存写入了临时粘性绑定。
+func (r *AccountSelectionResult) StickySessionBound() bool {
+	return r != nil && r.stickySessionBound
 }
 
 // ClaudeUsage 表示Claude API返回的usage信息
@@ -647,15 +689,17 @@ type ForwardResult struct {
 	ServiceTier                   *string // Observed/final request service speed, recorded in usage logs.
 
 	// 图片生成计费字段（图片生成模型使用）
-	ImageCount         int    // 生成的图片数量
-	ImageSize          string // 最终计费尺寸 "1K", "2K", "4K"
-	ImageInputSize     string // 请求中的原始图片尺寸
-	ImageOutputSize    string // 上游响应中的图片尺寸
-	ImageOutputSizes   []string
-	ImageSizeSource    string
-	ImageSizeBreakdown map[string]int
-	SearchCount        int
-	AudioUsage         *AudioUsage
+	ImageCount int // 生成的图片数量
+	// Gemini 的 ImageCount 可来自模型名兜底，只有实际返回图片时才检查用量明细。
+	geminiImageOutputObserved bool
+	ImageSize                 string // 最终计费尺寸 "1K", "2K", "4K"
+	ImageInputSize            string // 请求中的原始图片尺寸
+	ImageOutputSize           string // 上游响应中的图片尺寸
+	ImageOutputSizes          []string
+	ImageSizeSource           string
+	ImageSizeBreakdown        map[string]int
+	SearchCount               int
+	AudioUsage                *AudioUsage
 }
 
 // GatewayFailureStage identifies which request stage failed. The zero value is
@@ -995,6 +1039,40 @@ func (s *GatewayService) CompleteStickySession(ctx context.Context, groupID *int
 	return nil
 }
 
+type stickySelectionTrackerKey struct{}
+
+type stickySelectionTracker struct {
+	initialAccountID int64
+	initialKnown     bool
+	cleared          bool
+	bound            bool
+}
+
+func withStickySelectionTracker(ctx context.Context) (context.Context, *stickySelectionTracker) {
+	tracker := &stickySelectionTracker{}
+	return context.WithValue(ctx, stickySelectionTrackerKey{}, tracker), tracker
+}
+
+func stickySelectionTrackerFromContext(ctx context.Context) *stickySelectionTracker {
+	if ctx == nil {
+		return nil
+	}
+	tracker, _ := ctx.Value(stickySelectionTrackerKey{}).(*stickySelectionTracker)
+	return tracker
+}
+
+func markStickySelectionCleared(ctx context.Context) {
+	if tracker := stickySelectionTrackerFromContext(ctx); tracker != nil {
+		tracker.cleared = true
+	}
+}
+
+func markStickySelectionBound(ctx context.Context) {
+	if tracker := stickySelectionTrackerFromContext(ctx); tracker != nil {
+		tracker.bound = true
+	}
+}
+
 // bindGatewayStickySessionDuringSelection preserves the normal eager sticky
 // behavior unless a profit gate is installed. Profit-controlled requests bind
 // only after the terminal post-slot check, otherwise a rejected candidate could
@@ -1003,7 +1081,48 @@ func (s *GatewayService) bindGatewayStickySessionDuringSelection(ctx context.Con
 	if gatewayProfitControlGateActive(ctx) {
 		return nil
 	}
-	return s.BindStickySession(ctx, groupID, sessionHash, accountID)
+	if sessionHash == "" || accountID <= 0 || s.cache == nil {
+		return nil
+	}
+	err := s.BindStickySession(ctx, groupID, sessionHash, accountID)
+	if err == nil {
+		markStickySelectionBound(ctx)
+	}
+	return err
+}
+
+// RollbackTentativeStickySession reverts a tentative sticky binding written
+// before forwarding when the request fails without serving the session. Only a
+// key still pointing to expectedAccountID is modified; a binding written by a
+// concurrent request survives untouched. When restoreAccountID > 0, the key is
+// restored to restoreAccountID; otherwise it is deleted.
+func (s *GatewayService) RollbackTentativeStickySession(ctx context.Context, groupID *int64, sessionHash string, expectedAccountID int64, restoreAccountID int64) error {
+	if sessionHash == "" || expectedAccountID <= 0 || s.cache == nil {
+		return nil
+	}
+	if expectedAccountID == restoreAccountID {
+		return nil
+	}
+	gid := derefGroupID(groupID)
+	if cache, ok := s.cache.(GatewayStickySessionRollbackCache); ok {
+		_, err := cache.CompareAndRollbackSessionAccountID(ctx, gid, sessionHash, expectedAccountID, restoreAccountID, stickySessionTTL)
+		return err
+	}
+	current, err := s.cache.GetSessionAccountID(ctx, gid, sessionHash)
+	if err != nil || current != expectedAccountID {
+		return nil
+	}
+	if restoreAccountID > 0 {
+		return s.cache.SetSessionAccountID(ctx, gid, sessionHash, restoreAccountID, stickySessionTTL)
+	}
+	return s.cache.DeleteSessionAccountID(ctx, gid, sessionHash)
+}
+
+// RefreshStickySessionIfBound refreshes the sticky session TTL when the session
+// is still bound to accountID (or writes it when absent), without overwriting a
+// concurrent rebinding to a different account.
+func (s *GatewayService) RefreshStickySessionIfBound(ctx context.Context, groupID *int64, sessionHash string, accountID int64) error {
+	return s.CompleteStickySession(ctx, groupID, sessionHash, accountID, nil)
 }
 
 // BindStickySessionAfterProfitAdmission records a terminally admitted
@@ -1017,14 +1136,16 @@ func (s *GatewayService) BindStickySessionAfterProfitAdmission(ctx context.Conte
 	return err
 }
 
-// BindAdmittedStickySession reports whether a profit-admitted request wrote
-// the binding so its own failed forwarding attempts can be replaced on success.
+// BindAdmittedStickySession reports whether this call wrote a binding to cache
+// so tentative or profit-admitted bindings can be replaced on success or rolled
+// back if forwarding fails before serving.
 func (s *GatewayService) BindAdmittedStickySession(ctx context.Context, groupID *int64, sessionHash string, accountID int64) (bool, error) {
 	if sessionHash == "" || accountID <= 0 || s.cache == nil {
 		return false, nil
 	}
 	if !gatewayProfitControlGateActive(ctx) {
-		return false, s.BindStickySession(ctx, groupID, sessionHash, accountID)
+		err := s.BindStickySession(ctx, groupID, sessionHash, accountID)
+		return err == nil, err
 	}
 	if cache, ok := s.cache.(StickySessionAccountCompareBinder); ok {
 		return cache.CompareAndBindSessionAccountID(ctx, derefGroupID(groupID), sessionHash, accountID, nil, stickySessionTTL)
@@ -1038,7 +1159,14 @@ func (s *GatewayService) BindAdmittedStickySession(ctx context.Context, groupID 
 	if existingAccountID > 0 && existingAccountID != accountID {
 		return false, nil
 	}
-	return false, s.BindStickySession(ctx, groupID, sessionHash, accountID)
+	err = s.BindStickySession(ctx, groupID, sessionHash, accountID)
+	return err == nil, err
+}
+
+// ShouldClearStickyAccount reports whether account is currently unschedulable
+// or model-rate-limited for requestedModel and should clear its sticky binding.
+func (s *GatewayService) ShouldClearStickyAccount(account *Account, requestedModel string) bool {
+	return shouldClearStickySession(account, requestedModel)
 }
 
 // GetCachedSessionAccountID retrieves the account ID bound to a sticky session.

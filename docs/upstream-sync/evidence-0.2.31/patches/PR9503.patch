@@ -1,0 +1,212 @@
+diff --git a/backend/internal/service/openai_gateway_request_body.go b/backend/internal/service/openai_gateway_request_body.go
+index c7cdf694f..14bf971a3 100644
+--- a/backend/internal/service/openai_gateway_request_body.go
++++ b/backend/internal/service/openai_gateway_request_body.go
+@@ -1915,11 +1915,11 @@ func normalizeOpenAIResponseFormatSchemasBody(body []byte) ([]byte, bool, error)
+ }
+ 
+ func normalizeOpenAIResponsesWebSocketCompatibilityBody(body []byte, account *Account, responsesLite bool) ([]byte, bool, error) {
+-	return normalizeOpenAIResponsesCompatibilityBodyWithOptions(body, account, openAIResponsesCompatibilityOptions{ResponsesLite: responsesLite})
++	return normalizeOpenAIResponsesCompatibilityBodyWithOptions(body, account, openAIResponsesCompatibilityOptions{ResponsesLite: responsesLite, WebSocket: true})
+ }
+ 
+ func normalizeOpenAIResponsesWebSocketCompatibilityBodyWithConfig(cfg *config.Config, body []byte, account *Account, responsesLite bool) ([]byte, bool, error) {
+-	return normalizeOpenAIResponsesCompatibilityBodyWithOptions(body, account, openAIResponsesCompatibilityOptions{Config: cfg, ResponsesLite: responsesLite})
++	return normalizeOpenAIResponsesCompatibilityBodyWithOptions(body, account, openAIResponsesCompatibilityOptions{Config: cfg, ResponsesLite: responsesLite, WebSocket: true})
+ }
+ 
+ type openAIResponsesCompatibilityOptions struct {
+@@ -1928,6 +1928,13 @@ type openAIResponsesCompatibilityOptions struct {
+ 	// Compact marks the /responses/compact wire shape, which is left as-is
+ 	// by request-shape compatibility rewrites such as web_search history.
+ 	Compact bool
++	// WebSocket marks a response.create frame forwarded on an upstream
++	// Responses WebSocket. additional_tools declaration ids are kept exactly as
++	// the client sent them there: after a generate:false prewarm on the same
++	// socket, the upstream closes the turn whose ids were compacted. Frames the
++	// HTTP bridge sends over HTTP get the HTTP compaction again (see
++	// compactOpenAIWSHTTPBridgeAdditionalToolsIDs).
++	WebSocket bool
+ }
+ 
+ func normalizeOpenAIResponsesCompatibilityBodyWithOptions(body []byte, account *Account, opts openAIResponsesCompatibilityOptions) ([]byte, bool, error) {
+@@ -1943,11 +1950,13 @@ func normalizeOpenAIResponsesCompatibilityBodyWithOptions(body []byte, account *
+ 		if err != nil {
+ 			return body, false, err
+ 		}
+-		if next, idsChanged, err := normalizeCodexAdditionalToolsIDsBody(normalized); err != nil {
+-			return body, false, err
+-		} else if idsChanged {
+-			normalized = next
+-			changed = true
++		if !opts.WebSocket {
++			if next, idsChanged, err := normalizeCodexAdditionalToolsIDsBody(normalized); err != nil {
++				return body, false, err
++			} else if idsChanged {
++				normalized = next
++				changed = true
++			}
+ 		}
+ 	}
+ 	if next, normalizedReasoningContent, err := normalizeOpenAIResponsesReasoningContentReplay(normalized); err != nil {
+diff --git a/backend/internal/service/openai_ws_additional_tools_ids_test.go b/backend/internal/service/openai_ws_additional_tools_ids_test.go
+new file mode 100644
+index 000000000..5ffc7053b
+--- /dev/null
++++ b/backend/internal/service/openai_ws_additional_tools_ids_test.go
+@@ -0,0 +1,118 @@
++package service
++
++import (
++	"context"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"testing"
++
++	"github.com/Wei-Shaw/sub2api/internal/config"
++	"github.com/gin-gonic/gin"
++	"github.com/stretchr/testify/require"
++	"github.com/tidwall/gjson"
++)
++
++const (
++	testCodexAdditionalToolsUUIDID    = "at_01a27eae-8199-71c3-b9ca-174bb9204d26"
++	testCodexAdditionalToolsCompactID = "at_01a27eae819971c3b9ca174bb9204d26"
++)
++
++// OAuth WebSocket frames keep Codex's hyphenated additional_tools ids (and the
++// matching item_reference ids); the HTTP compatibility path still compacts them.
++func TestOpenAIWSCompatibilityKeepsAdditionalToolsIDs(t *testing.T) {
++	body := []byte(`{"type":"response.create","model":"gpt-5.5","previous_response_id":"resp_prewarm","input":[` +
++		`{"type":"additional_tools","id":"` + testCodexAdditionalToolsUUIDID + `","role":"developer","tools":[{"type":"namespace","name":"functions","description":"","tools":[{"type":"custom","name":"exec","description":"run"}]}]},` +
++		`{"type":"item_reference","id":"` + testCodexAdditionalToolsUUIDID + `"},` +
++		`{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}]}`)
++	account := &Account{Platform: PlatformOpenAI, Type: AccountTypeOAuth}
++
++	for _, normalize := range []struct {
++		name string
++		fn   func([]byte) ([]byte, bool, error)
++	}{
++		{"with_config", func(b []byte) ([]byte, bool, error) {
++			return normalizeOpenAIResponsesWebSocketCompatibilityBodyWithConfig(nil, b, account, true)
++		}},
++		{"without_config", func(b []byte) ([]byte, bool, error) {
++			return normalizeOpenAIResponsesWebSocketCompatibilityBody(b, account, true)
++		}},
++	} {
++		t.Run("ws_"+normalize.name, func(t *testing.T) {
++			out, _, err := normalize.fn(body)
++			require.NoError(t, err)
++			require.Equal(t, testCodexAdditionalToolsUUIDID, gjson.GetBytes(out, "input.0.id").String())
++			require.Equal(t, testCodexAdditionalToolsUUIDID, gjson.GetBytes(out, "input.1.id").String())
++		})
++	}
++
++	t.Run("apikey_ws_and_http_unchanged", func(t *testing.T) {
++		apiKeyAccount := &Account{Platform: PlatformOpenAI, Type: AccountTypeAPIKey}
++		for _, opts := range []openAIResponsesCompatibilityOptions{{WebSocket: true, ResponsesLite: true}, {}} {
++			out, _, err := normalizeOpenAIResponsesCompatibilityBodyWithOptions(body, apiKeyAccount, opts)
++			require.NoError(t, err)
++			require.Equal(t, testCodexAdditionalToolsUUIDID, gjson.GetBytes(out, "input.0.id").String())
++			require.Equal(t, testCodexAdditionalToolsUUIDID, gjson.GetBytes(out, "input.1.id").String())
++		}
++	})
++
++	t.Run("http_still_compacts", func(t *testing.T) {
++		out, changed, err := normalizeOpenAIResponsesCompatibilityBodyWithOptions(body, account, openAIResponsesCompatibilityOptions{})
++		require.NoError(t, err)
++		require.True(t, changed)
++		require.Equal(t, testCodexAdditionalToolsCompactID, gjson.GetBytes(out, "input.0.id").String())
++		require.Equal(t, testCodexAdditionalToolsCompactID, gjson.GetBytes(out, "input.1.id").String())
++	})
++}
++
++// A WebSocket frame bridged to HTTP gets the HTTP compaction of
++// additional_tools ids again for OAuth accounts; API-key accounts are untouched.
++func TestOpenAIWSHTTPBridgeCompactsAdditionalToolsIDsForOAuth(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++	payload := []byte(`{"type":"response.create","model":"gpt-5.5","stream":true,"input":[` +
++		`{"type":"additional_tools","id":"` + testCodexAdditionalToolsUUIDID + `","role":"developer","tools":[{"type":"function","name":"lookup","parameters":{"type":"object"}}]},` +
++		`{"type":"item_reference","id":"` + testCodexAdditionalToolsUUIDID + `"},` +
++		`{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}]}`)
++
++	for _, tc := range []struct {
++		name    string
++		account *Account
++	}{
++		{"oauth", &Account{ID: 101, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Concurrency: 1, Credentials: map[string]any{"access_token": "test-token", "chatgpt_account_id": "acct-test"}}},
++		{"apikey", &Account{ID: 102, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Concurrency: 1}},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			sse := strings.Join([]string{
++				`data: {"type":"response.completed","response":{"id":"resp_ids","model":"gpt-5.5","status":"completed","usage":{"input_tokens":1,"output_tokens":1}}}`,
++				``,
++			}, "\n")
++			upstream := &httpUpstreamRecorder{resp: &http.Response{
++				StatusCode: http.StatusOK,
++				Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
++				Body:       io.NopCloser(strings.NewReader(sse)),
++			}}
++			svc := &OpenAIGatewayService{
++				cfg:          &config.Config{Gateway: config.GatewayConfig{MaxLineSize: defaultMaxLineSize}},
++				httpUpstream: upstream,
++			}
++			c, _ := gin.CreateTestContext(httptest.NewRecorder())
++			c.Request = httptest.NewRequest(http.MethodGet, "/v1/responses", nil)
++
++			_, err := svc.proxyOpenAIWSHTTPBridgeTurn(
++				context.Background(), c, tc.account, "test-token", payload, len(payload),
++				"gpt-5.5", "", "", "", "", 1,
++				nil,
++				func([]byte) error { return nil },
++			)
++			require.NoError(t, err)
++			require.NotEmpty(t, upstream.lastBody)
++			if tc.account.Type == AccountTypeOAuth {
++				require.Equal(t, testCodexAdditionalToolsCompactID, gjson.GetBytes(upstream.lastBody, `input.#(type=="additional_tools").id`).String())
++				require.Equal(t, testCodexAdditionalToolsCompactID, gjson.GetBytes(upstream.lastBody, `input.#(type=="item_reference").id`).String())
++			} else {
++				require.NotContains(t, string(upstream.lastBody), testCodexAdditionalToolsCompactID)
++			}
++		})
++	}
++}
+diff --git a/backend/internal/service/openai_ws_http_bridge.go b/backend/internal/service/openai_ws_http_bridge.go
+index ec4a3ce13..9e4f79d76 100644
+--- a/backend/internal/service/openai_ws_http_bridge.go
++++ b/backend/internal/service/openai_ws_http_bridge.go
+@@ -552,6 +552,9 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
+ 			body = liteBody
+ 		}
+ 	}
++	if body, err = compactOpenAIWSHTTPBridgeAdditionalToolsIDs(account, body); err != nil {
++		return nil, fmt.Errorf("normalize http bridge additional_tools ids: %w", err)
++	}
+ 
+ 	buildUpstreamRequest := func(requestBody []byte) (*http.Request, error) {
+ 		upstreamCtx, releaseUpstreamCtx := detachUpstreamContext(ctx)
+@@ -1097,3 +1100,22 @@ func resolveGrokWSUpstreamModel(account *Account, body []byte, originalModel str
+ 	}
+ 	return upstreamModel
+ }
++
++// compactOpenAIWSHTTPBridgeAdditionalToolsIDs gives a WebSocket frame that the
++// HTTP bridge forwards upstream over HTTP the same additional_tools id
++// compaction an OAuth HTTP request gets in
++// normalizeOpenAIResponsesCompatibilityBodyWithOptions. WebSocket frames keep
++// the client's ids; once bridged, the frame is an HTTP request again.
++func compactOpenAIWSHTTPBridgeAdditionalToolsIDs(account *Account, body []byte) ([]byte, error) {
++	if account == nil || !account.IsOpenAI() || !account.IsOpenAIOAuthLike() {
++		return body, nil
++	}
++	next, changed, err := normalizeCodexAdditionalToolsIDsBody(body)
++	if err != nil {
++		return body, err
++	}
++	if !changed {
++		return body, nil
++	}
++	return next, nil
++}

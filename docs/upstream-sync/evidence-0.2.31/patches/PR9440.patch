@@ -1,0 +1,148 @@
+diff --git a/backend/internal/handler/composite_generic_pool_messages_test.go b/backend/internal/handler/composite_generic_pool_messages_test.go
+index b2f8f2e7d..94989b147 100644
+--- a/backend/internal/handler/composite_generic_pool_messages_test.go
++++ b/backend/internal/handler/composite_generic_pool_messages_test.go
+@@ -554,3 +554,39 @@ func TestCompositePoolMessagesRespectsAllowMessagesDispatch(t *testing.T) {
+ 		require.Empty(t, h.gwUpstream.snapshot())
+ 	})
+ }
++
++func TestCompositePoolMessagesDelegatedReadErrorAfterContent(t *testing.T) {
++	setupOpsErrorLogTestQueue(t, 2)
++	h := newCompositePoolMessagesHarness(t, []*service.Account{poolOpenAIAccount(41304, 41011, 0)})
++	h.group.AllowMessagesDispatch = true
++	h.openAIUpstream.respond = func(compositePoolUpstreamCall, int) *http.Response {
++		const stream = preContentHandlerCreated + `data: {"type":"response.output_text.delta","delta":"partial"}` + "\n\n"
++		return preContentSSEResponse(io.NopCloser(io.MultiReader(strings.NewReader(stream), unexpectedEOFReader{})))
++	}
++
++	body := strings.Replace(poolMessagesBody(), `"stream":false`, `"stream":true`, 1)
++	req, rec := h.newRequest(t, "/v1/messages", body, service.PlatformAnthropic, service.PlatformOpenAI)
++	ops := service.NewOpsService(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
++	router := gin.New()
++	router.POST("/v1/messages", OpsErrorLoggerMiddleware(ops), func(c *gin.Context) {
++		c.Keys = req.Keys
++		h.handler.Messages(c)
++	})
++	router.ServeHTTP(rec, req.Request)
++
++	calls := h.openAIUpstream.snapshot()
++	require.Len(t, calls, 1)
++	require.Equal(t, "/v1/responses", calls[0].Path)
++	require.Equal(t, http.StatusOK, rec.Code)
++	before, last, ok := strings.Cut(rec.Body.String(), "\n\nevent: error\ndata: ")
++	require.True(t, ok)
++	require.Contains(t, before, `"text":"partial"`)
++	require.NotContains(t, before, `"type":"error"`)
++	require.NotContains(t, before, "event: message_stop")
++	require.True(t, strings.HasSuffix(last, "\n\n"))
++	require.JSONEq(t, `{"type":"error","error":{"type":"api_error","message":"Upstream stream interrupted"}}`, last)
++
++	require.Equal(t, int64(1), OpsErrorLogQueueLength())
++	entry := (<-opsErrorLogQueue).entry
++	require.Equal(t, "upstream/provider/upstream_http", entry.ErrorPhase+"/"+entry.ErrorOwner+"/"+entry.ErrorSource)
++}
+diff --git a/backend/internal/service/openai_gateway_messages.go b/backend/internal/service/openai_gateway_messages.go
+index 1332f81a8..899c8401c 100644
+--- a/backend/internal/service/openai_gateway_messages.go
++++ b/backend/internal/service/openai_gateway_messages.go
+@@ -1300,8 +1300,19 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
+ 		return resultWithUsage(), nil
+ 	}
+ 
++	writeInterruptionError := func(readErr error) {
++		if !clientOutputStarted || clientDisconnected || c.Request.Context().Err() != nil {
++			return
++		}
++		if readErr != nil {
++			s.recordOpenAIMessagesStreamUpstreamError(c, account, requestID, "stream_read_error", "OpenAI messages stream read error")
++		}
++		writeAnthropicError(c, http.StatusBadGateway, "api_error", "Upstream stream interrupted")
++	}
++
+ 	// handleScanErr logs scanner errors if meaningful.
+ 	handleScanErr := func(err error) {
++		writeInterruptionError(err)
+ 		if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+ 			logger.L().Warn("openai messages stream: read error",
+ 				zap.Error(err),
+@@ -1322,6 +1333,7 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
+ 			return result, s.newOpenAIStreamFailoverError(c, account, false, requestID, nil, message)
+ 		}
+ 		s.recordOpenAIMessagesStreamUpstreamError(c, account, requestID, "stream_missing_terminal", message)
++		writeInterruptionError(nil)
+ 		return result, fmt.Errorf("stream usage incomplete: missing terminal event")
+ 	}
+ 	processFrame := func(frame openAICompatSSEFrame) bool {
+diff --git a/backend/internal/service/openai_gateway_messages_pre_content_test.go b/backend/internal/service/openai_gateway_messages_pre_content_test.go
+index 5c911ee68..b435fed8c 100644
+--- a/backend/internal/service/openai_gateway_messages_pre_content_test.go
++++ b/backend/internal/service/openai_gateway_messages_pre_content_test.go
+@@ -116,6 +116,67 @@ func TestForwardAsAnthropic_ContentReleasedNeverFailsOver(t *testing.T) {
+ 	require.True(t, start >= 0 && text > start && errEvt > text, "body order: %q", body)
+ }
+ 
++func TestForwardAsAnthropic_InterruptedAfterContent(t *testing.T) {
++	const partial = preContentCreatedFrame + `data: {"type":"response.output_text.delta","delta":"partial"}` + "\n\n"
++	for _, tc := range []struct {
++		name, tail string
++		readErr    error
++		keepalive  int
++	}{
++		{"eof", "", io.EOF, 0},
++		{"eof_with_keepalive", "", io.EOF, 15},
++		{"done_without_terminal", "data: [DONE]\n\n", io.EOF, 0},
++		{"done_with_keepalive", "data: [DONE]\n\n", io.EOF, 15},
++		{"read_error", "", io.ErrUnexpectedEOF, 0},
++		{"read_error_with_keepalive", "", io.ErrUnexpectedEOF, 15},
++		{"upstream_canceled", "", context.Canceled, 0},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			cfg := rawChatCompletionsTestConfig()
++			cfg.Gateway.StreamKeepaliveInterval = tc.keepalive
++			rec, _, err := forwardPreContent(t, cfg, nil, &errTailReader{data: []byte(partial + tc.tail), err: tc.readErr})
++			if tc.readErr == io.EOF {
++				require.ErrorContains(t, err, "missing terminal event")
++			} else {
++				require.ErrorIs(t, err, tc.readErr)
++			}
++			var failoverErr *UpstreamFailoverError
++			require.False(t, errors.As(err, &failoverErr))
++			require.Equal(t, http.StatusOK, rec.Code)
++			before, last, ok := strings.Cut(rec.Body.String(), "\n\nevent: error\ndata: ")
++			require.True(t, ok)
++			require.Contains(t, before, `"text":"partial"`)
++			require.NotContains(t, before, "event: message_stop")
++			require.True(t, strings.HasSuffix(last, "\n\n"))
++			require.JSONEq(t, `{"type":"error","error":{"type":"api_error","message":"Upstream stream interrupted"}}`, last)
++		})
++	}
++}
++
++func TestForwardAsAnthropic_InterruptedAfterClientCancel(t *testing.T) {
++	_, _, body := newPreContentContext()
++	ctx, cancel := context.WithCancel(context.Background())
++	defer cancel()
++	writer := &cancelOnFirstWriteResponseWriter{cancel: cancel}
++	c, _ := gin.CreateTestContext(writer)
++	c.Request = httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/messages", bytes.NewReader(body))
++	stream := preContentCreatedFrame + `data: {"type":"response.output_text.delta","delta":"partial"}` + "\n\n"
++	upstream := &httpUpstreamRecorder{resp: &http.Response{
++		StatusCode: http.StatusOK,
++		Header:     http.Header{"Content-Type": {"text/event-stream"}},
++		Body:       &errTailReader{data: []byte(stream), err: io.ErrUnexpectedEOF},
++	}}
++	svc := &OpenAIGatewayService{cfg: rawChatCompletionsTestConfig(), httpUpstream: upstream}
++	_, err := svc.ForwardAsAnthropic(ctx, c, rawChatCompletionsTestAccount(), body, "", "")
++	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
++	require.ErrorIs(t, ctx.Err(), context.Canceled)
++	require.Contains(t, writer.body.String(), `"text":"partial"`)
++	require.NotContains(t, writer.body.String(), "event: error")
++	require.Zero(t, c.GetInt(OpsUpstreamStatusCodeKey))
++	events, _ := c.Get(OpsUpstreamErrorsKey)
++	require.Empty(t, events)
++}
++
+ func TestForwardAsAnthropic_TerminalBeforeContentReleasesPrelude(t *testing.T) {
+ 	stream := preContentCreatedFrame +
+ 		`data: {"type":"response.completed","response":{"id":"resp_pre","object":"response","model":"gpt-5.4","status":"completed","output":[],"usage":{"input_tokens":3,"output_tokens":0,"total_tokens":3}}}` + "\n\n"

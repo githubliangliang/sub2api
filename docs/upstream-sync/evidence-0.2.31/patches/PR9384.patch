@@ -1,0 +1,1813 @@
+diff --git a/backend/internal/handler/openai_chat_completions.go b/backend/internal/handler/openai_chat_completions.go
+index 088a30f10..9948eacce 100644
+--- a/backend/internal/handler/openai_chat_completions.go
++++ b/backend/internal/handler/openai_chat_completions.go
+@@ -483,7 +483,9 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
+ 					reqLog.Warn("openai_chat_completions.upstream_failover_switching", switchFields...)
+ 					continue
+ 				}
+-				h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, reqModel, false, nil), false, nil, err)
++				if shouldReportOpenAIHTTPAccountFailure(c, err) {
++					h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, reqModel, false, nil), false, nil, err)
++				}
+ 				upstreamErrorAlreadyCommunicated := openAIForwardErrorAlreadyCommunicated(c, writerSizeBeforeForward, err)
+ 				wroteFallback := false
+ 				if !upstreamErrorAlreadyCommunicated {
+diff --git a/backend/internal/handler/openai_deterministic_client_error_test.go b/backend/internal/handler/openai_deterministic_client_error_test.go
+new file mode 100644
+index 000000000..16e11d6b0
+--- /dev/null
++++ b/backend/internal/handler/openai_deterministic_client_error_test.go
+@@ -0,0 +1,178 @@
++package handler
++
++import (
++	"bytes"
++	"errors"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"testing"
++
++	"github.com/Wei-Shaw/sub2api/internal/config"
++	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
++	"github.com/Wei-Shaw/sub2api/internal/service"
++	"github.com/gin-gonic/gin"
++	"github.com/stretchr/testify/require"
++)
++
++type staticOpenAIHTTPUpstream struct {
++	resp *http.Response
++}
++
++func (u *staticOpenAIHTTPUpstream) Do(_ *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
++	return u.resp, nil
++}
++
++func (u *staticOpenAIHTTPUpstream) DoWithTLS(_ *http.Request, _ string, _ int64, _ int, _ *tlsfingerprint.Profile) (*http.Response, error) {
++	return u.resp, nil
++}
++
++func newTestOpenAIGatewayServiceForHandler(upstream service.HTTPUpstream) *service.OpenAIGatewayService {
++	return service.NewOpenAIGatewayService(
++		nil, nil, nil, nil, nil, nil, nil,
++		&config.Config{},
++		nil, nil, nil, nil, nil,
++		upstream,
++		nil, nil, nil, nil, nil, nil, nil, nil,
++	)
++}
++
++func TestShouldReportOpenAIHTTPAccountFailure_SkipsRequestScopedClientErrors(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++
++	t.Run("request scoped client error is not reported as account failure", func(t *testing.T) {
++		c, _ := gin.CreateTestContext(httptest.NewRecorder())
++		service.MarkOpsRequestScopedError(c, "invalid_request_error")
++		require.False(t, shouldReportOpenAIHTTPAccountFailure(c, errors.New("non-streaming openai protocol error: bad request")))
++	})
++
++	t.Run("non-request-scoped upstream error is reported as account failure", func(t *testing.T) {
++		c, _ := gin.CreateTestContext(httptest.NewRecorder())
++		require.True(t, shouldReportOpenAIHTTPAccountFailure(c, errors.New("non-streaming openai protocol error: upstream failure")))
++	})
++
++	t.Run("nil error is not reported", func(t *testing.T) {
++		c, _ := gin.CreateTestContext(httptest.NewRecorder())
++		require.False(t, shouldReportOpenAIHTTPAccountFailure(c, nil))
++	})
++}
++
++func TestOpsErrorLoggerMiddleware_OpenAINonStreamingSSEDeterministic400AttributedToClient(t *testing.T) {
++	setupOpsErrorLogTestQueue(t, 1)
++	gin.SetMode(gin.TestMode)
++
++	sseBody := strings.Join([]string{
++		"event: error",
++		`data: {"type":"error","error":{"type":"invalid_request_error","message":"Response input messages must contain the word 'json' in some form to use 'text.format' of type 'json_object'."}}`,
++		"",
++		"data: [DONE]",
++		"",
++	}, "\n")
++
++	svc := newTestOpenAIGatewayServiceForHandler(&staticOpenAIHTTPUpstream{resp: &http.Response{
++		StatusCode: http.StatusOK,
++		Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
++		Body:       io.NopCloser(strings.NewReader(sseBody)),
++	}})
++	ops := service.NewOpsService(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
++
++	router := gin.New()
++	router.Use(OpsErrorLoggerMiddleware(ops))
++	router.POST("/v1/responses", func(c *gin.Context) {
++		// Prior failover upstream error context must not override request-scoped client attribution.
++		service.SetOpsUpstreamError(c, http.StatusUnauthorized, "token_revoked", "")
++		account := &service.Account{
++			ID:          14305,
++			Platform:    service.PlatformOpenAI,
++			Type:        service.AccountTypeOAuth,
++			Status:      service.StatusActive,
++			Schedulable: true,
++			Credentials: map[string]any{
++				"access_token": "tok-test",
++			},
++		}
++		_, err := svc.Forward(c.Request.Context(), c, account, []byte(`{"model":"gpt-5.4","stream":false,"input":"hello","text":{"format":{"type":"json_object"}}}`))
++		require.Error(t, err)
++		require.False(t, shouldReportOpenAIHTTPAccountFailure(c, err))
++	})
++
++	req := httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader([]byte(`{"model":"gpt-5.4","stream":false}`)))
++	req.Header.Set("Content-Type", "application/json")
++	rec := httptest.NewRecorder()
++	router.ServeHTTP(rec, req)
++
++	require.Equal(t, http.StatusBadRequest, rec.Code)
++	require.Contains(t, rec.Body.String(), `"invalid_request_error"`)
++	require.Contains(t, rec.Body.String(), "json_object")
++
++	require.Equal(t, int64(1), OpsErrorLogQueueLength())
++	entry := (<-opsErrorLogQueue).entry
++	require.Equal(t, http.StatusBadRequest, entry.StatusCode)
++	require.Equal(t, "invalid_request_error", entry.ErrorType)
++	require.Equal(t, "request", entry.ErrorPhase)
++	require.Equal(t, "client", entry.ErrorOwner)
++	require.Equal(t, "P3", entry.Severity)
++}
++
++func TestOpsErrorLoggerMiddleware_OpenAIStreamingDeterministic400CodeOnlyAttributedToClient(t *testing.T) {
++	setupOpsErrorLogTestQueue(t, 1)
++	gin.SetMode(gin.TestMode)
++
++	sseBody := strings.Join([]string{
++		"event: response.failed",
++		`data: {"type":"response.failed","response":{"id":"resp_stream_400","object":"response","model":"gpt-5.4","status":"failed","output":[],"error":{"code":"invalid_prompt","message":"Response input messages must contain the word 'json' in some form to use 'text.format' of type 'json_object'."}}}`,
++		"",
++		"data: [DONE]",
++		"",
++	}, "\n")
++
++	svc := newTestOpenAIGatewayServiceForHandler(&staticOpenAIHTTPUpstream{resp: &http.Response{
++		StatusCode: http.StatusOK,
++		Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
++		Body:       io.NopCloser(strings.NewReader(sseBody)),
++	}})
++	ops := service.NewOpsService(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
++
++	router := gin.New()
++	router.Use(OpsErrorLoggerMiddleware(ops))
++	router.POST("/v1/responses", func(c *gin.Context) {
++		account := &service.Account{
++			ID:          14306,
++			Platform:    service.PlatformOpenAI,
++			Type:        service.AccountTypeOAuth,
++			Status:      service.StatusActive,
++			Schedulable: true,
++			Credentials: map[string]any{"access_token": "tok-test"},
++		}
++		_, err := svc.Forward(c.Request.Context(), c, account, []byte(`{"model":"gpt-5.4","stream":true,"input":"hello","text":{"format":{"type":"json_object"}}}`))
++		require.Error(t, err)
++		require.False(t, shouldReportOpenAIHTTPAccountFailure(c, err))
++	})
++
++	req := httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader([]byte(`{"model":"gpt-5.4","stream":true}`)))
++	req.Header.Set("Content-Type", "application/json")
++	rec := httptest.NewRecorder()
++	router.ServeHTTP(rec, req)
++
++	require.Equal(t, int64(1), OpsErrorLogQueueLength())
++	entry := (<-opsErrorLogQueue).entry
++	require.Equal(t, http.StatusBadRequest, entry.StatusCode)
++	require.Equal(t, "invalid_request_error", entry.ErrorType)
++	require.Equal(t, "request", entry.ErrorPhase)
++	require.Equal(t, "client", entry.ErrorOwner)
++	require.Equal(t, "P3", entry.Severity)
++}
++
++func TestSetOpsSelectedAccount_ClearsRequestScopedErrorMark(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++	c, _ := gin.CreateTestContext(httptest.NewRecorder())
++	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
++
++	service.MarkOpsRequestScopedError(c, "invalid_request_error")
++	require.True(t, service.IsOpsRequestScopedError(c))
++
++	setOpsSelectedAccount(c, 99, service.PlatformOpenAI)
++	require.False(t, service.IsOpsRequestScopedError(c))
++	require.True(t, shouldReportOpenAIHTTPAccountFailure(c, errors.New("upstream error: 502")))
++}
+diff --git a/backend/internal/handler/openai_embeddings.go b/backend/internal/handler/openai_embeddings.go
+index e60672668..5b3f111e5 100644
+--- a/backend/internal/handler/openai_embeddings.go
++++ b/backend/internal/handler/openai_embeddings.go
+@@ -256,7 +256,9 @@ func (h *OpenAIGatewayHandler) Embeddings(c *gin.Context) {
+ 				reqLog.Warn("openai_embeddings.upstream_failover_switching", switchFields...)
+ 				continue
+ 			}
+-			h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, reqModel, false, result), false, nil, err)
++			if shouldReportOpenAIHTTPAccountFailure(c, err) {
++				h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, reqModel, false, result), false, nil, err)
++			}
+ 			if c.Writer.Size() == writerSizeBeforeForward {
+ 				h.errorResponse(c, http.StatusBadGateway, "upstream_error", "Upstream request failed")
+ 			}
+diff --git a/backend/internal/handler/openai_gateway_handler.go b/backend/internal/handler/openai_gateway_handler.go
+index c68e9f37b..965045dfc 100644
+--- a/backend/internal/handler/openai_gateway_handler.go
++++ b/backend/internal/handler/openai_gateway_handler.go
+@@ -87,6 +87,13 @@ func shouldReportOpenAIWSProxyAccountFailure(err error) bool {
+ 		!errors.Is(err, service.ErrResponsesWSBridgeHistoryLimit) && !service.IsOpenAIWSSessionPreemptedError(err)
+ }
+ 
++// shouldReportOpenAIHTTPAccountFailure excludes deterministic client request
++// errors and account-neutral rejections so malformed or policy-blocked requests
++// do not inflate healthy accounts' scheduler error rates.
++func shouldReportOpenAIHTTPAccountFailure(c *gin.Context, err error) bool {
++	return err != nil && !shouldSkipOpenAIAccountFailureReport(c, err)
++}
++
+ // openAIWSIngressEndedByClient reports whether a finished ingress WebSocket turn
+ // ended the way a healthy client ends one, rather than through an upstream or
+ // account fault.
+@@ -1255,7 +1262,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
+ 					reqLog.Warn("openai.upstream_failover_switching", failoverSwitchFields...)
+ 					continue
+ 				}
+-				if !shouldSkipOpenAIAccountFailureReport(c, err) {
++				if shouldReportOpenAIHTTPAccountFailure(c, err) {
+ 					h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, forwardModel, requireCompact, result), false, nil, err)
+ 				}
+ 				upstreamErrorAlreadyCommunicated := openAIForwardErrorAlreadyCommunicated(c, writerSizeBeforeForward, err)
+@@ -1302,7 +1309,7 @@ func shouldSkipOpenAIAccountFailureReport(c *gin.Context, err error) bool {
+ 	if err == nil {
+ 		return false
+ 	}
+-	if service.HasOpsClientBusinessLimited(c) || openaivideo.IsAccountNeutralError(err) || service.IsReasoningEffortPolicyDenied(err) {
++	if service.IsOpsRequestScopedError(c) || service.HasOpsClientBusinessLimited(c) || openaivideo.IsAccountNeutralError(err) || service.IsReasoningEffortPolicyDenied(err) {
+ 		return true
+ 	}
+ 	var fastBlocked *service.OpenAIFastBlockedError
+@@ -1915,7 +1922,9 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
+ 					submitMessagesUsage(result)
+ 					return
+ 				}
+-				h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, currentRoutingModel, false, result), false, nil, err)
++				if shouldReportOpenAIHTTPAccountFailure(c, err) {
++					h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, currentRoutingModel, false, result), false, nil, err)
++				}
+ 				wroteFallback := h.ensureAnthropicErrorResponse(c, streamStarted)
+ 				reqLog.Warn("openai_messages.forward_failed",
+ 					zap.Int64("account_id", account.ID),
+diff --git a/backend/internal/handler/ops_error_logger.go b/backend/internal/handler/ops_error_logger.go
+index 551908ef3..f84cc2fc7 100644
+--- a/backend/internal/handler/ops_error_logger.go
++++ b/backend/internal/handler/ops_error_logger.go
+@@ -473,6 +473,7 @@ func setOpsSelectedAccount(c *gin.Context, accountID int64, platform ...string)
+ 	service.ClearOpsUpstreamModel(c)
+ 	service.ClearOpsUpstreamEndpoint(c)
+ 	service.ClearActualOpenAIUpstreamEndpoint(c)
++	service.SetOpsLocalErrorType(c, "", "")
+ 	c.Set(opsAccountIDKey, accountID)
+ 	if c.Request != nil {
+ 		ctx := context.WithValue(c.Request.Context(), ctxkey.AccountID, accountID)
+@@ -1144,6 +1145,9 @@ func OpsErrorLoggerMiddleware(ops *service.OpsService) gin.HandlerFunc {
+ 		if status < 400 {
+ 			if parsed.StreamFailure {
+ 				status = inferStreamFailureStatus(c, parsed)
++				if service.IsOpsRequestScopedError(c) && status >= http.StatusInternalServerError {
++					status = http.StatusBadRequest
++				}
+ 			} else {
+ 				// A marked in-band error is a visible request failure even though its
+ 				// wire status is already 200. Otherwise retain recovered attempts as a
+@@ -1207,12 +1211,18 @@ func OpsErrorLoggerMiddleware(ops *service.OpsService) gin.HandlerFunc {
+ 			}
+ 		}
+ 
+-		// Google 格式错误体没有 type 字段：按网关回写时登记的错误类型补齐。
+-		if errType, code := service.OpsLocalErrorType(c); errType != "" && !parsed.StreamFailure &&
+-			(parsed.ErrorType == "" || parsed.ErrorType == "api_error") {
+-			parsed.ErrorType = errType
+-			if code != "" {
+-				parsed.Code = code
++		// Google 格式错误体没有 type 字段，或请求级客户端失败携带非标准类型：按网关回写时登记的错误类型补齐。
++		if errType, code := service.OpsLocalErrorType(c); errType != "" {
++			if service.IsOpsRequestScopedError(c) && (parsed.StreamFailure || !isKnownOpsErrorType(parsed.ErrorType) || parsed.ErrorType == "api_error") {
++				parsed.ErrorType = errType
++				if code != "" && parsed.Code == "" {
++					parsed.Code = code
++				}
++			} else if !parsed.StreamFailure && (parsed.ErrorType == "" || parsed.ErrorType == "api_error") {
++				parsed.ErrorType = errType
++				if code != "" {
++					parsed.Code = code
++				}
+ 			}
+ 		}
+ 		normalizedType := normalizeOpsErrorType(parsed.ErrorType, parsed.Code)
+diff --git a/backend/internal/service/grok_response_model_audit_test.go b/backend/internal/service/grok_response_model_audit_test.go
+index bda076a55..8a05edb67 100644
+--- a/backend/internal/service/grok_response_model_audit_test.go
++++ b/backend/internal/service/grok_response_model_audit_test.go
+@@ -477,7 +477,7 @@ func grokAuditReadBufferedPriors(t *testing.T, account *Account, sse string) (st
+ 	t.Helper()
+ 	c, _ := grokAuditContext("/v1/messages")
+ 	resp := grokAuditHTTPResponse("text/event-stream", sse)
+-	response, _, _, prior, err := (&OpenAIGatewayService{}).readOpenAICompatBufferedTerminal(resp, c, account, "openai messages buffered", "req-bound")
++	response, _, _, prior, _, _, err := (&OpenAIGatewayService{}).readOpenAICompatBufferedTerminal(resp, c, account, "openai messages buffered", "req-bound")
+ 	require.NoError(t, err)
+ 	require.NotNil(t, response)
+ 	return response.Model, prior
+diff --git a/backend/internal/service/openai_compact_stream_bridge.go b/backend/internal/service/openai_compact_stream_bridge.go
+index f28bc8fad..e656ce9e7 100644
+--- a/backend/internal/service/openai_compact_stream_bridge.go
++++ b/backend/internal/service/openai_compact_stream_bridge.go
+@@ -133,10 +133,28 @@ func writeOpenAICompactSSEFailureWithCode(c *gin.Context, statusCode int, code,
+ }
+ 
+ func writeOpenAICompactSSEFailureEvent(c *gin.Context, statusCode int, opsErrType, code, message string) {
++	writeOpenAICompactSSEFailureEventWithOptions(c, statusCode, opsErrType, code, message, false)
++}
++
++func writeOpenAICompactSSERequestScopedFailureEvent(c *gin.Context, statusCode int, opsErrType, code, message string) {
++	writeOpenAICompactSSEFailureEventWithOptions(c, statusCode, opsErrType, code, message, true)
++}
++
++func writeOpenAICompactSSEFailureEventWithOptions(c *gin.Context, statusCode int, opsErrType, code, message string, requestScoped bool) {
+ 	if c == nil {
+ 		return
+ 	}
+-	MarkOpsStreamError(c, opsErrType, message, statusCode)
++	if requestScoped {
++		MarkOpsStreamErrorValue(c, OpsStreamError{
++			ErrType:        opsErrType,
++			Code:           code,
++			Message:        message,
++			IntendedStatus: statusCode,
++			RequestScoped:  true,
++		})
++	} else {
++		MarkOpsStreamError(c, opsErrType, message, statusCode)
++	}
+ 	model := ""
+ 	if c.Request != nil {
+ 		ctx := c.Request.Context()
+diff --git a/backend/internal/service/openai_embeddings.go b/backend/internal/service/openai_embeddings.go
+index 647d3818c..32fdb306c 100644
+--- a/backend/internal/service/openai_embeddings.go
++++ b/backend/internal/service/openai_embeddings.go
+@@ -152,6 +152,9 @@ func (s *OpenAIGatewayService) ForwardEmbeddings(
+ 			}
+ 			return nil, &UpstreamFailoverError{StatusCode: resp.StatusCode, ResponseBody: respBody, RetryableOnSameAccount: retryableOnSameAccount}
+ 		}
++		if isOpenAIDeterministicClientError(resp.StatusCode) {
++			MarkOpsRequestScopedError(c, openAIUpstreamClientErrorFallbackType)
++		}
+ 		writeOpenAIEmbeddingsUpstreamResponse(c, resp, respBody, s.responseHeaderFilter)
+ 		return nil, fmt.Errorf("upstream returned status %d", resp.StatusCode)
+ 	}
+diff --git a/backend/internal/service/openai_gateway_buffered_hosted_items_test.go b/backend/internal/service/openai_gateway_buffered_hosted_items_test.go
+index d137fe14e..ae891793e 100644
+--- a/backend/internal/service/openai_gateway_buffered_hosted_items_test.go
++++ b/backend/internal/service/openai_gateway_buffered_hosted_items_test.go
+@@ -132,7 +132,7 @@ func TestReadOpenAICompatBufferedTerminal_EmptyTerminalOutputGainsHostedItems(t
+ 	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+ 	account := &Account{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Concurrency: 1}
+ 
+-	response, _, acc, _, err := (&OpenAIGatewayService{}).readOpenAICompatBufferedTerminal(
++	response, _, acc, _, _, _, err := (&OpenAIGatewayService{}).readOpenAICompatBufferedTerminal(
+ 		bufferedHostedItemsSSEResponse(bufferedHostedItemsSSE), c, account, "openai chat buffered", "req-1")
+ 	require.NoError(t, err)
+ 	require.NotNil(t, response)
+@@ -160,7 +160,7 @@ func TestReadOpenAICompatBufferedTerminal_HostedItemsWithoutOutputIndexKeepArriv
+ 		bufferedHostedItemsCompleted,
+ 	)
+ 
+-	response, _, _, _, err := (&OpenAIGatewayService{}).readOpenAICompatBufferedTerminal(
++	response, _, _, _, _, _, err := (&OpenAIGatewayService{}).readOpenAICompatBufferedTerminal(
+ 		bufferedHostedItemsSSEResponse(sse), c, account, "openai chat buffered", "req-1")
+ 	require.NoError(t, err)
+ 
+@@ -352,7 +352,7 @@ func readBufferedOutputItems(t *testing.T, sse string) []string {
+ 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+ 	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+ 	account := &Account{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Concurrency: 1}
+-	response, _, _, _, err := (&OpenAIGatewayService{}).readOpenAICompatBufferedTerminal(
++	response, _, _, _, _, _, err := (&OpenAIGatewayService{}).readOpenAICompatBufferedTerminal(
+ 		bufferedHostedItemsSSEResponse(sse), c, account, "openai chat buffered", "req-1")
+ 	require.NoError(t, err)
+ 	require.NotNil(t, response)
+diff --git a/backend/internal/service/openai_gateway_chat_completions.go b/backend/internal/service/openai_gateway_chat_completions.go
+index 4569d17e1..6dea9c874 100644
+--- a/backend/internal/service/openai_gateway_chat_completions.go
++++ b/backend/internal/service/openai_gateway_chat_completions.go
+@@ -735,7 +735,7 @@ func (s *OpenAIGatewayService) handleChatBufferedStreamingResponse(
+ ) (*OpenAIForwardResult, error) {
+ 	requestID := resp.Header.Get("x-request-id")
+ 
+-	finalResponse, usage, acc, priorModels, err := s.readOpenAICompatBufferedTerminal(resp, c, account, "openai chat_completions buffered", requestID)
++	finalResponse, usage, acc, priorModels, terminalEventType, terminalRawPayload, err := s.readOpenAICompatBufferedTerminal(resp, c, account, "openai chat_completions buffered", requestID)
+ 	if err != nil {
+ 		return nil, s.newOpenAICompatBufferedReadFailoverError(c, account, resp, requestID, err)
+ 	}
+@@ -752,7 +752,10 @@ func (s *OpenAIGatewayService) handleChatBufferedStreamingResponse(
+ 	observer.Observe(finalResponse.Model, true)
+ 	observer.ObserveServiceTier(finalResponse.ServiceTier, true)
+ 	if strings.TrimSpace(finalResponse.Status) == "failed" {
+-		payload, _ := json.Marshal(gin.H{"type": "response.failed", "response": finalResponse})
++		payload := terminalRawPayload
++		if len(payload) == 0 {
++			payload, _ = json.Marshal(gin.H{"type": "response.failed", "response": finalResponse})
++		}
+ 		// cyber_policy 致命不可重试：不 failover，以 Chat Completions 错误格式回写（F4），
+ 		// 标记供 handler 事后写风控/邮件/tokens=0 用量行。
+ 		if hit, code, msg := detectOpenAICyberPolicy(payload); hit {
+@@ -772,16 +775,20 @@ func (s *OpenAIGatewayService) handleChatBufferedStreamingResponse(
+ 			return nil, fmt.Errorf("openai cyber_policy: %s", msg)
+ 		}
+ 		message := openAICompatFailedResponseMessage(finalResponse)
+-		if openAIStreamFailedEventShouldFailover(payload, message) {
++		shouldFailover := openAIStreamFailedEventShouldFailover(payload, message)
++		if strings.TrimSpace(terminalEventType) == "error" {
++			shouldFailover = openAIStreamErrorEventShouldFailover(payload, message)
++		}
++		if shouldFailover {
+ 			return nil, s.newOpenAIStreamFailoverErrorWithModel(c, account, false, requestID, payload, message, upstreamModel, resp.Header)
+ 		}
+ 		MarkOpenAIUpstreamSafetyEvent(c, http.StatusOK, payload, resp.Header.Get("x-request-id"))
+-		message = s.recordOpenAIStreamUpstreamError(c, account, false, requestID, "http_error", payload, message)
+ 		// response.failed 到达在 HTTP 200 SSE 流上，无真实 HTTP 错误码；统一走语义
+ 		// 状态推断 + body 归一化（与 /v1/responses 路径一致），使按错误码配置的规则可命中。
+ 		if status, errType, errMsg, matched := applyOpenAIStreamFailedErrorPassthroughRule(
+ 			c, account.Platform, payload, message,
+ 		); matched {
++			message = s.recordOpenAIStreamUpstreamError(c, account, false, requestID, "http_error", payload, message)
+ 			if errMsg == "" {
+ 				errMsg = message
+ 			}
+@@ -789,6 +796,15 @@ func (s *OpenAIGatewayService) handleChatBufferedStreamingResponse(
+ 			writeChatCompletionsError(c, status, errType, errMsg)
+ 			return nil, fmt.Errorf("upstream response failed (passthrough): %s", errMsg)
+ 		}
++		if isOpenAIStreamDeterministicClientError(payload, message) {
++			clientMsg := s.sanitizeOpenAICompatClientErrorMessage(c, account, message)
++			MarkOpsRequestScopedError(c, openAIUpstreamClientErrorFallbackType)
++			setOpsUpstreamError(c, http.StatusBadRequest, clientMsg, "")
++			MarkResponseCommitted(c)
++			writeChatCompletionsError(c, http.StatusBadRequest, openAIUpstreamClientErrorFallbackType, clientMsg)
++			return nil, fmt.Errorf("upstream response failed: %s", clientMsg)
++		}
++		message = s.recordOpenAIStreamUpstreamError(c, account, false, requestID, "http_error", payload, message)
+ 		writeChatCompletionsError(c, http.StatusBadGateway, "upstream_error", message)
+ 		return nil, fmt.Errorf("upstream response failed: %s", message)
+ 	}
+@@ -1041,18 +1057,26 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
+ 			}
+ 			MarkOpenAIUpstreamSafetyEvent(c, http.StatusOK, payloadBytes, requestID)
+ 			s.handleOpenAIStreamTerminalAccountSideEffects(c, account, payloadBytes, message, resp.Header, upstreamModel)
+-			message = s.recordOpenAIStreamUpstreamError(c, account, false, requestID, "http_error", payloadBytes, message)
+-			defaultStatus, defaultErrType, defaultMsg := http.StatusBadGateway, "upstream_error", message
++			defaultStatus, defaultErrType := http.StatusBadGateway, "upstream_error"
++			var defaultMsg string
+ 			// 统一走语义状态推断 + body 归一化（与 /v1/responses 路径一致），
+ 			// 使按错误码配置的透传规则可命中。
+ 			if status, errType, errMsg, matched := applyOpenAIStreamFailedErrorPassthroughRule(
+ 				c, account.Platform, payloadBytes, message,
+ 			); matched {
+-				if errMsg == "" {
+-					errMsg = defaultMsg
++				defaultMsg = s.recordOpenAIStreamUpstreamError(c, account, false, requestID, "http_error", payloadBytes, message)
++				if errMsg != "" {
++					defaultMsg = errMsg
+ 				}
+-				defaultStatus, defaultErrType, defaultMsg = status, errType, errMsg
++				defaultStatus, defaultErrType = status, errType
+ 				MarkResponseCommitted(c)
++			} else if isOpenAIStreamDeterministicClientError(payloadBytes, message) {
++				defaultMsg = s.sanitizeOpenAICompatClientErrorMessage(c, account, message)
++				defaultStatus, defaultErrType = http.StatusBadRequest, openAIUpstreamClientErrorFallbackType
++				MarkOpsRequestScopedError(c, defaultErrType)
++				setOpsUpstreamError(c, http.StatusBadRequest, defaultMsg, "")
++			} else {
++				defaultMsg = s.recordOpenAIStreamUpstreamError(c, account, false, requestID, "http_error", payloadBytes, message)
+ 			}
+ 			errorPayload, _ := json.Marshal(gin.H{
+ 				"error": gin.H{
+@@ -1074,7 +1098,7 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
+ 			if !clientDisconnected {
+ 				c.Writer.Flush()
+ 			}
+-			streamNonFailoverErr = fmt.Errorf("upstream response failed: %s", message)
++			streamNonFailoverErr = fmt.Errorf("upstream response failed: %s", defaultMsg)
+ 			return true
+ 		}
+ 
+diff --git a/backend/internal/service/openai_gateway_chat_completions_test.go b/backend/internal/service/openai_gateway_chat_completions_test.go
+index 057f16d20..99ad91aaf 100644
+--- a/backend/internal/service/openai_gateway_chat_completions_test.go
++++ b/backend/internal/service/openai_gateway_chat_completions_test.go
+@@ -1127,7 +1127,9 @@ func TestForwardAsChatCompletions_BufferedContextWindowResponseFailedReturnsErro
+ 	var failoverErr *UpstreamFailoverError
+ 	require.False(t, errors.As(err, &failoverErr))
+ 	require.True(t, c.Writer.Written())
+-	require.Equal(t, http.StatusBadGateway, rec.Code)
++	require.Equal(t, http.StatusBadRequest, rec.Code)
++	require.True(t, IsOpsRequestScopedError(c))
++	require.Contains(t, rec.Body.String(), "invalid_request_error")
+ 	require.Contains(t, rec.Body.String(), "input exceeds the context window")
+ }
+ 
+@@ -1172,8 +1174,10 @@ func TestForwardAsChatCompletions_StreamContextWindowResponseFailedReturnsErrorW
+ 	var failoverErr *UpstreamFailoverError
+ 	require.False(t, errors.As(err, &failoverErr))
+ 	require.True(t, c.Writer.Written())
+-	require.Equal(t, http.StatusBadGateway, rec.Code)
++	require.Equal(t, http.StatusBadRequest, rec.Code)
++	require.True(t, IsOpsRequestScopedError(c))
+ 	require.Contains(t, rec.Header().Get("Content-Type"), "application/json")
++	require.Contains(t, rec.Body.String(), "invalid_request_error")
+ 	require.Contains(t, rec.Body.String(), "input exceeds the context window")
+ 	require.NotContains(t, rec.Body.String(), "[DONE]")
+ }
+diff --git a/backend/internal/service/openai_gateway_messages.go b/backend/internal/service/openai_gateway_messages.go
+index 1792d4490..987b61963 100644
+--- a/backend/internal/service/openai_gateway_messages.go
++++ b/backend/internal/service/openai_gateway_messages.go
+@@ -637,7 +637,7 @@ func (s *OpenAIGatewayService) handleAnthropicBufferedStreamingResponse(
+ ) (*OpenAIForwardResult, error) {
+ 	requestID := resp.Header.Get("x-request-id")
+ 
+-	finalResponse, usage, acc, prior, err := s.readOpenAICompatBufferedTerminal(resp, c, account, "openai messages buffered", requestID)
++	finalResponse, usage, acc, prior, terminalEventType, terminalRawPayload, err := s.readOpenAICompatBufferedTerminal(resp, c, account, "openai messages buffered", requestID)
+ 	if err != nil {
+ 		var readErr *openAICompatBufferedReadError
+ 		if errors.As(err, &readErr) && readErr != nil {
+@@ -659,7 +659,10 @@ func (s *OpenAIGatewayService) handleAnthropicBufferedStreamingResponse(
+ 	observer.ObserveServiceTier(finalResponse.ServiceTier, true)
+ 
+ 	if strings.TrimSpace(finalResponse.Status) == "failed" {
+-		payload, _ := json.Marshal(gin.H{"type": "response.failed", "response": finalResponse})
++		payload := terminalRawPayload
++		if len(payload) == 0 {
++			payload, _ = json.Marshal(gin.H{"type": "response.failed", "response": finalResponse})
++		}
+ 		if hit, code, msg := detectOpenAICyberPolicy(payload); hit {
+ 			MarkOpsCyberPolicy(c, CyberPolicyMark{
+ 				Code:           code,
+@@ -677,16 +680,20 @@ func (s *OpenAIGatewayService) handleAnthropicBufferedStreamingResponse(
+ 			return nil, fmt.Errorf("openai cyber_policy: %s", msg)
+ 		}
+ 		message := openAICompatFailedResponseMessage(finalResponse)
+-		if openAIStreamFailedEventShouldFailover(payload, message) {
++		shouldFailover := openAIStreamFailedEventShouldFailover(payload, message)
++		if strings.TrimSpace(terminalEventType) == "error" {
++			shouldFailover = openAIStreamErrorEventShouldFailover(payload, message)
++		}
++		if shouldFailover {
+ 			return nil, s.newOpenAIStreamFailoverErrorWithModel(c, account, false, requestID, payload, message, upstreamModel, resp.Header)
+ 		}
+ 		MarkOpenAIUpstreamSafetyEvent(c, http.StatusOK, payload, resp.Header.Get("x-request-id"))
+-		message = s.recordOpenAIStreamUpstreamError(c, account, false, requestID, "http_error", payload, message)
+ 		// 统一走语义状态推断 + body 归一化（与 /v1/responses 路径一致），
+ 		// 使按错误码配置的透传规则可命中。
+ 		if status, errType, errMsg, matched := applyOpenAIStreamFailedErrorPassthroughRule(
+ 			c, account.Platform, payload, message,
+ 		); matched {
++			message = s.recordOpenAIStreamUpstreamError(c, account, false, requestID, "http_error", payload, message)
+ 			if errMsg == "" {
+ 				errMsg = message
+ 			}
+@@ -694,6 +701,15 @@ func (s *OpenAIGatewayService) handleAnthropicBufferedStreamingResponse(
+ 			writeAnthropicError(c, status, errType, errMsg)
+ 			return nil, fmt.Errorf("upstream response failed (passthrough): %s", errMsg)
+ 		}
++		if isOpenAIStreamDeterministicClientError(payload, message) {
++			clientMsg := s.sanitizeOpenAICompatClientErrorMessage(c, account, message)
++			MarkOpsRequestScopedError(c, openAIUpstreamClientErrorFallbackType)
++			setOpsUpstreamError(c, http.StatusBadRequest, clientMsg, "")
++			MarkResponseCommitted(c)
++			writeAnthropicError(c, http.StatusBadRequest, openAIUpstreamClientErrorFallbackType, clientMsg)
++			return nil, fmt.Errorf("upstream response failed: %s", clientMsg)
++		}
++		message = s.recordOpenAIStreamUpstreamError(c, account, false, requestID, "http_error", payload, message)
+ 		writeAnthropicError(c, http.StatusBadGateway, "api_error", message)
+ 		return nil, fmt.Errorf("upstream response failed: %s", message)
+ 	}
+@@ -852,19 +868,34 @@ func (a openAICompatPriorModelAudit) apply(observer *upstreamResponseModelObserv
+ 	}
+ }
+ 
++func (s *OpenAIGatewayService) sanitizeOpenAICompatClientErrorMessage(c *gin.Context, account *Account, message string) string {
++	if account != nil && message != "" {
++		ctx := context.Background()
++		if c != nil && c.Request != nil {
++			ctx = c.Request.Context()
++		}
++		message = string(s.redactAgentIdentitySensitiveBody(ctx, account, []byte(message)))
++	}
++	clientMsg := sanitizeOpenAIPassthroughClientErrorText(account, message)
++	if clientMsg == "" {
++		return openAIUpstreamClientErrorFallbackMessage
++	}
++	return clientMsg
++}
++
+ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminal(
+ 	resp *http.Response,
+ 	c *gin.Context,
+ 	account *Account,
+ 	logPrefix string,
+ 	requestID string,
+-) (*apicompat.ResponsesResponse, OpenAIUsage, *apicompat.BufferedResponseAccumulator, openAICompatPriorModelAudit, error) {
++) (*apicompat.ResponsesResponse, OpenAIUsage, *apicompat.BufferedResponseAccumulator, openAICompatPriorModelAudit, string, []byte, error) {
+ 	acc := apicompat.NewBufferedResponseAccumulator()
+ 	acc.XAIServerSideSearch = account != nil && account.IsGrok()
+ 	outputSlots := &openAICompatOutputSlots{xaiServerSideSearch: acc.XAIServerSideSearch}
+ 	var usage OpenAIUsage
+ 	if resp == nil || resp.Body == nil {
+-		return nil, usage, acc, openAICompatPriorModelAudit{}, errors.New("upstream response body is nil")
++		return nil, usage, acc, openAICompatPriorModelAudit{}, "", nil, errors.New("upstream response body is nil")
+ 	}
+ 	prior := newOpenAICompatPriorModelAudit(account)
+ 	recordPrior := func(event *apicompat.ResponsesStreamEvent) {
+@@ -967,11 +998,11 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminal(
+ 								usage = copyOpenAIUsageFromResponsesUsage(response.Usage)
+ 							}
+ 							outputSlots.fillTerminalOutput(event.Type, response)
+-							return response, usage, acc, prior, nil
++							return response, usage, acc, prior, event.Type, []byte(payload), nil
+ 						}
+ 					}
+ 				}
+-				return nil, usage, acc, prior, nil
++				return nil, usage, acc, prior, "", nil, nil
+ 			}
+ 			resetTimeout()
+ 			if ev.err != nil {
+@@ -981,11 +1012,11 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminal(
+ 						zap.String("request_id", requestID),
+ 					)
+ 				}
+-				return nil, usage, acc, prior, &openAICompatBufferedReadError{cause: ev.err}
++				return nil, usage, acc, prior, "", nil, &openAICompatBufferedReadError{cause: ev.err}
+ 			}
+ 
+ 			if isOpenAICompatDoneSentinelLine(ev.line) {
+-				return nil, usage, acc, prior, nil
++				return nil, usage, acc, prior, "", nil, nil
+ 			}
+ 			frame, ok := parser.AddLine(ev.line)
+ 			if !ok {
+@@ -1019,7 +1050,7 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminal(
+ 					usage = copyOpenAIUsageFromResponsesUsage(response.Usage)
+ 				}
+ 				outputSlots.fillTerminalOutput(event.Type, response)
+-				return response, usage, acc, prior, nil
++				return response, usage, acc, prior, event.Type, []byte(payload), nil
+ 			}
+ 
+ 		case <-timeoutCh:
+@@ -1028,7 +1059,7 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminal(
+ 				zap.String("request_id", requestID),
+ 				zap.Duration("interval", streamInterval),
+ 			)
+-			return nil, usage, acc, prior, fmt.Errorf("stream data interval timeout")
++			return nil, usage, acc, prior, "", nil, fmt.Errorf("stream data interval timeout")
+ 		}
+ 	}
+ }
+@@ -1220,18 +1251,26 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
+ 					return true
+ 				}
+ 				s.handleOpenAIStreamTerminalAccountSideEffects(c, account, payloadBytes, message, resp.Header, upstreamModel)
+-				message = s.recordOpenAIStreamUpstreamError(c, account, false, requestID, "http_error", payloadBytes, message)
+-				errStatus, errType, errMsg := http.StatusBadGateway, "api_error", message
++				errStatus, errType := http.StatusBadGateway, "api_error"
++				var errMsg string
+ 				// 统一走语义状态推断 + body 归一化（与 /v1/responses 路径一致），
+ 				// 使按错误码配置的透传规则可命中。
+ 				if status, et, em, matched := applyOpenAIStreamFailedErrorPassthroughRule(
+ 					c, account.Platform, payloadBytes, message,
+ 				); matched {
+-					if em == "" {
+-						em = errMsg
++					errMsg = s.recordOpenAIStreamUpstreamError(c, account, false, requestID, "http_error", payloadBytes, message)
++					if em != "" {
++						errMsg = em
+ 					}
+-					errStatus, errType, errMsg = status, et, em
++					errStatus, errType = status, et
+ 					MarkResponseCommitted(c)
++				} else if isOpenAIStreamDeterministicClientError(payloadBytes, message) {
++					errMsg = s.sanitizeOpenAICompatClientErrorMessage(c, account, message)
++					errStatus, errType = http.StatusBadRequest, openAIUpstreamClientErrorFallbackType
++					MarkOpsRequestScopedError(c, errType)
++					setOpsUpstreamError(c, http.StatusBadRequest, errMsg, "")
++				} else {
++					errMsg = s.recordOpenAIStreamUpstreamError(c, account, false, requestID, "http_error", payloadBytes, message)
+ 				}
+ 				if !clientDisconnected {
+ 					if !clientOutputStarted && held.Len() == 0 {
+diff --git a/backend/internal/service/openai_gateway_messages_failed_response_test.go b/backend/internal/service/openai_gateway_messages_failed_response_test.go
+index 6cb882765..04365fe48 100644
+--- a/backend/internal/service/openai_gateway_messages_failed_response_test.go
++++ b/backend/internal/service/openai_gateway_messages_failed_response_test.go
+@@ -47,7 +47,8 @@ func TestForwardAsAnthropic_BufferedResponseFailed_ReturnsError(t *testing.T) {
+ 
+ 	require.Error(t, err, "non-cyber response.failed must return an error, not swallow as 200")
+ 	require.Contains(t, err.Error(), "upstream response failed")
+-	require.Equal(t, http.StatusBadGateway, rec.Code, "should write 502 for non-failover failed response")
++	require.Equal(t, http.StatusBadRequest, rec.Code, "deterministic client invalid_request_error should write 400")
++	require.True(t, IsOpsRequestScopedError(c))
+ }
+ 
+ func TestForwardAsAnthropic_StreamingResponseFailed_ReturnsError(t *testing.T) {
+diff --git a/backend/internal/service/openai_gateway_passthrough.go b/backend/internal/service/openai_gateway_passthrough.go
+index 4851daadb..4e4320ca7 100644
+--- a/backend/internal/service/openai_gateway_passthrough.go
++++ b/backend/internal/service/openai_gateway_passthrough.go
+@@ -1184,6 +1184,9 @@ func (s *OpenAIGatewayService) handleErrorResponsePassthrough(
+ 	// error.code/param/message 做明确处理（如丢弃失效加密思考块或触发自动压缩）；
+ 	// 在净化信封内仅保留标准字段并脱敏，不暴露上游额外字段与敏感头。
+ 	if isOpenAIInvalidEncryptedContentError(resp.StatusCode, upstreamMsg, body) {
++		if resp.StatusCode == http.StatusBadRequest {
++			MarkOpsRequestScopedError(c, openAIUpstreamClientErrorFallbackType)
++		}
+ 		writeOpenAIPassthroughStructuredErrorEnvelope(
+ 			c,
+ 			resp.StatusCode,
+@@ -1195,6 +1198,9 @@ func (s *OpenAIGatewayService) handleErrorResponsePassthrough(
+ 			openAIUpstreamClientErrorFallbackMessage,
+ 		)
+ 	} else if isOpenAIContextWindowError(upstreamMsg, body) && upstreamMsg != "" {
++		if resp.StatusCode == http.StatusBadRequest {
++			MarkOpsRequestScopedError(c, openAIUpstreamClientErrorFallbackType)
++		}
+ 		writeOpenAIPassthroughStructuredErrorEnvelope(
+ 			c,
+ 			resp.StatusCode,
+@@ -1925,6 +1931,9 @@ func openAIStreamFailedEventShouldFailover(payload []byte, message string) bool
+ 	if isOpenAITransientProcessingError(http.StatusBadRequest, message, payload) {
+ 		return true
+ 	}
++	if isOpenAIStreamDeterministicClientError(payload, message) {
++		return false
++	}
+ 	code := strings.ToLower(strings.TrimSpace(gjson.GetBytes(payload, "response.error.code").String()))
+ 	if code == "" {
+ 		code = strings.ToLower(strings.TrimSpace(gjson.GetBytes(payload, "error.code").String()))
+@@ -1973,6 +1982,9 @@ func openAIStreamErrorEventShouldFailover(payload []byte, message string) bool {
+ 	if isOpenAITransientProcessingError(http.StatusBadRequest, message, payload) {
+ 		return true
+ 	}
++	if isOpenAIStreamDeterministicClientError(payload, message) {
++		return false
++	}
+ 	combined := strings.ToLower(strings.TrimSpace(message + " " +
+ 		gjson.GetBytes(payload, "error.message").String() + " " +
+ 		gjson.GetBytes(payload, "response.error.message").String()))
+@@ -2018,6 +2030,9 @@ func (s *OpenAIGatewayService) handleOpenAIStreamTerminalAccountSideEffects(
+ 		}
+ 		return statusCode, s.handleOpenAIAccountUpstreamError(ctx, account, statusCode, accountHeaders, payload, model)
+ 	default:
++		if isOpenAIStreamDeterministicClientError(payload, message) {
++			return statusCode, false
++		}
+ 		return statusCode, s.applyOpenAIStreamFailureTempUnschedRules(ctx, account, statusCode, payload, model)
+ 	}
+ }
+@@ -2296,6 +2311,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
+ 	sawDone := false
+ 	sawTerminalEvent := false
+ 	sawFailedEvent := false
++	failedRequestScoped := false
+ 	sawBareError := false
+ 	sawResponseFailed := false
+ 	terminalEventType := ""
+@@ -2571,6 +2587,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
+ 				}
+ 				forceFlushFailedEvent = true
+ 				sawFailedEvent = true
++				failedRequestScoped = isOpenAIStreamDeterministicClientError(dataBytes, failedMessage)
+ 			}
+ 			if trimmedData == "[DONE]" {
+ 				sawDone = true
+@@ -2669,6 +2686,9 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
+ 			return resultWithUsage(), nil
+ 		}
+ 		if sawFailedEvent {
++			if failedRequestScoped {
++				MarkOpsRequestScopedError(c, openAIUpstreamClientErrorFallbackType)
++			}
+ 			return resultWithUsage(), fmt.Errorf("upstream response failed: %s", failedMessage)
+ 		}
+ 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+@@ -2699,6 +2719,9 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
+ 		return resultWithUsage(), fmt.Errorf("stream read error: %w", err)
+ 	}
+ 	if sawFailedEvent {
++		if failedRequestScoped {
++			MarkOpsRequestScopedError(c, openAIUpstreamClientErrorFallbackType)
++		}
+ 		return resultWithUsage(), fmt.Errorf("upstream response failed: %s", failedMessage)
+ 	}
+ 	if !clientDisconnected && !sawDone && !sawTerminalEvent && ctx.Err() == nil {
+@@ -2842,7 +2865,7 @@ func (s *OpenAIGatewayService) handlePassthroughSSEToJSON(resp *http.Response, c
+ 		if failoverErr := s.nonStreamingTerminalFailureFailover(c, resp, account, true, terminalType, terminalPayload, msg, mappedModel); failoverErr != nil {
+ 			return nil, failoverErr
+ 		}
+-		return nil, s.writeOpenAINonStreamingProtocolError(resp, c, msg)
++		return nil, s.writeOpenAINonStreamingProtocolError(resp, c, account, terminalPayload, msg)
+ 	}
+ 	finalResponse, ok := extractCodexFinalResponse(bodyText)
+ 	if !ok && terminalOK {
+diff --git a/backend/internal/service/openai_gateway_response_failed_passthrough_test.go b/backend/internal/service/openai_gateway_response_failed_passthrough_test.go
+index bf62106aa..077bdbc85 100644
+--- a/backend/internal/service/openai_gateway_response_failed_passthrough_test.go
++++ b/backend/internal/service/openai_gateway_response_failed_passthrough_test.go
+@@ -214,30 +214,65 @@ func TestForwardAsAnthropic_ResponseFailed_PassthroughRule(t *testing.T) {
+ 	require.NotEmpty(t, errMsg, "passthrough should preserve error message")
+ }
+ 
+-func TestForwardAsChatCompletions_ResponseFailed_NoRule_Still502(t *testing.T) {
++func TestForwardAsChatCompletions_ResponseFailed_NoRule(t *testing.T) {
+ 	gin.SetMode(gin.TestMode)
+ 
+-	body := []byte(`{"model":"gpt-5.4","messages":[{"role":"user","content":"hello"}],"stream":false}`)
+-	rec := httptest.NewRecorder()
+-	c, _ := gin.CreateTestContext(rec)
+-	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(body))
+-	c.Request.Header.Set("Content-Type", "application/json")
+-
+-	upstream := &httpUpstreamRecorder{resp: &http.Response{
+-		StatusCode: http.StatusOK,
+-		Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+-		Body:       io.NopCloser(strings.NewReader(buildContextLengthFailedSSE())),
+-	}}
+-	svc := &OpenAIGatewayService{
+-		cfg:          rawChatCompletionsTestConfig(),
+-		httpUpstream: upstream,
+-	}
+-
+-	account := rawChatCompletionsTestAccount()
+-	_, err := svc.ForwardAsChatCompletions(context.Background(), c, account, body, "", "")
+-
+-	require.Error(t, err)
+-	require.Equal(t, http.StatusBadGateway, rec.Code, "without passthrough rule should still be 502")
++	t.Run("deterministic client error returns 400 without passthrough rule", func(t *testing.T) {
++		body := []byte(`{"model":"gpt-5.4","messages":[{"role":"user","content":"hello"}],"stream":false}`)
++		rec := httptest.NewRecorder()
++		c, _ := gin.CreateTestContext(rec)
++		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(body))
++		c.Request.Header.Set("Content-Type", "application/json")
++
++		upstream := &httpUpstreamRecorder{resp: &http.Response{
++			StatusCode: http.StatusOK,
++			Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
++			Body:       io.NopCloser(strings.NewReader(buildContextLengthFailedSSE())),
++		}}
++		svc := &OpenAIGatewayService{
++			cfg:          rawChatCompletionsTestConfig(),
++			httpUpstream: upstream,
++		}
++
++		account := rawChatCompletionsTestAccount()
++		_, err := svc.ForwardAsChatCompletions(context.Background(), c, account, body, "", "")
++
++		require.Error(t, err)
++		require.Equal(t, http.StatusBadRequest, rec.Code)
++		require.True(t, IsOpsRequestScopedError(c))
++	})
++
++	t.Run("non-client non-retryable failure stays 502 without passthrough rule", func(t *testing.T) {
++		body := []byte(`{"model":"gpt-5.4","messages":[{"role":"user","content":"hello"}],"stream":false}`)
++		rec := httptest.NewRecorder()
++		c, _ := gin.CreateTestContext(rec)
++		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(body))
++		c.Request.Header.Set("Content-Type", "application/json")
++
++		nonClientFailedSSE := strings.Join([]string{
++			`event: response.failed`,
++			`data: {"type":"response.failed","response":{"id":"resp_non_client","object":"response","model":"gpt-5.4","status":"failed","output":[],"error":{"code":"upstream_policy_block","message":"request is not allowed by upstream gateway"}}}`,
++			"",
++			`data: [DONE]`,
++			"",
++		}, "\n")
++		upstream := &httpUpstreamRecorder{resp: &http.Response{
++			StatusCode: http.StatusOK,
++			Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
++			Body:       io.NopCloser(strings.NewReader(nonClientFailedSSE)),
++		}}
++		svc := &OpenAIGatewayService{
++			cfg:          rawChatCompletionsTestConfig(),
++			httpUpstream: upstream,
++		}
++
++		account := rawChatCompletionsTestAccount()
++		_, err := svc.ForwardAsChatCompletions(context.Background(), c, account, body, "", "")
++
++		require.Error(t, err)
++		require.Equal(t, http.StatusBadGateway, rec.Code)
++		require.False(t, IsOpsRequestScopedError(c))
++	})
+ }
+ 
+ // bindStatusCodePassthroughRule 绑定一条按错误码+关键词双条件(MatchModeAll)匹配的规则。
+diff --git a/backend/internal/service/openai_gateway_response_handling.go b/backend/internal/service/openai_gateway_response_handling.go
+index 3495fc753..111a917ef 100644
+--- a/backend/internal/service/openai_gateway_response_handling.go
++++ b/backend/internal/service/openai_gateway_response_handling.go
+@@ -253,6 +253,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
+ 	clientDisconnected := false // 客户端断开后继续 drain 上游以收集 usage
+ 	sawTerminalEvent := false
+ 	sawFailedEvent := false
++	failedRequestScoped := false
+ 	sawBareError := false
+ 	sawResponseFailed := false
+ 	terminalEventType := ""
+@@ -426,6 +427,9 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
+ 			return resultWithUsage(), fmt.Errorf("stream usage incomplete: missing terminal event")
+ 		}
+ 		if sawFailedEvent {
++			if failedRequestScoped {
++				MarkOpsRequestScopedError(c, openAIUpstreamClientErrorFallbackType)
++			}
+ 			return resultWithUsage(), fmt.Errorf("upstream response failed: %s", failedMessage)
+ 		}
+ 		logOpenAISuccessMissingUsage(ctx, c, account, resp, usage, terminalEventType, clientDisconnected)
+@@ -557,6 +561,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
+ 				// error. Keep its usage and terminal visible to the client.
+ 				sawBareError = false
+ 				sawFailedEvent = false
++				failedRequestScoped = false
+ 				terminalFailurePending = false
+ 				suppressCurrentEvent = false
+ 				bareErrorPayload = nil
+@@ -680,6 +685,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
+ 				}
+ 				forceFlushFailedEvent = true
+ 				sawFailedEvent = true
++				failedRequestScoped = isOpenAIStreamDeterministicClientError(dataBytes, failedMessage)
+ 				terminalFailurePending = !codexFailureTerminal || eventType == "response.failed"
+ 			}
+ 			if normalizedData, normalized := normalizeCompletedImageGenerationStatus(dataBytes); normalized {
+@@ -1016,6 +1022,9 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
+ 
+ 		case <-intervalCh:
+ 			if failureDelivered {
++				if failedRequestScoped {
++					MarkOpsRequestScopedError(c, openAIUpstreamClientErrorFallbackType)
++				}
+ 				return resultWithUsage(), fmt.Errorf("upstream response failed: %s", failedMessage)
+ 			}
+ 			lastRead := time.Unix(0, atomic.LoadInt64(&lastReadAt))
+@@ -2006,7 +2015,7 @@ func (s *OpenAIGatewayService) handleSSEToJSON(resp *http.Response, c *gin.Conte
+ 		if failoverErr := s.nonStreamingTerminalFailureFailover(c, resp, account, false, terminalType, terminalPayload, msg, mappedModel); failoverErr != nil {
+ 			return nil, failoverErr
+ 		}
+-		return nil, s.writeOpenAINonStreamingProtocolError(resp, c, msg)
++		return nil, s.writeOpenAINonStreamingProtocolError(resp, c, account, terminalPayload, msg)
+ 	}
+ 	finalResponse, ok := extractCodexFinalResponse(bodyText)
+ 	if !ok && terminalOK {
+@@ -2297,8 +2306,50 @@ func sanitizeOpenAIResponseFailedEventForClient(payload []byte, eventType string
+ 	return updated, !bytes.Equal(updated, payload)
+ }
+ 
+-func (s *OpenAIGatewayService) writeOpenAINonStreamingProtocolError(resp *http.Response, c *gin.Context, message string) error {
+-	message = sanitizeUpstreamErrorMessage(strings.TrimSpace(message))
++func (s *OpenAIGatewayService) writeOpenAINonStreamingProtocolError(resp *http.Response, c *gin.Context, account *Account, payload []byte, message string) error {
++	if account != nil {
++		ctx := context.Background()
++		if c != nil && c.Request != nil {
++			ctx = c.Request.Context()
++		}
++		if len(payload) > 0 {
++			payload = s.redactAgentIdentitySensitiveBody(ctx, account, payload)
++		}
++		if message != "" {
++			message = string(s.redactAgentIdentitySensitiveBody(ctx, account, []byte(message)))
++		}
++	}
++	if isOpenAIStreamDeterministicClientError(payload, message) {
++		errType, code, param, clientMsg := openAINonStreamingClientErrorPayload(account, payload, message)
++		MarkOpsRequestScopedError(c, errType)
++		setOpsUpstreamError(c, http.StatusBadRequest, clientMsg, "")
++		if openAICompactClientWantsStream(c) && StopOpenAICompactSSEKeepaliveCommitted(c) {
++			sseCode := code
++			if sseCode == "" {
++				sseCode = errType
++			}
++			writeOpenAICompactSSERequestScopedFailureEvent(c, http.StatusBadRequest, errType, sseCode, clientMsg)
++			return fmt.Errorf("non-streaming openai protocol error: %s", clientMsg)
++		}
++		MarkResponseCommitted(c)
++		if resp != nil {
++			responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
++		}
++		c.Writer.Header().Set("Content-Type", "application/json; charset=utf-8")
++		errorBody := gin.H{
++			"type":    errType,
++			"message": clientMsg,
++		}
++		if code != "" {
++			errorBody["code"] = code
++		}
++		if param != "" {
++			errorBody["param"] = param
++		}
++		c.JSON(http.StatusBadRequest, gin.H{"error": errorBody})
++		return fmt.Errorf("non-streaming openai protocol error: %s", clientMsg)
++	}
++	message = sanitizeOpenAIPassthroughClientErrorText(account, message)
+ 	if message == "" {
+ 		message = "Upstream returned an invalid non-streaming response"
+ 	}
+@@ -2309,7 +2360,9 @@ func (s *OpenAIGatewayService) writeOpenAINonStreamingProtocolError(resp *http.R
+ 		writeOpenAICompactSSEFailureMessage(c, http.StatusBadGateway, "upstream_error", message)
+ 		return fmt.Errorf("non-streaming openai protocol error: %s", message)
+ 	}
+-	responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
++	if resp != nil {
++		responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
++	}
+ 	c.Writer.Header().Set("Content-Type", "application/json; charset=utf-8")
+ 	c.JSON(http.StatusBadGateway, gin.H{
+ 		"error": gin.H{
+diff --git a/backend/internal/service/openai_gateway_upstream_errors.go b/backend/internal/service/openai_gateway_upstream_errors.go
+index 544f44e4d..b3f858402 100644
+--- a/backend/internal/service/openai_gateway_upstream_errors.go
++++ b/backend/internal/service/openai_gateway_upstream_errors.go
+@@ -771,6 +771,7 @@ func (s *OpenAIGatewayService) handleErrorResponse(
+ 	// 回真实状态码 + invalid_request_error + 真实 message；/v1/images 还额外透传
+ 	// code/param。原生 Responses 是唯一漏掉的一条。
+ 	if isOpenAIDeterministicClientError(resp.StatusCode) {
++		MarkOpsRequestScopedError(c, openAIUpstreamClientErrorFallbackType)
+ 		// xAI reports an oversized prompt as a flat invalid-argument body that the
+ 		// shared extractor cannot read; keep the explicit reason as the OpenAI code
+ 		// and the context window Grok Build needs to compact and resend.
+@@ -791,6 +792,7 @@ func (s *OpenAIGatewayService) handleErrorResponse(
+ 		return nil, fmt.Errorf("upstream error: %d message=%s", resp.StatusCode, upstreamMsg)
+ 	}
+ 	if safeguardHit {
++		MarkOpsRequestScopedError(c, openAIUpstreamClientErrorFallbackType)
+ 		clientStatus := http.StatusBadRequest
+ 		if resp.StatusCode == http.StatusForbidden {
+ 			clientStatus = http.StatusForbidden
+@@ -1015,12 +1017,15 @@ func (s *OpenAIGatewayService) handleCompatErrorResponse(
+ 	if safeguardHit && isBedrockContentFilterError(resp.StatusCode, body) {
+ 		clientStatus = http.StatusBadRequest
+ 		errType = "invalid_request_error"
++		MarkOpsRequestScopedError(c, errType)
+ 	} else {
+ 		switch {
+ 		case clientStatus == 400:
+ 			errType = "invalid_request_error"
++			MarkOpsRequestScopedError(c, errType)
+ 		case clientStatus == http.StatusForbidden && safeguardHit:
+ 			errType = "invalid_request_error"
++			MarkOpsRequestScopedError(c, errType)
+ 		case clientStatus == 404:
+ 			errType = "not_found_error"
+ 		case clientStatus == 429:
+diff --git a/backend/internal/service/openai_nonstreaming_terminal_failure_failover_test.go b/backend/internal/service/openai_nonstreaming_terminal_failure_failover_test.go
+index 6a0fd6b0f..25292ac3f 100644
+--- a/backend/internal/service/openai_nonstreaming_terminal_failure_failover_test.go
++++ b/backend/internal/service/openai_nonstreaming_terminal_failure_failover_test.go
+@@ -2,6 +2,7 @@ package service
+ 
+ import (
+ 	"errors"
++	"io"
+ 	"net/http"
+ 	"net/http/httptest"
+ 	"strings"
+@@ -9,6 +10,7 @@ import (
+ 
+ 	"github.com/gin-gonic/gin"
+ 	"github.com/stretchr/testify/require"
++	"github.com/tidwall/gjson"
+ 
+ 	"github.com/Wei-Shaw/sub2api/internal/config"
+ )
+@@ -105,47 +107,317 @@ func TestNonStreamingSSEToJSON_UnclassifiedFailedEventFailsOver(t *testing.T) {
+ 	require.Empty(t, rec.Body.String())
+ }
+ 
+-// 「response.failed 必须回写协议错误」这一契约没有丢：明确不可重试的错误仍写 502。
+-func TestNonStreamingSSEToJSON_NonRetryableFailedEventStillWritesProtocolError(t *testing.T) {
++// 明确不可重试的确定性客户端请求错误不得换号，且回写 400 invalid_request_error 与请求级 Ops 归因。
++func TestNonStreamingSSEToJSON_NonRetryableFailedEventWritesDeterministicClientError(t *testing.T) {
+ 	cases := []struct {
+-		name    string
+-		data    string
+-		wantMsg string
++		name      string
++		eventType string
++		data      string
++		wantCode  string
++		wantParam string
++		wantMsg   string
+ 	}{
+ 		{
+-			name:    "invalid_request",
+-			data:    `{"type":"response.failed","error":{"type":"invalid_request_error","code":"invalid_request","message":"unknown parameter foo"}}`,
+-			wantMsg: "unknown parameter foo",
++			name:      "json_object_missing_word_bare_error",
++			eventType: "error",
++			data:      `{"type":"error","error":{"type":"invalid_request_error","message":"Response input messages must contain the word 'json' in some form to use 'text.format' of type 'json_object'."}}`,
++			wantMsg:   "Response input messages must contain the word 'json' in some form to use 'text.format' of type 'json_object'.",
++		},
++		{
++			name:      "json_object_missing_word_response_failed",
++			eventType: "response.failed",
++			data:      `{"type":"response.failed","response":{"id":"resp_failed","status":"failed","output":[],"error":{"type":"invalid_request_error","code":"invalid_prompt","param":"input","message":"Response input messages must contain the word 'json' in some form to use 'text.format' of type 'json_object'."}}}`,
++			wantCode:  "invalid_prompt",
++			wantParam: "input",
++			wantMsg:   "Response input messages must contain the word 'json' in some form to use 'text.format' of type 'json_object'.",
++		},
++		{
++			name:      "invalid_request",
++			eventType: "response.failed",
++			data:      `{"type":"response.failed","error":{"type":"invalid_request_error","code":"invalid_request","message":"unknown parameter foo"}}`,
++			wantCode:  "invalid_request",
++			wantMsg:   "unknown parameter foo",
++		},
++		{
++			name:      "context_window",
++			eventType: "response.failed",
++			data:      `{"type":"response.failed","response":{"id":"resp_failed","status":"failed","output":[],"error":{"code":"upstream_error","message":"input exceeds the context window"}}}`,
++			wantCode:  "context_length_exceeded",
++			wantMsg:   "input exceeds the context window",
++		},
++		{
++			name:      "content_policy",
++			eventType: "response.failed",
++			data:      `{"type":"response.failed","error":{"type":"content_policy_violation","message":"blocked by our content policy"}}`,
++			wantCode:  "content_policy_violation",
++			wantMsg:   "blocked by our content policy",
+ 		},
+ 		{
+-			name:    "context_window",
+-			data:    `{"type":"response.failed","response":{"id":"resp_failed","status":"failed","output":[],"error":{"code":"upstream_error","message":"input exceeds the context window"}}}`,
+-			wantMsg: "input exceeds the context window",
++			name:      "flat_bare_error_with_code_and_param",
++			eventType: "error",
++			data:      `{"type":"error","code":"invalid_json_schema","param":"text.format","message":"Invalid schema for response_format"}`,
++			wantCode:  "invalid_json_schema",
++			wantParam: "text.format",
++			wantMsg:   "Invalid schema for response_format",
+ 		},
+ 		{
+-			name:    "content_policy",
+-			data:    `{"type":"response.failed","error":{"type":"content_policy_violation","message":"blocked by our content policy"}}`,
+-			wantMsg: "blocked by our content policy",
++			name:      "explicit_400_status_without_type_or_code",
++			eventType: "error",
++			data:      `{"type":"error","status":400,"error":{"message":"missing required field input"}}`,
++			wantMsg:   "missing required field input",
+ 		},
+ 	}
+ 
+ 	for _, tc := range cases {
+ 		t.Run(tc.name, func(t *testing.T) {
+-			c, rec := newNonStreamingFailoverContext(t)
+-			svc := newNonStreamingFailoverService()
++			for _, mode := range []string{"managed", "passthrough"} {
++				t.Run(mode, func(t *testing.T) {
++					c, rec := newNonStreamingFailoverContext(t)
++					svc := newNonStreamingFailoverService()
++					body := sseTerminalBody(tc.eventType, tc.data)
++
++					var err error
++					if mode == "managed" {
++						var res *openaiNonStreamingResult
++						res, err = svc.handleSSEToJSON(newNonStreamingSSEResponse(), c,
++							newNonStreamingFailoverAccount(), body, "model", "model")
++						require.Nil(t, res)
++					} else {
++						var res *openaiNonStreamingResultPassthrough
++						res, err = svc.handlePassthroughSSEToJSON(newNonStreamingSSEResponse(), c,
++							newNonStreamingFailoverAccount(), body, "model", "model")
++						require.Nil(t, res)
++					}
++
++					require.Error(t, err)
++					require.True(t, strings.HasPrefix(err.Error(), "non-streaming openai protocol error:"))
++					var failoverErr *UpstreamFailoverError
++					require.False(t, errors.As(err, &failoverErr), "不可重试的客户端错误不得换号")
++					require.Equal(t, http.StatusBadRequest, rec.Code)
++					require.True(t, IsOpsRequestScopedError(c))
++					require.True(t, IsResponseCommitted(c))
++					require.Contains(t, rec.Header().Get("Content-Type"), "application/json")
++
++					respBody := rec.Body.String()
++					require.Equal(t, "invalid_request_error", gjson.Get(respBody, "error.type").String())
++					require.Equal(t, tc.wantMsg, gjson.Get(respBody, "error.message").String())
++					if tc.wantCode != "" {
++						require.Equal(t, tc.wantCode, gjson.Get(respBody, "error.code").String())
++					} else {
++						require.False(t, gjson.Get(respBody, "error.code").Exists())
++					}
++					if tc.wantParam != "" {
++						require.Equal(t, tc.wantParam, gjson.Get(respBody, "error.param").String())
++					} else {
++						require.False(t, gjson.Get(respBody, "error.param").Exists())
++					}
++				})
++			}
++		})
++	}
++}
++
++func TestNonStreamingSSEToJSON_DeterministicClientErrorSanitizesNonScalarAndHost(t *testing.T) {
++	c, rec := newNonStreamingFailoverContext(t)
++	svc := newNonStreamingFailoverService()
++	account := &Account{
++		ID:       7,
++		Platform: PlatformOpenAI,
++		Type:     AccountTypeAPIKey,
++		Credentials: map[string]any{
++			"base_url": "https://secret-relay.internal/v1",
++			"api_key":  "sk-secret-value-12345",
++		},
++	}
++	data := `{"type":"error","error":{"type":"invalid_request_error","code":{"leak":"obj"},"param":["arr"],"message":"bad request at secret-relay.internal with sk-secret-value-12345"}}`
+ 
+-			result, err := svc.handleSSEToJSON(newNonStreamingSSEResponse(), c,
+-				newNonStreamingFailoverAccount(), sseTerminalBody("response.failed", tc.data), "model", "model")
++	res, err := svc.handleSSEToJSON(newNonStreamingSSEResponse(), c, account, sseTerminalBody("error", data), "model", "model")
++	require.Nil(t, res)
++	require.Error(t, err)
++	require.Equal(t, http.StatusBadRequest, rec.Code)
++	respBody := rec.Body.String()
++	require.Equal(t, "invalid_request_error", gjson.Get(respBody, "error.type").String())
++	require.False(t, gjson.Get(respBody, "error.code").Exists())
++	require.False(t, gjson.Get(respBody, "error.param").Exists())
++	require.NotContains(t, respBody, "secret-relay.internal")
++	require.NotContains(t, respBody, "sk-secret-value-12345")
++}
+ 
+-			require.Nil(t, result)
+-			require.Error(t, err)
+-			var failoverErr *UpstreamFailoverError
+-			require.False(t, errors.As(err, &failoverErr), "不可重试的上游错误不得换号")
+-			require.Equal(t, http.StatusBadGateway, rec.Code)
+-			require.Contains(t, rec.Body.String(), tc.wantMsg)
+-			require.Contains(t, rec.Header().Get("Content-Type"), "application/json")
++func TestNonStreamingSSEToJSON_DeterministicClientErrorRedactsAgentIdentitySecrets(t *testing.T) {
++	c, rec := newNonStreamingFailoverContext(t)
++	svc := newNonStreamingFailoverService()
++	account := &Account{
++		ID:       8,
++		Platform: PlatformOpenAI,
++		Type:     AccountTypeOAuth,
++		Credentials: map[string]any{
++			"auth_mode":          OpenAIAuthModeAgentIdentity,
++			"agent_runtime_id":   "runtime-secret-id-777",
++			"task_id":            "task-secret-id-888",
++			"chatgpt_account_id": "acc-agent",
++		},
++	}
++	data := `{"type":"error","error":{"type":"invalid_request_error","code":"invalid_prompt","message":"bad request for task-secret-id-888 AgentAssertion eyJhbGciOiJFUzI1NiJ9.SECRET.SIG"}}`
++
++	res, err := svc.handleSSEToJSON(newNonStreamingSSEResponse(), c, account, sseTerminalBody("error", data), "model", "model")
++	require.Nil(t, res)
++	require.Error(t, err)
++	require.Equal(t, http.StatusBadRequest, rec.Code)
++	respBody := rec.Body.String()
++	require.NotContains(t, respBody, "task-secret-id-888")
++	require.NotContains(t, respBody, "eyJhbGciOiJFUzI1NiJ9.SECRET.SIG")
++	require.NotContains(t, err.Error(), "task-secret-id-888")
++	require.NotContains(t, err.Error(), "eyJhbGciOiJFUzI1NiJ9.SECRET.SIG")
++}
++
++func TestNonStreamingSSEToJSON_DeterministicClientErrorAfterCompactKeepaliveCommitted(t *testing.T) {
++	c, rec := newNonStreamingFailoverContext(t)
++	MarkOpenAICompactClientStream(c)
++	stop := StartOpenAICompactSSEKeepalive(c, keepaliveTestInterval)
++	defer stop()
++	waitForKeepaliveBeats()
++
++	svc := newNonStreamingFailoverService()
++	data := `{"type":"error","error":{"type":"invalid_request_error","code":"invalid_prompt","message":"Response input messages must contain the word 'json' in some form to use 'text.format' of type 'json_object'."}}`
++
++	res, err := svc.handleSSEToJSON(newNonStreamingSSEResponse(), c, newNonStreamingFailoverAccount(), sseTerminalBody("error", data), "model", "model")
++	require.Nil(t, res)
++	require.Error(t, err)
++	require.True(t, IsOpsRequestScopedError(c))
++
++	streamErr, ok := GetOpsStreamError(c)
++	require.True(t, ok)
++	require.True(t, streamErr.RequestScoped)
++	require.Equal(t, http.StatusBadRequest, streamErr.IntendedStatus)
++	require.Equal(t, "invalid_request_error", streamErr.ErrType)
++	require.Equal(t, "invalid_prompt", streamErr.Code)
++
++	body := rec.Body.String()
++	require.Contains(t, body, "event: response.failed")
++	require.Contains(t, body, `"code":"invalid_prompt"`)
++	require.Contains(t, body, "json_object")
++}
++
++func TestIsOpenAIStreamDeterministicClientError_GuardsProviderAndTransientErrors(t *testing.T) {
++	cases := []struct {
++		name    string
++		payload string
++		msg     string
++		want    bool
++	}{
++		{
++			name:    "capacity_shed_with_invalid_request_type_stays_non_client",
++			payload: `{"type":"response.failed","error":{"type":"invalid_request_error","message":"Selected model is at capacity. Please try a different model."}}`,
++			msg:     "Selected model is at capacity. Please try a different model.",
++			want:    false,
++		},
++		{
++			name:    "server_is_overloaded_with_status_400_stays_non_client",
++			payload: `{"type":"error","status":400,"error":{"code":"server_is_overloaded","message":"Our servers are currently overloaded"}}`,
++			msg:     "Our servers are currently overloaded",
++			want:    false,
++		},
++		{
++			name:    "rate_limit_with_invalid_request_type_stays_non_client",
++			payload: `{"type":"response.failed","error":{"type":"invalid_request_error","code":"rate_limit_exceeded","message":"Rate limit reached"}}`,
++			msg:     "Rate limit reached",
++			want:    false,
++		},
++		{
++			name:    "credential_auth_failure_stays_non_client",
++			payload: `{"type":"error","status":401,"error":{"code":"invalid_api_key","message":"Incorrect API key"}}`,
++			msg:     "Incorrect API key",
++			want:    false,
++		},
++		{
++			name:    "deactivated_workspace_stays_non_client",
++			payload: `{"type":"error","error":{"type":"invalid_request_error","code":"deactivated_workspace","message":"Workspace deactivated"}}`,
++			msg:     "Workspace deactivated",
++			want:    false,
++		},
++		{
++			name:    "unclassified_bare_error_stays_non_client",
++			payload: `{"type":"error","error":{"message":"upstream rejected request"}}`,
++			msg:     "upstream rejected request",
++			want:    false,
++		},
++		{
++			name:    "insufficient_quota_with_invalid_request_type_stays_non_client",
++			payload: `{"type":"error","error":{"type":"invalid_request_error","code":"insufficient_quota","message":"You exceeded your current quota"}}`,
++			msg:     "You exceeded your current quota",
++			want:    false,
++		},
++		{
++			name:    "billing_hard_limit_with_status_400_stays_non_client",
++			payload: `{"type":"error","status":400,"error":{"code":"billing_hard_limit_reached","message":"Billing hard limit has been reached"}}`,
++			msg:     "Billing hard limit has been reached",
++			want:    false,
++		},
++		{
++			name:    "usage_limit_reached_with_invalid_request_type_stays_non_client",
++			payload: `{"type":"response.failed","error":{"type":"invalid_request_error","code":"usage_limit_reached","message":"Usage limit reached"}}`,
++			msg:     "Usage limit reached",
++			want:    false,
++		},
++		{
++			name:    "model_not_found_with_invalid_request_type_stays_non_client",
++			payload: `{"type":"error","error":{"type":"invalid_request_error","code":"model_not_found","message":"The model does not exist"}}`,
++			msg:     "The model does not exist",
++			want:    false,
++		},
++		{
++			name:    "explicit_500_status_with_invalid_request_type_stays_non_client",
++			payload: `{"type":"error","status":500,"error":{"type":"invalid_request_error","message":"internal error"}}`,
++			msg:     "internal error",
++			want:    false,
++		},
++		{
++			name:    "explicit_402_status_with_invalid_request_type_stays_non_client",
++			payload: `{"type":"error","status":402,"error":{"type":"invalid_request_error","message":"payment required"}}`,
++			msg:     "payment required",
++			want:    false,
++		},
++		{
++			name:    "explicit_404_status_with_invalid_request_type_stays_non_client",
++			payload: `{"type":"error","status":404,"error":{"type":"invalid_request_error","message":"not found"}}`,
++			msg:     "not found",
++			want:    false,
++		},
++		{
++			name:    "unauthorized_message_under_invalid_request_type_stays_non_client",
++			payload: `{"type":"error","error":{"type":"invalid_request_error","message":"Unauthorized: token expired"}}`,
++			msg:     "Unauthorized: token expired",
++			want:    false,
++		},
++		{
++			name:    "retryable_temporary_error_with_status_400_stays_non_client",
++			payload: `{"type":"error","status":400,"error":{"message":"Temporary upstream error, please try again"}}`,
++			msg:     "Temporary upstream error, please try again",
++			want:    false,
++		},
++		{
++			name:    "server_error_code_with_status_400_stays_non_client",
++			payload: `{"type":"error","status":400,"error":{"code":"server_error","message":"something went wrong"}}`,
++			msg:     "something went wrong",
++			want:    false,
++		},
++		{
++			name:    "json_object_validation_is_client_error",
++			payload: `{"type":"error","error":{"type":"invalid_request_error","message":"Response input messages must contain the word 'json' in some form to use 'text.format' of type 'json_object'."}}`,
++			msg:     "Response input messages must contain the word 'json' in some form to use 'text.format' of type 'json_object'.",
++			want:    true,
++		},
++	}
++
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			require.Equal(t, tc.want, isOpenAIStreamDeterministicClientError([]byte(tc.payload), tc.msg))
+ 		})
+ 	}
++
++	// Retryable bare error with status=400 must keep failing over.
++	retryable400 := []byte(`{"type":"error","status":400,"error":{"message":"Temporary upstream error, please try again"}}`)
++	require.True(t, openAIStreamErrorEventShouldFailover(retryable400, "Temporary upstream error, please try again"))
+ }
+ 
+ // 裸 error 帧走的是更保守的那个分类器：只有正向识别为瞬时才换号。
+@@ -256,3 +528,110 @@ func TestNonStreamingTerminalFailureFailover_NilAccountProposesNothing(t *testin
+ 		c, newNonStreamingSSEResponse(), nil, false, "response.failed", payload,
+ 		"Selected model is at capacity. Please try a different model."))
+ }
++
++func TestOpenAICompatNonStreaming_DeterministicClientFailedResponseReturns400(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++	payloadCases := []struct {
++		name       string
++		ssePayload string
++	}{
++		{
++			name: "response_failed_with_code",
++			ssePayload: strings.Join([]string{
++				`event: response.failed`,
++				`data: {"type":"response.failed","response":{"id":"resp_json_err","object":"response","model":"gpt-5.4","status":"failed","output":[],"error":{"code":"invalid_prompt","message":"Response input messages must contain the word 'json' in some form to use 'text.format' of type 'json_object'."}}}`,
++				"",
++				`data: [DONE]`,
++				"",
++			}, "\n"),
++		},
++		{
++			name: "bare_error_with_nested_invalid_request_type",
++			ssePayload: strings.Join([]string{
++				`event: error`,
++				`data: {"type":"error","error":{"type":"invalid_request_error","message":"Response input messages must contain the word 'json' in some form to use 'text.format' of type 'json_object'."}}`,
++				"",
++				`data: [DONE]`,
++				"",
++			}, "\n"),
++		},
++	}
++
++	oauthAccount := func() *Account {
++		return &Account{
++			ID:          21,
++			Name:        "openai-oauth-test",
++			Platform:    PlatformOpenAI,
++			Type:        AccountTypeOAuth,
++			Status:      StatusActive,
++			Schedulable: true,
++			Credentials: map[string]any{"access_token": "tok-test"},
++		}
++	}
++
++	for _, pc := range payloadCases {
++		for _, stream := range []bool{false, true} {
++			mode := "non_streaming"
++			if stream {
++				mode = "streaming"
++			}
++			t.Run("chat_completions/"+pc.name+"/"+mode, func(t *testing.T) {
++				streamFlag := "false"
++				if stream {
++					streamFlag = "true"
++				}
++				body := []byte(`{"model":"gpt-5.4","messages":[{"role":"user","content":"hello"}],"response_format":{"type":"json_object"},"stream":` + streamFlag + `}`)
++				rec := httptest.NewRecorder()
++				c, _ := gin.CreateTestContext(rec)
++				c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(string(body)))
++				c.Request.Header.Set("Content-Type", "application/json")
++
++				svc := &OpenAIGatewayService{
++					cfg: &config.Config{},
++					httpUpstream: &httpUpstreamRecorder{resp: &http.Response{
++						StatusCode: http.StatusOK,
++						Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
++						Body:       io.NopCloser(strings.NewReader(pc.ssePayload)),
++					}},
++				}
++				_, err := svc.ForwardAsChatCompletions(c.Request.Context(), c, oauthAccount(), body, "", "")
++				require.Error(t, err)
++				var failoverErr *UpstreamFailoverError
++				require.False(t, errors.As(err, &failoverErr))
++				require.Equal(t, http.StatusBadRequest, rec.Code)
++				require.True(t, IsOpsRequestScopedError(c))
++				require.Equal(t, "invalid_request_error", gjson.Get(rec.Body.String(), "error.type").String())
++				require.Contains(t, gjson.Get(rec.Body.String(), "error.message").String(), "json_object")
++			})
++
++			t.Run("anthropic_messages/"+pc.name+"/"+mode, func(t *testing.T) {
++				streamFlag := "false"
++				if stream {
++					streamFlag = "true"
++				}
++				body := []byte(`{"model":"gpt-5.4","max_tokens":32,"messages":[{"role":"user","content":"hello"}],"stream":` + streamFlag + `}`)
++				rec := httptest.NewRecorder()
++				c, _ := gin.CreateTestContext(rec)
++				c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(string(body)))
++				c.Request.Header.Set("Content-Type", "application/json")
++
++				svc := &OpenAIGatewayService{
++					cfg: &config.Config{},
++					httpUpstream: &httpUpstreamRecorder{resp: &http.Response{
++						StatusCode: http.StatusOK,
++						Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
++						Body:       io.NopCloser(strings.NewReader(pc.ssePayload)),
++					}},
++				}
++				_, err := svc.ForwardAsAnthropic(c.Request.Context(), c, oauthAccount(), body, "", "")
++				require.Error(t, err)
++				var failoverErr *UpstreamFailoverError
++				require.False(t, errors.As(err, &failoverErr))
++				require.Equal(t, http.StatusBadRequest, rec.Code)
++				require.True(t, IsOpsRequestScopedError(c))
++				require.Equal(t, "invalid_request_error", gjson.Get(rec.Body.String(), "error.type").String())
++				require.Contains(t, gjson.Get(rec.Body.String(), "error.message").String(), "json_object")
++			})
++		}
++	}
++}
+diff --git a/backend/internal/service/openai_stream_failed_temp_unsched_rule_test.go b/backend/internal/service/openai_stream_failed_temp_unsched_rule_test.go
+index 73dc378ff..e5bf59e32 100644
+--- a/backend/internal/service/openai_stream_failed_temp_unsched_rule_test.go
++++ b/backend/internal/service/openai_stream_failed_temp_unsched_rule_test.go
+@@ -240,3 +240,19 @@ func TestOpenAIStreamFailedTempUnschedRule_StreamReaders(t *testing.T) {
+ 		})
+ 	}
+ }
++
++func TestOpenAIStreamFailedTempUnschedRule_DeterministicClient400DoesNotDisableAccount(t *testing.T) {
++	payload := []byte(`{"type":"response.failed","response":{"error":{"type":"invalid_request_error","code":"invalid_prompt","message":"Response input messages must contain the word 'json' in some form to use 'text.format' of type 'json_object'."}}}`)
++	svc, repo := newStreamFailedTempUnschedService()
++	account := streamFailedTempUnschedAccount(PlatformOpenAI,
++		streamFailedTempUnschedRule(http.StatusBadRequest, "json_object", TempUnschedScopeAccount),
++		streamFailedTempUnschedRule(http.StatusBadGateway, "json_object", TempUnschedScopeAccount))
++
++	status, handled := svc.handleOpenAIStreamTerminalAccountSideEffects(nil, account, payload,
++		"Response input messages must contain the word 'json' in some form to use 'text.format' of type 'json_object'.", nil, "gpt-5.4")
++
++	require.Equal(t, http.StatusBadGateway, status)
++	require.False(t, handled)
++	require.Zero(t, repo.tempCalls)
++	require.Empty(t, repo.modelScopes)
++}
+diff --git a/backend/internal/service/openai_upstream_client_error.go b/backend/internal/service/openai_upstream_client_error.go
+index 0f11770bc..3dd5f294f 100644
+--- a/backend/internal/service/openai_upstream_client_error.go
++++ b/backend/internal/service/openai_upstream_client_error.go
+@@ -74,3 +74,237 @@ func writeOpenAIUpstreamClientError(c *gin.Context, statusCode int, body []byte,
+ func WriteOpenAIUpstreamClientError(c *gin.Context, statusCode int, body []byte, upstreamMsg string) {
+ 	writeOpenAIUpstreamClientError(c, statusCode, body, upstreamMsg)
+ }
++
++func extractOpenAISSETerminalStringField(account *Account, payload []byte, paths ...string) string {
++	if len(payload) == 0 || !gjson.ValidBytes(payload) {
++		return ""
++	}
++	for _, path := range paths {
++		res := gjson.GetBytes(payload, path)
++		if res.Type != gjson.String {
++			continue
++		}
++		field := sanitizeOpenAIPassthroughClientErrorText(account, res.Str)
++		if field == "" || len(field) > openAIPassthroughClientErrorFieldMaxBytes {
++			continue
++		}
++		return field
++	}
++	return ""
++}
++
++// extractOpenAISSETerminalErrorFields reads scalar type, code, and param fields
++// from an SSE response.failed or bare error payload. Top-level "type" is excluded
++// because it carries the SSE event discriminator rather than the error category.
++func extractOpenAISSETerminalErrorFields(account *Account, payload []byte) (errType, code, param string) {
++	errType = extractOpenAISSETerminalStringField(account, payload, "response.error.type", "error.type")
++	code = extractOpenAISSETerminalStringField(account, payload, "response.error.code", "error.code", "code")
++	param = extractOpenAISSETerminalStringField(account, payload, "response.error.param", "error.param", "param")
++	return errType, code, param
++}
++
++func isOpenAIStreamDeterministicClientErrorCode(code string) bool {
++	switch strings.ToLower(strings.TrimSpace(code)) {
++	case "invalid_request",
++		"invalid_request_error",
++		"bad_request_error",
++		"invalid_argument",
++		"invalid_value",
++		"invalid_type",
++		"invalid_prompt",
++		"invalid_json_schema",
++		"invalid_encrypted_content",
++		"invalid_image",
++		"invalid_image_format",
++		"invalid_image_url",
++		"invalid_base64_image",
++		"invalid_file",
++		"missing_required_parameter",
++		"unknown_parameter",
++		"unsupported_value",
++		"unsupported_parameter",
++		"context_length_exceeded",
++		"context_too_large",
++		"string_above_max_length",
++		"integer_below_min_value",
++		"array_above_max_length",
++		"previous_response_not_found",
++		"thinking_signature_invalid",
++		"cyber_policy",
++		"content_policy_violation":
++		return true
++	default:
++		return false
++	}
++}
++
++func openAIStreamExplicitErrorStatus(payload []byte) (int, bool) {
++	if len(payload) == 0 || !gjson.ValidBytes(payload) {
++		return 0, false
++	}
++	for _, path := range openAIStreamErrorStatusPaths {
++		res := gjson.GetBytes(payload, path)
++		if res.Type == gjson.Number {
++			status := int(res.Int())
++			if status >= http.StatusBadRequest && status <= 599 {
++				return status, true
++			}
++		}
++	}
++	return 0, false
++}
++
++func isOpenAIStreamNonClientProviderCode(lowerCode string) bool {
++	switch lowerCode {
++	case "insufficient_quota",
++		"billing_hard_limit_reached",
++		"usage_limit_reached",
++		"quota_exceeded",
++		"rate_limit_exceeded",
++		"rate_limit_error",
++		"model_not_found",
++		"model_not_available",
++		"unsupported_model",
++		"model_not_supported",
++		"authentication_error",
++		"permission_error",
++		"permission_denied",
++		"invalid_api_key",
++		"token_expired",
++		"token_revoked":
++		return true
++	default:
++		return false
++	}
++}
++
++func isOpenAIStreamGenericServerCodeOrType(lower string) bool {
++	switch lower {
++	case "server_error",
++		"internal_server_error",
++		"internal_error",
++		"upstream_error",
++		"service_unavailable",
++		"overloaded_error",
++		"api_error":
++		return true
++	default:
++		return false
++	}
++}
++
++func hasOpenAIStreamProviderOrAuthErrorMarker(combinedLower string) bool {
++	if combinedLower == "" {
++		return false
++	}
++	for _, marker := range []string{
++		"insufficient_quota",
++		"billing_hard_limit",
++		"usage_limit",
++		"quota_exceeded",
++		"rate_limit",
++		"model_not_found",
++		"model not found",
++		"model is not supported",
++		"unknown model",
++		"unknown provider for model",
++		"unauthorized",
++		"authentication",
++		"invalid_api_key",
++		"token_expired",
++		"token expired",
++		"token_revoked",
++		"access denied",
++		"forbidden",
++		"permission_error",
++		"permission_denied",
++	} {
++		if strings.Contains(combinedLower, marker) {
++			return true
++		}
++	}
++	return false
++}
++
++func hasOpenAIStreamTransientRetryMarker(combinedLower string) bool {
++	if combinedLower == "" {
++		return false
++	}
++	return strings.Contains(combinedLower, "temporary") ||
++		strings.Contains(combinedLower, "try again") ||
++		strings.Contains(combinedLower, "please retry")
++}
++
++// isOpenAIStreamDeterministicClientError reports whether an SSE error or
++// response.failed frame represents a deterministic HTTP 400 client request
++// failure. Explicit non-400 statuses, transient/retryable failures, capacity
++// shedding, rate/billing/quota limits, model availability errors, and
++// credential/access errors take precedence and return false.
++func isOpenAIStreamDeterministicClientError(payload []byte, message string) bool {
++	if explicitStatus, ok := openAIStreamExplicitErrorStatus(payload); ok && explicitStatus != http.StatusBadRequest {
++		return false
++	}
++	if isOpenAITransientProcessingError(http.StatusBadRequest, message, payload) ||
++		isOpenAIUpstreamCapacityShedEvent(payload) ||
++		isOpenAIUpstreamAccessStateError(message, payload) ||
++		openAIStreamCredentialAuthFailure(payload) {
++		return false
++	}
++	switch openAIStreamFailureStatus(payload, message) {
++	case http.StatusUnauthorized, http.StatusForbidden, http.StatusTooManyRequests, http.StatusServiceUnavailable, 529:
++		return false
++	}
++	errType, code, _ := extractOpenAISSETerminalErrorFields(nil, payload)
++	lowerType := strings.ToLower(errType)
++	lowerCode := strings.ToLower(code)
++	if isOpenAIStreamNonClientProviderCode(lowerCode) || isOpenAIStreamNonClientProviderCode(lowerType) {
++		return false
++	}
++	combinedLower := strings.ToLower(strings.TrimSpace(message + " " + lowerCode + " " + lowerType))
++	if hasOpenAIStreamProviderOrAuthErrorMarker(combinedLower) {
++		return false
++	}
++	if isOpenAIContextWindowError(message, payload) {
++		return true
++	}
++	if hit, _, _ := detectOpenAICyberPolicy(payload); hit {
++		return true
++	}
++	if hasOpenAIStreamTransientRetryMarker(combinedLower) {
++		return false
++	}
++	if isOpenAIStreamGenericServerCodeOrType(lowerCode) || isOpenAIStreamGenericServerCodeOrType(lowerType) {
++		return false
++	}
++	if strings.Contains(lowerType, "invalid_request") ||
++		lowerType == "bad_request_error" ||
++		lowerType == "content_policy_violation" {
++		return true
++	}
++	if isOpenAIStreamDeterministicClientErrorCode(lowerCode) {
++		return true
++	}
++	explicitStatus, hasExplicit := openAIStreamExplicitErrorStatus(payload)
++	return hasExplicit && explicitStatus == http.StatusBadRequest && lowerType == "" && lowerCode == ""
++}
++
++func openAINonStreamingClientErrorPayload(account *Account, payload []byte, message string) (errType, code, param, clientMsg string) {
++	clientMsg = sanitizeOpenAIPassthroughClientErrorText(account, message)
++	if clientMsg == "" {
++		clientMsg = openAIUpstreamClientErrorFallbackMessage
++	}
++	rawType, rawCode, rawParam := extractOpenAISSETerminalErrorFields(account, payload)
++	errType = openAIUpstreamClientErrorFallbackType
++	code = rawCode
++	param = rawParam
++	if code == "" && rawType != "" && !strings.EqualFold(rawType, openAIUpstreamClientErrorFallbackType) {
++		code = rawType
++	}
++	if isOpenAIContextWindowError(clientMsg, payload) &&
++		(code == "" || strings.EqualFold(code, "upstream_error") || strings.EqualFold(code, "server_error")) {
++		code = "context_length_exceeded"
++	} else if strings.EqualFold(code, "upstream_error") || strings.EqualFold(code, "server_error") {
++		code = ""
++	}
++	return errType, code, param, clientMsg
++}

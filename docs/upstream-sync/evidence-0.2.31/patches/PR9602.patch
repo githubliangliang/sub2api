@@ -1,0 +1,346 @@
+diff --git a/backend/internal/handler/subscription_handler.go b/backend/internal/handler/subscription_handler.go
+index 282207f83..6f2505b18 100644
+--- a/backend/internal/handler/subscription_handler.go
++++ b/backend/internal/handler/subscription_handler.go
+@@ -105,7 +105,7 @@ func (h *SubscriptionHandler) GetProgress(c *gin.Context) {
+ 	result := make([]SubscriptionProgressInfo, 0, len(subscriptions))
+ 	for i := range subscriptions {
+ 		sub := &subscriptions[i]
+-		progress, err := h.subscriptionService.GetSubscriptionProgress(c.Request.Context(), sub.ID)
++		progress, err := h.subscriptionService.ProgressForSubscription(c.Request.Context(), sub)
+ 		if err != nil {
+ 			// Skip subscriptions with errors
+ 			continue
+diff --git a/backend/internal/handler/subscription_progress_test.go b/backend/internal/handler/subscription_progress_test.go
+new file mode 100644
+index 000000000..fdb7fafa6
+--- /dev/null
++++ b/backend/internal/handler/subscription_progress_test.go
+@@ -0,0 +1,136 @@
++//go:build unit
++
++package handler
++
++import (
++	"context"
++	"encoding/json"
++	"net/http"
++	"net/http/httptest"
++	"testing"
++	"time"
++
++	"github.com/Wei-Shaw/sub2api/internal/pkg/timezone"
++	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
++	"github.com/Wei-Shaw/sub2api/internal/service"
++	"github.com/gin-gonic/gin"
++	"github.com/stretchr/testify/require"
++)
++
++type progressSnapshotRepo struct {
++	service.UserSubscriptionRepository
++	rows    []service.UserSubscription
++	lookups int
++	userID  int64
++}
++
++type progressGroupRepo struct {
++	service.GroupRepository
++	group *service.Group
++}
++
++func (r progressGroupRepo) GetByID(_ context.Context, id int64) (*service.Group, error) {
++	if id != r.group.ID {
++		return nil, service.ErrGroupNotFound
++	}
++	return r.group, nil
++}
++
++func (r *progressSnapshotRepo) ListActiveByUserID(_ context.Context, id int64) ([]service.UserSubscription, error) {
++	r.userID = id
++	return append([]service.UserSubscription(nil), r.rows...), nil
++}
++
++func (r *progressSnapshotRepo) GetByID(_ context.Context, id int64) (*service.UserSubscription, error) {
++	r.lookups++
++	for i := range r.rows {
++		if r.rows[i].ID == id {
++			return &r.rows[i], nil
++		}
++	}
++	return nil, service.ErrSubscriptionNotFound
++}
++
++func TestSubscriptionProgressUsesCurrentWindows(t *testing.T) {
++	now := time.Now()
++	expired := now.Add(-32 * 24 * time.Hour)
++	limit := 10.0
++	group := &service.Group{ID: 4, Name: "Test plan", DailyLimitUSD: &limit, WeeklyLimitUSD: &limit, MonthlyLimitUSD: &limit}
++	original := service.UserSubscription{
++		ID: 1, UserID: 23, GroupID: group.ID, Group: group, Status: service.SubscriptionStatusActive,
++		StartsAt: now.Add(-40 * 24 * time.Hour), ExpiresAt: now.Add(35 * 24 * time.Hour),
++		DailyWindowStart: &expired, DailyUsageUSD: 10,
++		WeeklyWindowStart: &expired, WeeklyUsageUSD: 9,
++		MonthlyWindowStart: &expired, MonthlyUsageUSD: 8,
++	}
++	active := original
++	active.ID = 2
++	active.WeeklyWindowStart = &now
++	active.MonthlyWindowStart = &now
++	dayPass := original
++	dayPass.ID = 3
++	dayPass.StartsAt = timezone.StartOfDay(now).Add(-time.Second)
++	dayPass.ExpiresAt = dayPass.StartsAt.AddDate(0, 0, 1)
++	dayPass.DailyWindowStart = &dayPass.StartsAt
++	dayPass.WeeklyWindowStart = nil
++	dayPass.MonthlyWindowStart = nil
++	repo := &progressSnapshotRepo{rows: []service.UserSubscription{original, active, dayPass}}
++	svc := service.NewSubscriptionService(progressGroupRepo{group: group}, repo, nil, nil, nil)
++	t.Cleanup(svc.Stop)
++
++	t.Run("user list reuses the normalized rows", func(t *testing.T) {
++		repo.lookups = 0
++		rec := httptest.NewRecorder()
++		c, _ := gin.CreateTestContext(rec)
++		c.Request = httptest.NewRequest(http.MethodGet, "/api/v1/subscriptions/progress", nil)
++		c.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: 23})
++		NewSubscriptionHandler(svc).GetProgress(c)
++		require.Equal(t, http.StatusOK, rec.Code)
++		var result struct {
++			Data []SubscriptionProgressInfo `json:"data"`
++		}
++		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &result))
++		require.Len(t, result.Data, 3)
++		require.EqualValues(t, 23, repo.userID)
++		first := result.Data[0]
++		require.Zero(t, first.Subscription.DailyUsageUSD)
++		require.NotNil(t, first.Progress)
++		require.Nil(t, first.Progress.Daily)
++		require.Nil(t, first.Progress.Weekly)
++		require.Nil(t, first.Progress.Monthly)
++		require.Nil(t, result.Data[1].Progress.Daily)
++		require.NotNil(t, result.Data[1].Progress.Weekly)
++		require.NotNil(t, result.Data[1].Progress.Monthly)
++		require.Equal(t, 9.0, result.Data[1].Progress.Weekly.UsedUSD)
++		require.Equal(t, 8.0, result.Data[1].Progress.Monthly.UsedUSD)
++		require.NotNil(t, result.Data[2].Progress.Daily)
++		require.Equal(t, 10.0, result.Data[2].Progress.Daily.UsedUSD)
++		require.Zero(t, repo.lookups, "the list already includes each group")
++	})
++
++	t.Run("single and batch progress agree without mutating stored usage", func(t *testing.T) {
++		row, err := svc.GetSubscriptionProgress(t.Context(), original.ID)
++		require.NoError(t, err)
++		require.Nil(t, row.Daily)
++		require.Nil(t, row.Weekly)
++		require.Nil(t, row.Monthly)
++		batch, err := svc.GetUserSubscriptionsWithProgress(t.Context(), 23)
++		require.NoError(t, err)
++		require.Len(t, batch, 3)
++		require.Equal(t, *row, batch[0])
++		require.Equal(t, original, repo.rows[0])
++	})
++
++	t.Run("missing group falls back without reloading the subscription", func(t *testing.T) {
++		repo.lookups = 0
++		sub := active
++		sub.Group = nil
++		sub.DailyWindowStart = nil
++		sub.DailyUsageUSD = 0
++		progress, err := svc.ProgressForSubscription(t.Context(), &sub)
++		require.NoError(t, err)
++		require.Equal(t, group.Name, progress.GroupName)
++		require.Nil(t, progress.Daily)
++		require.Zero(t, repo.lookups)
++	})
++}
+diff --git a/backend/internal/service/subscription_service.go b/backend/internal/service/subscription_service.go
+index b0bb725ae..1f3858d4f 100644
+--- a/backend/internal/service/subscription_service.go
++++ b/backend/internal/service/subscription_service.go
+@@ -832,22 +832,25 @@ func normalizeExpiredWindows(subs []UserSubscription) {
+ 
+ func normalizeExpiredWindowsAt(subs []UserSubscription, now time.Time) {
+ 	for i := range subs {
+-		sub := &subs[i]
+-		// 日窗口过期：清零展示数据
+-		if sub.canAutomaticallyResetDailyAt(now) {
+-			sub.DailyWindowStart = nil
+-			sub.DailyUsageUSD = 0
+-		}
+-		// 周窗口过期：清零展示数据
+-		if sub.canAutomaticallyResetWeeklyAt(now) {
+-			sub.WeeklyWindowStart = nil
+-			sub.WeeklyUsageUSD = 0
+-		}
+-		// 月窗口过期：清零展示数据
+-		if sub.canAutomaticallyResetMonthlyAt(now) {
+-			sub.MonthlyWindowStart = nil
+-			sub.MonthlyUsageUSD = 0
+-		}
++		normalizeSubscriptionWindowsAt(&subs[i], now)
++	}
++}
++
++func normalizeSubscriptionWindowsAt(sub *UserSubscription, now time.Time) {
++	// 日窗口过期：清零展示数据
++	if sub.canAutomaticallyResetDailyAt(now) {
++		sub.DailyWindowStart = nil
++		sub.DailyUsageUSD = 0
++	}
++	// 周窗口过期：清零展示数据
++	if sub.canAutomaticallyResetWeeklyAt(now) {
++		sub.WeeklyWindowStart = nil
++		sub.WeeklyUsageUSD = 0
++	}
++	// 月窗口过期：清零展示数据
++	if sub.canAutomaticallyResetMonthlyAt(now) {
++		sub.MonthlyWindowStart = nil
++		sub.MonthlyUsageUSD = 0
+ 	}
+ }
+ 
+@@ -1119,18 +1122,32 @@ type UsageWindowProgress struct {
+ // GetSubscriptionProgress 获取订阅使用进度
+ func (s *SubscriptionService) GetSubscriptionProgress(ctx context.Context, subscriptionID int64) (*SubscriptionProgress, error) {
+ 	sub, err := s.userSubRepo.GetByID(ctx, subscriptionID)
+-	if err != nil {
++	if err != nil || sub == nil {
+ 		return nil, ErrSubscriptionNotFound
+ 	}
++	// 与列表使用相同的展示窗口，但不修改仓库返回的对象。
++	snapshot := *sub
++	normalizeSubscriptionWindowsAt(&snapshot, time.Now())
++	return s.ProgressForSubscription(ctx, &snapshot)
++}
+ 
++// ProgressForSubscription 根据传入的订阅快照计算进度。列表已处理过期窗口并预加载分组，
++// 不能再次读取原始订阅，否则进度会展示上个窗口的用量。
++func (s *SubscriptionService) ProgressForSubscription(ctx context.Context, sub *UserSubscription) (*SubscriptionProgress, error) {
++	if sub == nil {
++		return nil, ErrSubscriptionNotFound
++	}
+ 	group := sub.Group
+ 	if group == nil {
++		var err error
+ 		group, err = s.groupRepo.GetByID(ctx, sub.GroupID)
+ 		if err != nil {
+ 			return nil, err
+ 		}
++		if group == nil {
++			return nil, ErrGroupNotFound
++		}
+ 	}
+-
+ 	return s.calculateProgress(sub, group), nil
+ }
+ 
+@@ -1229,8 +1246,7 @@ func (s *SubscriptionService) calculateProgress(sub *UserSubscription, group *Gr
+ 
+ // GetUserSubscriptionsWithProgress 获取用户所有订阅及进度
+ func (s *SubscriptionService) GetUserSubscriptionsWithProgress(ctx context.Context, userID int64) ([]SubscriptionProgress, error) {
+-	// ListActiveByUserID 已使用 .WithGroup() eager-load Group 关联，1 次查询获取所有数据
+-	subs, err := s.userSubRepo.ListActiveByUserID(ctx, userID)
++	subs, err := s.ListActiveUserSubscriptions(ctx, userID)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+diff --git a/frontend/src/api/subscriptions.ts b/frontend/src/api/subscriptions.ts
+index a614a4255..fca831a8b 100644
+--- a/frontend/src/api/subscriptions.ts
++++ b/frontend/src/api/subscriptions.ts
+@@ -11,15 +11,19 @@ import type { UserSubscription, SubscriptionProgress } from '@/types'
+  */
+ export interface SubscriptionSummary {
+   active_count: number
++  total_used_usd: number
+   subscriptions: Array<{
+     id: number
++    group_id: number
+     group_name: string
+     status: string
+-    daily_progress: number | null
+-    weekly_progress: number | null
+-    monthly_progress: number | null
+-    expires_at: string | null
+-    days_remaining: number | null
++    daily_used_usd?: number
++    daily_limit_usd?: number
++    weekly_used_usd?: number
++    weekly_limit_usd?: number
++    monthly_used_usd?: number
++    monthly_limit_usd?: number
++    expires_at?: string
+   }>
+ }
+ 
+@@ -39,11 +43,14 @@ export async function getActiveSubscriptions(): Promise<UserSubscription[]> {
+   return response.data
+ }
+ 
+-/**
+- * Get progress for all user's active subscriptions
+- */
+-export async function getSubscriptionsProgress(): Promise<SubscriptionProgress[]> {
+-  const response = await apiClient.get<SubscriptionProgress[]>('/subscriptions/progress')
++export interface SubscriptionProgressInfo {
++  subscription: UserSubscription
++  progress: SubscriptionProgress
++}
++
++/** Get the active subscriptions and progress calculated from the same snapshot. */
++export async function getSubscriptionsProgress(): Promise<SubscriptionProgressInfo[]> {
++  const response = await apiClient.get<SubscriptionProgressInfo[]>('/subscriptions/progress')
+   return response.data
+ }
+ 
+diff --git a/frontend/src/types/index.ts b/frontend/src/types/index.ts
+index 8750a37dd..9d9e1b16d 100644
+--- a/frontend/src/types/index.ts
++++ b/frontend/src/types/index.ts
+@@ -2227,28 +2227,25 @@ export interface UserSubscription {
+   group?: Group
+ }
+ 
++export interface UsageWindowProgress {
++  limit_usd: number
++  used_usd: number
++  remaining_usd: number
++  percentage: number
++  window_start: string
++  resets_at: string
++  resets_in_seconds: number
++}
++
+ export interface SubscriptionProgress {
+-  subscription_id: number
+-  daily: {
+-    used: number
+-    limit: number | null
+-    percentage: number
+-    reset_in_seconds: number | null
+-  } | null
+-  weekly: {
+-    used: number
+-    limit: number | null
+-    percentage: number
+-    reset_in_seconds: number | null
+-  } | null
+-  monthly: {
+-    used: number
+-    limit: number | null
+-    percentage: number
+-    reset_in_seconds: number | null
+-  } | null
+-  expires_at: string | null
+-  days_remaining: number | null
++  id: number
++  group_name: string
++  expires_at: string
++  expires_in_days: number
++  // Inactive and reset windows are omitted from the response.
++  daily?: UsageWindowProgress
++  weekly?: UsageWindowProgress
++  monthly?: UsageWindowProgress
+ }
+ 
+ export interface AssignSubscriptionRequest {

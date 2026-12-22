@@ -1,0 +1,427 @@
+diff --git a/backend/internal/service/openai_codex_transform.go b/backend/internal/service/openai_codex_transform.go
+index 407a2d317..8cb68d12e 100644
+--- a/backend/internal/service/openai_codex_transform.go
++++ b/backend/internal/service/openai_codex_transform.go
+@@ -5,6 +5,7 @@ import (
+ 	"encoding/hex"
+ 	"encoding/json"
+ 	"fmt"
++	"slices"
+ 	"strings"
+ 
+ 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
+@@ -303,18 +304,30 @@ func applyCodexOAuthTransformWithOptions(reqBody map[string]any, opts codexOAuth
+ 		}
+ 	}
+ 
+-	// ChatGPT internal Codex endpoint does not accept role:"system".
+-	// Mirror its text into instructions because Codex OAuth requires it. Some
+-	// callers must also keep the guidance in input as developer (notably
+-	// Responses JSON object mode), while Chat Completions compatibility can
+-	// omit text-only messages after promoting them losslessly.
+-	if extractSystemMessagesFromInput(reqBody, opts.OmitPromotedSystemMessagesFromInput) {
++	// ChatGPT internal Codex endpoint rejects role:"system".
++	// On models with cacheable developer prefixes (GPT-6.2/6.3), keep system
++	// messages in input as role:"developer" so they remain cacheable and out of
++	// turn-scoped top-level instructions. On earlier models, mirror system text
++	// into top-level instructions; callers may omit losslessly promoted
++	// text-only items while keeping JSON-object or mixed content as developer.
++	useCacheableDeveloperPrefix := usesCacheableCodexDeveloperPrefix(normalizedModel)
++	if useCacheableDeveloperPrefix {
++		if rewriteSystemMessagesToDeveloper(reqBody) {
++			result.Modified = true
++		}
++	} else if extractSystemMessagesFromInput(reqBody, opts.OmitPromotedSystemMessagesFromInput) {
+ 		result.Modified = true
+ 	}
+ 
+-	// instructions 处理逻辑：根据是否是 Codex CLI 分别调用不同方法
+-	if !opts.SkipDefaultInstructions && applyInstructions(reqBody, opts.IsCodexCLI) {
+-		result.Modified = true
++	// instructions 处理逻辑：仅在 instructions 为空时填充默认值。
++	if !opts.SkipDefaultInstructions && isInstructionsEmpty(reqBody) {
++		if useCacheableDeveloperPrefix && !opts.IsCompact {
++			if applyCacheableCodexDefault(reqBody, normalizedModel) {
++				result.Modified = true
++			}
++		} else if applyInstructions(reqBody, opts.IsCodexCLI) {
++			result.Modified = true
++		}
+ 	}
+ 	if isCodexSparkModel(normalizedModel) && applyCodexSparkImageUnsupportedInstructions(reqBody) {
+ 		result.Modified = true
+@@ -1326,6 +1339,33 @@ func extractTextFromContent(content any) string {
+ 	}
+ }
+ 
++// usesCacheableCodexDeveloperPrefix reports models where top-level Responses
++// instructions are appended after input and billed uncached, so reusable
++// system/default guidance belongs in input developer messages.
++func usesCacheableCodexDeveloperPrefix(model string) bool {
++	return openai.GPT62ModelID(model) != "" || openai.GPT63ModelID(model) != ""
++}
++
++// rewriteSystemMessagesToDeveloper rewrites input items with role=="system" to
++// role=="developer" in place without copying their text into top-level
++// instructions.
++func rewriteSystemMessagesToDeveloper(reqBody map[string]any) bool {
++	input, ok := reqBody["input"].([]any)
++	if !ok || len(input) == 0 {
++		return false
++	}
++	modified := false
++	for _, item := range input {
++		m, ok := item.(map[string]any)
++		if !ok || m["role"] != "system" {
++			continue
++		}
++		m["role"] = "developer"
++		modified = true
++	}
++	return modified
++}
++
+ // extractSystemMessagesFromInput scans input for role=="system" and mirrors
+ // their text into reqBody["instructions"]. By default it maps those items to
+ // developer so Responses JSON mode can still see JSON instructions in input.
+@@ -1432,6 +1472,52 @@ func extractPromptLikeInstructionsFromInput(reqBody map[string]any) string {
+ 	return strings.Join(texts, "\n\n")
+ }
+ 
++// applyCacheableCodexDefault handles missing instructions on full Responses
++// requests. Keep the OAuth compatibility field empty. A continuation already
++// has its prefix upstream.
++func applyCacheableCodexDefault(body map[string]any, model string) bool {
++	modified := false
++	if existing, ok := body["instructions"].(string); !ok || existing != "" {
++		body["instructions"] = ""
++		modified = true
++	}
++	if strings.TrimSpace(firstNonEmptyString(body["previous_response_id"])) != "" {
++		return modified
++	}
++	var input []any
++	switch v := body["input"].(type) {
++	case string:
++		if strings.TrimSpace(v) == "" {
++			return modified
++		}
++		input = []any{map[string]any{"type": "message", "role": "user", "content": v}}
++	case []any:
++		input = v
++	default:
++		return modified
++	}
++	// Keep leading tool declarations and configuration updates in place.
++	// Client developer or system prefixes take precedence over the synthesized
++	// default; role:"system" items are rewritten in place to role:"developer".
++	pos := 0
++	for ; pos < len(input); pos++ {
++		item, _ := input[pos].(map[string]any)
++		if item["type"] != "additional_tools" && item["type"] != responsesConfigurationUpdate {
++			break
++		}
++	}
++	if pos == len(input) {
++		return modified
++	}
++	first, _ := input[pos].(map[string]any)
++	if first["role"] != "user" {
++		return modified
++	}
++	prefix := map[string]any{"type": "message", "role": "developer", "content": []any{map[string]any{"type": "input_text", "text": defaultCodexSynthInstructions(model)}}}
++	body["input"] = slices.Insert(input, pos, any(prefix))
++	return true
++}
++
+ // defaultCodexSynthInstructions 返回合成路径在 instructions 为空时应填入的默认提示词。
+ //
+ // 按 model 选择真实 Codex CLI 的 base instructions，使合成请求在提示词层面贴近真实 Codex 行为；
+diff --git a/backend/internal/service/openai_codex_transform_test.go b/backend/internal/service/openai_codex_transform_test.go
+index 6a682ce73..899cb74c6 100644
+--- a/backend/internal/service/openai_codex_transform_test.go
++++ b/backend/internal/service/openai_codex_transform_test.go
+@@ -1977,6 +1977,80 @@ func TestApplyCodexOAuthTransform_JsonObjectKeepsJsonInstructionInInput(t *testi
+ 	require.Equal(t, "user", user["role"])
+ }
+ 
++func TestApplyCodexOAuthTransform_GPT62And63RewritesSystemToDeveloperInPlace(t *testing.T) {
++	t.Run("system without instructions keeps instructions empty", func(t *testing.T) {
++		reqBody := map[string]any{
++			"model": "gpt-6.2-sol",
++			"input": []any{
++				map[string]any{"role": "system", "content": "You are a coding assistant."},
++				map[string]any{"role": "user", "content": "Write a function."},
++			},
++		}
++
++		result := applyCodexOAuthTransformWithOptions(reqBody, codexOAuthTransformOptions{
++			OmitPromotedSystemMessagesFromInput: true,
++		})
++
++		require.True(t, result.Modified)
++		require.Equal(t, "", reqBody["instructions"])
++		input, ok := reqBody["input"].([]any)
++		require.True(t, ok)
++		require.Len(t, input, 2)
++		dev, ok := input[0].(map[string]any)
++		require.True(t, ok)
++		require.Equal(t, "developer", dev["role"])
++		require.Equal(t, "You are a coding assistant.", dev["content"])
++		user, ok := input[1].(map[string]any)
++		require.True(t, ok)
++		require.Equal(t, "user", user["role"])
++	})
++
++	t.Run("system with explicit instructions preserves both separately", func(t *testing.T) {
++		reqBody := map[string]any{
++			"model":        "gpt-6.3-astra",
++			"instructions": "Current turn note.",
++			"input": []any{
++				map[string]any{"role": "system", "content": "Reusable prefix."},
++				map[string]any{"role": "user", "content": "Hi"},
++			},
++		}
++
++		result := applyCodexOAuthTransformWithOptions(reqBody, codexOAuthTransformOptions{
++			OmitPromotedSystemMessagesFromInput: true,
++		})
++
++		require.True(t, result.Modified)
++		require.Equal(t, "Current turn note.", reqBody["instructions"])
++		input, ok := reqBody["input"].([]any)
++		require.True(t, ok)
++		require.Len(t, input, 2)
++		dev, ok := input[0].(map[string]any)
++		require.True(t, ok)
++		require.Equal(t, "developer", dev["role"])
++		require.Equal(t, "Reusable prefix.", dev["content"])
++	})
++
++	t.Run("user-first without instructions inserts cacheable developer default", func(t *testing.T) {
++		reqBody := map[string]any{
++			"model": "gpt-6.3-astra",
++			"input": []any{
++				map[string]any{"role": "user", "content": "Hi"},
++			},
++		}
++
++		result := applyCodexOAuthTransform(reqBody, false, false)
++
++		require.True(t, result.Modified)
++		require.Equal(t, "", reqBody["instructions"])
++		input, ok := reqBody["input"].([]any)
++		require.True(t, ok)
++		require.Len(t, input, 2)
++		dev, ok := input[0].(map[string]any)
++		require.True(t, ok)
++		require.Equal(t, "developer", dev["role"])
++	})
++}
++
+ func TestIsInstructionsEmpty(t *testing.T) {
+ 	tests := []struct {
+ 		name     string
+diff --git a/backend/internal/service/openai_gateway_chat_completions_test.go b/backend/internal/service/openai_gateway_chat_completions_test.go
+index e7838e6f7..057f16d20 100644
+--- a/backend/internal/service/openai_gateway_chat_completions_test.go
++++ b/backend/internal/service/openai_gateway_chat_completions_test.go
+@@ -918,6 +918,11 @@ func TestForwardAsChatCompletions_OAuthDoesNotInjectDefaultInstructions(t *testi
+ 
+ func forwardOAuthChatCompletionsForUpstreamBody(t *testing.T, body []byte) []byte {
+ 	t.Helper()
++	return forwardOAuthChatCompletionsForUpstreamBodyWithModel(t, body, "gpt-5.4")
++}
++
++func forwardOAuthChatCompletionsForUpstreamBodyWithModel(t *testing.T, body []byte, defaultMappedModel string) []byte {
++	t.Helper()
+ 
+ 	gin.SetMode(gin.TestMode)
+ 	rec := httptest.NewRecorder()
+@@ -943,7 +948,7 @@ func forwardOAuthChatCompletionsForUpstreamBody(t *testing.T, body []byte) []byt
+ 		},
+ 	}
+ 
+-	result, err := svc.ForwardAsChatCompletions(context.Background(), c, account, body, "", "gpt-5.4")
++	result, err := svc.ForwardAsChatCompletions(context.Background(), c, account, body, "", defaultMappedModel)
+ 	require.Error(t, err)
+ 	require.Nil(t, result)
+ 	require.NotEmpty(t, upstream.lastBody)
+@@ -989,6 +994,53 @@ func TestForwardAsChatCompletions_OAuthKeepsMixedSystemContentInInput(t *testing
+ 	require.Equal(t, "https://example.com/reference.png", gjson.GetBytes(upstreamBody, "input.0.content.1.image_url").String())
+ }
+ 
++func TestForwardAsChatCompletions_OAuthGPT62And63RewritesSystemToDeveloperInInput(t *testing.T) {
++	const systemPrompt = "Reusable developer guidance for cacheable prefix."
++	for _, tc := range []struct {
++		name  string
++		model string
++		body  string
++	}{
++		{
++			name:  "gpt-6.2-sol plain text system",
++			model: "gpt-6.2-sol",
++			body:  `{"model":"gpt-6.2-sol","messages":[{"role":"system","content":"` + systemPrompt + `"},{"role":"user","content":"hello"}],"stream":false}`,
++		},
++		{
++			name:  "gpt-6.3-astra plain text system",
++			model: "gpt-6.3-astra",
++			body:  `{"model":"gpt-6.3-astra","messages":[{"role":"system","content":"` + systemPrompt + `"},{"role":"user","content":"hello"}],"stream":false}`,
++		},
++		{
++			name:  "gpt-6.2-astra json_object system",
++			model: "gpt-6.2-astra",
++			body:  `{"model":"gpt-6.2-astra","messages":[{"role":"system","content":"` + systemPrompt + ` Return JSON."},{"role":"user","content":"hello"}],"response_format":{"type":"json_object"},"stream":false}`,
++		},
++		{
++			name:  "gpt-6.2-sol responses-shape system",
++			model: "gpt-6.2-sol",
++			body:  `{"model":"gpt-6.2-sol","input":[{"role":"system","content":"` + systemPrompt + `"},{"role":"user","content":"hello"}],"stream":false}`,
++		},
++		{
++			name:  "gpt-6.3-astra responses-shape developer",
++			model: "gpt-6.3-astra",
++			body:  `{"model":"gpt-6.3-astra","input":[{"role":"developer","content":"` + systemPrompt + `"},{"role":"user","content":"hello"}],"stream":false}`,
++		},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			upstreamBody := forwardOAuthChatCompletionsForUpstreamBodyWithModel(t, []byte(tc.body), tc.model)
++
++			require.True(t, gjson.GetBytes(upstreamBody, "instructions").Exists())
++			require.Equal(t, "", gjson.GetBytes(upstreamBody, "instructions").String())
++			require.Equal(t, int64(2), gjson.GetBytes(upstreamBody, "input.#").Int())
++			require.Equal(t, "developer", gjson.GetBytes(upstreamBody, "input.0.role").String())
++			require.Contains(t, gjson.GetBytes(upstreamBody, "input.0.content").String(), systemPrompt)
++			require.Equal(t, "user", gjson.GetBytes(upstreamBody, "input.1.role").String())
++			require.Equal(t, 1, strings.Count(string(upstreamBody), systemPrompt))
++		})
++	}
++}
++
+ func TestForwardAsChatCompletions_ClientDisconnectDrainsUpstreamUsage(t *testing.T) {
+ 	gin.SetMode(gin.TestMode)
+ 
+diff --git a/backend/internal/service/openai_gateway_forward.go b/backend/internal/service/openai_gateway_forward.go
+index 518091a9a..d30c6db9e 100644
+--- a/backend/internal/service/openai_gateway_forward.go
++++ b/backend/internal/service/openai_gateway_forward.go
+@@ -452,8 +452,10 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
+ 			upstreamModel = compactModel
+ 		}
+ 	}
+-	instructionsEmpty := requestView.InstructionsEmpty
+-	if instructionsEmpty && account.UsesOpenAICodexProtocol() && !compatMessagesBridge && !nativeCNResponses {
++	// Remember the decision across patch flushes and the subsequent OAuth transform.
++	synthesize := requestView.InstructionsEmpty && account.UsesOpenAICodexProtocol() && !compatMessagesBridge && !nativeCNResponses
++	cacheableDefault := synthesize && !isCompactRequest && usesCacheableCodexDeveloperPrefix(upstreamModel)
++	if synthesize && !cacheableDefault {
+ 		markPatchSet("instructions", defaultCodexSynthInstructions(upstreamModel))
+ 	}
+ 	if billingModel != requestedModel {
+@@ -474,6 +476,15 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
+ 		markPatchSet("reasoning.effort", "none")
+ 		logger.LegacyPrintf("service.openai_gateway", "[OpenAI] Normalized reasoning.effort: minimal -> none (account: %s)", account.Name)
+ 	}
++	if cacheableDefault {
++		decoded, decodeErr := ensureReqBody()
++		if decodeErr != nil {
++			return nil, decodeErr
++		}
++		if applyCacheableCodexDefault(decoded, upstreamModel) {
++			markDecodedModified()
++		}
++	}
+ 	if requestView.TextFormatType == "json_schema" || requestView.ResponseFormatType == "json_schema" {
+ 		decoded, decodeErr := ensureReqBody()
+ 		if decodeErr != nil {
+@@ -585,6 +596,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
+ 			codexResult = applyCodexOAuthTransformWithOptions(decoded, codexOAuthTransformOptions{
+ 				IsCodexCLI:                          isCodexCLI,
+ 				IsCompact:                           isCompactRequest,
++				SkipDefaultInstructions:             cacheableDefault,
+ 				OmitPromotedSystemMessagesFromInput: omitPromotedSystemMessages,
+ 				ResponsesLite:                       responsesLite,
+ 			})
+diff --git a/backend/internal/service/openai_oauth_passthrough_test.go b/backend/internal/service/openai_oauth_passthrough_test.go
+index 1da794c2d..961a8b8ed 100644
+--- a/backend/internal/service/openai_oauth_passthrough_test.go
++++ b/backend/internal/service/openai_oauth_passthrough_test.go
+@@ -2877,3 +2877,78 @@ func TestOpenAIGatewayService_OAuthLegacy_GroupForceOpenAIUltrafast(t *testing.T
+ 		require.Nil(t, upstream.lastReq)
+ 	})
+ }
++
++func TestResponsesCacheableCodexDefaults(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++	const update = `{"type":"configuration_update","reasoning":{"effort":"high"}}`
++	const user = `{"type":"message","role":"user","content":"hi"}`
++	const developer = `{"type":"message","role":"developer","content":"custom"}`
++	const system = `{"type":"message","role":"system","content":"custom"}`
++	for _, tc := range []struct {
++		name, model, fields, wantRole, wantText, wantInstructions string
++		count                                                     int
++	}{
++		{"ordinary", "gpt-6.3-astra", `"input":[{"role":"user","content":"hi"}]`, "developer", "base", "", 2},
++		{"string", "gpt-6.2-sol", `"input":"hi"`, "developer", "base", "", 2},
++		{"client base", "gpt-6.3-astra", `"input":[{"role":"developer","content":[{"type":"input_text","text":"custom"}]},{"role":"user","content":"hi"}]`, "developer", "custom", "", 2},
++		{"update before user", "gpt-6.3-astra", `"input":[` + update + `,` + user + `]`, "developer", "base", "", 3},
++		{"update before client base", "gpt-6.3-astra", `"input":[` + update + `,` + developer + `,` + user + `]`, "developer", "custom", "", 3},
++		{"update before system", "gpt-6.3-astra", `"input":[` + update + `,` + system + `,` + user + `]`, "developer", "custom", "", 3},
++		{"sol update before user", "gpt-6.2-sol", `"input":[` + update + `,` + user + `]`, "developer", "base", "", 3},
++		{"sol update before client base", "gpt-6.2-sol", `"input":[` + update + `,` + developer + `,` + user + `]`, "developer", "custom", "", 3},
++		{"sol update before system", "gpt-6.2-sol", `"input":[` + update + `,` + system + `,` + user + `]`, "developer", "custom", "", 3},
++		{"append", "gpt-6.3-astra", `"input":[{"role":"user","content":"hi"},{"role":"assistant","content":"OK"},{"role":"user","content":"again"}]`, "developer", "base", "", 4},
++		{"explicit", "gpt-6.3-astra", `"instructions":"current turn","input":"hi"`, "user", "hi", "current turn", 1},
++		{"legacy", "gpt-6.1-sol", `"input":"hi"`, "user", "hi", "base", 1},
++		{"legacy system", "gpt-6.1-sol", `"instructions":"current turn","input":[{"role":"system","content":"custom"},{"role":"user","content":"hi"}]`, "user", "hi", "custom\n\ncurrent turn", 1},
++		{"system", "gpt-6.2-astra", `"input":[{"role":"system","content":"custom"},{"role":"user","content":"hi"}]`, "developer", "custom", "", 2},
++		{"system with explicit instructions", "gpt-6.3-astra", `"instructions":"current turn","input":[{"role":"system","content":"custom"},{"role":"user","content":"hi"}]`, "developer", "custom", "current turn", 2},
++		{"system json object", "gpt-6.2-sol", `"text":{"format":{"type":"json_object"}},"input":[{"role":"system","content":"Return JSON."},{"role":"user","content":"hi"}]`, "developer", "Return JSON.", "", 2},
++		{"mid-turn system after user", "gpt-6.3-astra", `"input":[{"role":"user","content":"hi"},{"role":"system","content":"mid reminder"}]`, "developer", "base", "", 3},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			c, _ := gin.CreateTestContext(httptest.NewRecorder())
++			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
++			upstream := &httpUpstreamRecorder{resp: &http.Response{
++				StatusCode: http.StatusOK,
++				Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
++				Body:       io.NopCloser(strings.NewReader(`data: {"type":"response.completed","response":{"id":"resp_1","status":"completed","output":[],"usage":{"input_tokens":1,"output_tokens":1}}}` + "\n\ndata: [DONE]\n\n")),
++			}}
++			svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream}
++			account := &Account{
++				ID: 123, Platform: PlatformOpenAI, Type: AccountTypeOAuth,
++				Credentials: map[string]any{"access_token": "test"},
++				Extra:       map[string]any{"openai_oauth_responses_websockets_v2_mode": OpenAIWSIngressModeOff},
++			}
++			_, err := svc.Forward(context.Background(), c, account, []byte(fmt.Sprintf(`{"model":%q,"stream":true,"prompt_cache_key":"stable",%s}`, tc.model, tc.fields)))
++			require.NoError(t, err)
++			out := gjson.ParseBytes(upstream.lastBody)
++			base := defaultCodexSynthInstructions(tc.model)
++			if tc.wantInstructions == "base" {
++				tc.wantInstructions = base
++			}
++			if tc.wantText == "base" {
++				tc.wantText = base
++			}
++			require.True(t, out.Get("instructions").String() == tc.wantInstructions, "unexpected top-level instructions (%d bytes)", len(out.Get("instructions").String()))
++			items := out.Get("input").Array()
++			require.Len(t, items, tc.count)
++			if gjson.Get("{"+tc.fields+"}", "input.0.type").String() == responsesConfigurationUpdate {
++				require.JSONEq(t, update, items[0].Raw)
++				require.JSONEq(t, user, items[2].Raw)
++				items = items[1:]
++			}
++			require.Equal(t, tc.wantRole, items[0].Get("role").String())
++			content := items[0].Get("content")
++			if content.IsArray() {
++				content = content.Get("0.text")
++			}
++			require.True(t, tc.wantText == content.String())
++			if tc.name == "mid-turn system after user" {
++				require.Equal(t, "developer", items[2].Get("role").String())
++				require.Equal(t, "mid reminder", items[2].Get("content").String())
++			}
++			require.Equal(t, "stable", out.Get("prompt_cache_key").String())
++		})
++	}
++}

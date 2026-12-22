@@ -122,6 +122,8 @@ func normalizeTier(raw string) string {
 		return "ULTRA"
 	case strings.Contains(lower, "pro"):
 		return "PRO"
+	case strings.Contains(lower, "plus"):
+		return "PLUS"
 	case strings.Contains(lower, "free"):
 		return "FREE"
 	default:

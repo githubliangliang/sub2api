@@ -1,0 +1,110 @@
+diff --git a/backend/internal/service/gateway_claude_oauth_body.go b/backend/internal/service/gateway_claude_oauth_body.go
+index 50d94f443..5d58d262d 100644
+--- a/backend/internal/service/gateway_claude_oauth_body.go
++++ b/backend/internal/service/gateway_claude_oauth_body.go
+@@ -1250,37 +1250,40 @@ func injectAnthropicCacheControlTTL1h(body []byte) []byte {
+ // its full, partial-from and partial-up-to variants, and no other prompt it sends.
+ const claudeCodeCompactPreamble = "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\n\n"
+ 
+-// isClaudeCodeCompactionRequest reports whether the last user message is a compact
+-// prompt. When auto-compaction fires during a tool loop the prompt arrives as a text
+-// block merged into the user message that carries the tool_result.
++// isClaudeCodeCompactionRequest checks the last user message and any system
++// messages after it. During a tool loop the compact prompt can be merged with
++// the tool_result or sent separately in a trailing system message.
+ func isClaudeCodeCompactionRequest(body []byte) bool {
+-	return claudeLastUserTextHasPrefix(body, claudeCodeCompactPreamble)
+-}
+-
+-// claudeLastUserTextHasPrefix reports whether a text block (or the string content) of
+-// the last user message starts with any of prefixes.
+-func claudeLastUserTextHasPrefix(body []byte, prefixes ...string) bool {
+-	hasPrefix := func(s string) bool {
+-		for _, p := range prefixes {
+-			if strings.HasPrefix(s, p) {
+-				return true
+-			}
+-		}
+-		return false
+-	}
+-	var last gjson.Result
++	var closing []gjson.Result
+ 	gjson.GetBytes(body, "messages").ForEach(func(_, msg gjson.Result) bool {
+-		if msg.Get("role").String() == "user" {
+-			last = msg.Get("content")
++		switch msg.Get("role").String() {
++		case "user":
++			closing = append(closing[:0], msg.Get("content"))
++		case "system":
++			if len(closing) > 0 {
++				content := msg.Get("content")
++				if content.Type == gjson.String || content.IsArray() {
++					closing = append(closing, content)
++				}
++			}
+ 		}
+ 		return true
+ 	})
+-	if last.Type == gjson.String {
+-		return hasPrefix(last.Str)
++	for _, content := range closing {
++		if claudeContentHasCompactPrompt(content) {
++			return true
++		}
++	}
++	return false
++}
++
++func claudeContentHasCompactPrompt(content gjson.Result) bool {
++	if content.Type == gjson.String {
++		return strings.HasPrefix(content.Str, claudeCodeCompactPreamble)
+ 	}
+ 	found := false
+-	last.ForEach(func(_, block gjson.Result) bool {
+-		found = block.Get("type").String() == "text" && hasPrefix(block.Get("text").String())
++	content.ForEach(func(_, block gjson.Result) bool {
++		found = block.Get("type").String() == "text" && strings.HasPrefix(block.Get("text").String(), claudeCodeCompactPreamble)
+ 		return !found
+ 	})
+ 	return found
+diff --git a/backend/internal/service/gateway_compaction_cache_ttl_test.go b/backend/internal/service/gateway_compaction_cache_ttl_test.go
+index 5dfb1a39c..49029ebe2 100644
+--- a/backend/internal/service/gateway_compaction_cache_ttl_test.go
++++ b/backend/internal/service/gateway_compaction_cache_ttl_test.go
+@@ -79,6 +79,36 @@ func TestInjectAnthropicCacheControlTTL1h_NonCompactionStill1h(t *testing.T) {
+ 	}
+ }
+ 
++func TestInjectAnthropicCacheControlTTL1h_TrailingSystem(t *testing.T) {
++	prompt := compactionTestJSONString(t, testCompactPrompt)
++	user := `{"role":"user","content":"question"}`
++	toolUse := `{"role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"Bash","input":{}}]}`
++	toolResult := `{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"ok"}]}`
++	toolLoop := user + "," + toolUse + "," + toolResult
++	system := `{"role":"system","content":` + prompt + `}`
++	blocks := `{"role":"system","content":[{"type":"text","text":"reminder"},{"type":"text","text":` + prompt + `}]}`
++	reminder := `{"role":"system","content":"reminder"}`
++	for _, tc := range []struct {
++		name     string
++		messages string
++		wantTTL  string
++	}{
++		{"string", user + "," + system, "5m"},
++		{"after_tool_result", toolLoop + "," + blocks, "5m"},
++		{"multiple_system_messages", toolLoop + "," + system + "," + reminder, "5m"},
++		{"before_last_user", user + "," + system + "," + toolUse + "," + toolResult, "1h"},
++		{"no_user", blocks, "1h"},
++		{"object_content", user + `,{"role":"system","content":{"item":{"type":"text","text":` + prompt + `}}}`, "1h"},
++		{"ordinary_request", toolLoop + "," + reminder, "1h"},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			body := []byte(`{"messages":[` + tc.messages + `],"system":[{"type":"text","text":"instructions","cache_control":{"type":"ephemeral"}}]}`)
++			out := injectAnthropicCacheControlTTL1h(body)
++			require.Equal(t, tc.wantTTL, gjson.GetBytes(out, "system.0.cache_control.ttl").String())
++		})
++	}
++}
++
+ func TestIsClaudeCodeCompactionRequest_OnlyLastUserMessageCounts(t *testing.T) {
+ 	earlier := `{"messages":[{"role":"user","content":` + compactionTestJSONString(t, testCompactPrompt) + `},{"role":"assistant","content":"summary"},{"role":"user","content":"next question"}]}`
+ 	require.False(t, isClaudeCodeCompactionRequest([]byte(earlier)))

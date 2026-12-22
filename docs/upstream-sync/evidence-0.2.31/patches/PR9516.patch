@@ -1,0 +1,1281 @@
+diff --git a/backend/internal/repository/account_repo.go b/backend/internal/repository/account_repo.go
+index e46f4657a..fd0b226c0 100644
+--- a/backend/internal/repository/account_repo.go
++++ b/backend/internal/repository/account_repo.go
+@@ -3162,6 +3162,16 @@ func ollamaCloudUsageSnapshotClearRequested(extra map[string]any) bool {
+ 	return ok && value == nil
+ }
+ 
++func codexVideoReadBridgeClearRequested(extra map[string]any) bool {
++	value, ok := extra[service.CodexVideoReadBridgeExtraKey]
++	return ok && value == nil
++}
++
++func codexVideoReadBridgeLegacyClearRequested(extra map[string]any) bool {
++	value, ok := extra[service.CodexVideoReadBridgeLegacyExtraKey]
++	return ok && value == nil
++}
++
+ func (r *accountRepository) BulkUpdate(ctx context.Context, ids []int64, updates service.AccountBulkUpdate) (int64, error) {
+ 	if len(ids) == 0 {
+ 		return 0, nil
+@@ -3316,6 +3326,13 @@ func (r *accountRepository) BulkUpdate(ctx context.Context, ids []int64, updates
+ 			if ollamaCloudUsageSnapshotClearRequested(updates.Extra) {
+ 				extraExpression = "(" + extraExpression + ") - 'ollama_cloud_usage_snapshot'"
+ 			}
++			if codexVideoReadBridgeClearRequested(updates.Extra) {
++				extraExpression = "(" + extraExpression + ") - '" + service.CodexVideoReadBridgeExtraKey + "'"
++			}
++			if codexVideoReadBridgeClearRequested(updates.Extra) || codexVideoReadBridgeLegacyClearRequested(updates.Extra) {
++				extraExpression = "(" + extraExpression + ") - '" + service.CodexVideoReadBridgeLegacyExtraKey + "'"
++				extraExpression = "(CASE WHEN jsonb_typeof((" + extraExpression + ") -> 'openai') = 'object' THEN (" + extraExpression + ") || jsonb_build_object('openai', ((" + extraExpression + ") -> 'openai') - '" + service.CodexVideoReadBridgeExtraKey + "' - '" + service.CodexVideoReadBridgeLegacyExtraKey + "') ELSE (" + extraExpression + ") END)"
++			}
+ 		}
+ 		eligibleAccount := "platform IN (" + ollamaCloudUsagePlatformsSQL + ") AND type = 'apikey'"
+ 		groupIdentityChanged := ""
+diff --git a/backend/internal/repository/scheduler_cache.go b/backend/internal/repository/scheduler_cache.go
+index b9dce0d10..7fcee6270 100644
+--- a/backend/internal/repository/scheduler_cache.go
++++ b/backend/internal/repository/scheduler_cache.go
+@@ -1574,6 +1574,12 @@ func buildSchedulerMetadataAccount(account service.Account) service.Account {
+ 			metadata.Credentials["subscription_tier"] = tier
+ 		}
+ 	}
++	if override := account.CodexVideoReadBridgeOverride(); override != nil {
++		if metadata.Extra == nil {
++			metadata.Extra = make(map[string]any)
++		}
++		metadata.Extra[service.CodexVideoReadBridgeExtraKey] = *override
++	}
+ 	return metadata
+ }
+ 
+@@ -1640,6 +1646,10 @@ func filterSchedulerCredentials(credentials map[string]any) map[string]any {
+ 	// Candidate-list admission evaluates the account override before hydrating
+ 	// the full account. Dropping it silently falls back to the platform threshold.
+ 	keys := []string{"model_mapping", "compact_model_mapping", "api_key", "project_id", "oauth_type", "plan_type", "account_scheduling_threshold",
++		// OpenAI OAuth video_read 候选过滤按 SupportsOpenAIEndpointCapability 校验
++		// GetChatGPTAccountID() 非空；缺失 chatgpt_account_id 会导致快照态下全部直连
++		// OAuth 账号在选号阶段被判 capability_mismatch，表现为 /v1/files 成功但 /v1/responses 503。
++		"chatgpt_account_id",
+ 		// OpenAI 端点能力集必须进投影：候选过滤按 SupportsOpenAIEndpointCapability 判
+ 		// capability_mismatch，而 Seedance 分支直接读该键、不走「未配置即放行」。
+ 		// 裁掉后 Seedance 账号在选号阶段必然被剔除，表现为 /v1/models 能列出模型、
+@@ -1720,6 +1730,10 @@ func filterSchedulerExtra(extra map[string]any) map[string]any {
+ 		"openai_oauth_passthrough",
+ 		// 透传账号显式开启按模型筛选后，候选过滤同样依赖本投影里的开关判定白名单。
+ 		"openai_passthrough_model_filter",
++		// OpenAI OAuth video_read 账号级桥接开关必须进投影：候选过滤按
++		// CodexVideoReadBridgeOverride 判断该账号是否显式启用/禁用 video_read。
++		service.CodexVideoReadBridgeExtraKey,
++		service.CodexVideoReadBridgeLegacyExtraKey,
+ 		// 生图尺寸档位在候选过滤阶段按本投影判定，裁掉后受限账号会接到不允许的档位。
+ 		service.AccountExtraOpenAIImageSizeTiers,
+ 		// ollama_cloud 空 mapping 的出站白名单必须进投影：候选过滤的
+diff --git a/backend/internal/repository/scheduler_cache_test.go b/backend/internal/repository/scheduler_cache_test.go
+index d6dfe7e01..5ca549735 100644
+--- a/backend/internal/repository/scheduler_cache_test.go
++++ b/backend/internal/repository/scheduler_cache_test.go
+@@ -56,6 +56,45 @@ func TestSchedulerMetadataAccountKeepsOpenAISubscriptionIdentity(t *testing.T) {
+ 	require.Empty(t, metadata.GetCredential("access_token"))
+ }
+ 
++func TestSchedulerMetadataAccountKeepsOpenAIVideoReadBridgeProjection(t *testing.T) {
++	account := service.Account{
++		ID:       26,
++		Platform: service.PlatformOpenAI,
++		Type:     service.AccountTypeOAuth,
++		Credentials: map[string]any{
++			"chatgpt_account_id": "acct_video_123",
++			"access_token":       "secret-access-token",
++			"refresh_token":      "secret-refresh-token",
++		},
++		Extra: map[string]any{
++			service.PlatformOpenAI: map[string]any{
++				service.CodexVideoReadBridgeExtraKey: true,
++			},
++		},
++	}
++
++	_, payload, err := marshalSchedulerCacheAccount(account)
++	require.NoError(t, err)
++	var metadata service.Account
++	require.NoError(t, json.Unmarshal([]byte(payload), &metadata))
++
++	require.Equal(t, "acct_video_123", metadata.GetChatGPTAccountID())
++	require.Empty(t, metadata.GetCredential("access_token"))
++	require.Empty(t, metadata.GetCredential("refresh_token"))
++	require.True(t, metadata.SupportsOpenAIEndpointCapability(service.OpenAIEndpointCapabilityCodexVideoRead))
++	override := metadata.CodexVideoReadBridgeOverride()
++	require.NotNil(t, override)
++	require.True(t, *override)
++
++	disabled := account
++	disabled.Extra = map[string]any{service.CodexVideoReadBridgeExtraKey: false}
++	disabledMeta := buildSchedulerMetadataAccount(disabled)
++	require.False(t, disabledMeta.SupportsOpenAIEndpointCapability(service.OpenAIEndpointCapabilityCodexVideoRead))
++	disabledOverride := disabledMeta.CodexVideoReadBridgeOverride()
++	require.NotNil(t, disabledOverride)
++	require.False(t, *disabledOverride)
++}
++
+ func TestSchedulerMetadataAccountKeepsProArgonQuotaIsolation(t *testing.T) {
+ 	account := service.Account{
+ 		ID: 25, Platform: service.PlatformAntigravity, Type: service.AccountTypeOAuth,
+diff --git a/backend/internal/service/admin_account.go b/backend/internal/service/admin_account.go
+index 98d7599a5..c3399bfe6 100644
+--- a/backend/internal/service/admin_account.go
++++ b/backend/internal/service/admin_account.go
+@@ -358,6 +358,9 @@ func (s *adminServiceImpl) DuplicateAccount(ctx context.Context, id int64, actor
+ 	}
+ 	duplicate.AccountGroups = groups
+ 	duplicate.GroupIDs = groupIDs
++	AfterAccountCommit(ctx, func(context.Context) {
++		s.invalidateOpenAIVideoOptInCache()
++	})
+ 	return duplicate, nil
+ }
+ 
+@@ -651,6 +654,7 @@ func (s *adminServiceImpl) CreateAccount(ctx context.Context, input *CreateAccou
+ 	}
+ 
+ 	AfterAccountCommit(ctx, func(_ context.Context) {
++		s.invalidateOpenAIVideoOptInCache()
+ 		// OAuth 账号：创建后异步设置隐私。
+ 		// 使用 Ensure（幂等）而非 Force：新建账号 Extra 为空时效果相同，但更安全。
+ 		if account.Type == AccountTypeOAuth {
+@@ -1091,6 +1095,9 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
+ 	if err != nil {
+ 		return nil, err
+ 	}
++	AfterAccountCommit(ctx, func(context.Context) {
++		s.invalidateOpenAIVideoOptInCache()
++	})
+ 	return updated, nil
+ }
+ 
+@@ -1162,7 +1169,13 @@ func (s *adminServiceImpl) UpdateAccountExtra(ctx context.Context, id int64, upd
+ 	if len(updates) == 0 {
+ 		return nil
+ 	}
+-	return s.accountRepo.UpdateExtra(ctx, id, updates)
++	if err := s.accountRepo.UpdateExtra(ctx, id, updates); err != nil {
++		return err
++	}
++	AfterAccountCommit(ctx, func(context.Context) {
++		s.invalidateOpenAIVideoOptInCache()
++	})
++	return nil
+ }
+ 
+ // BulkUpdateAccounts updates multiple accounts in one request.
+@@ -1440,6 +1453,9 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
+ 		result.Results = append(result.Results, entry)
+ 	}
+ 
++	AfterAccountCommit(ctx, func(context.Context) {
++		s.invalidateOpenAIVideoOptInCache()
++	})
+ 	return result, nil
+ }
+ 
+@@ -1573,6 +1589,9 @@ func (s *adminServiceImpl) DeleteAccount(ctx context.Context, id int64) error {
+ 	if err := s.accountRepo.Delete(ctx, id); err != nil {
+ 		return err
+ 	}
++	AfterAccountCommit(ctx, func(context.Context) {
++		s.invalidateOpenAIVideoOptInCache()
++	})
+ 	return nil
+ }
+ 
+@@ -1618,12 +1637,19 @@ func (s *adminServiceImpl) ClearAccountError(ctx context.Context, id int64) (*Ac
+ 		if s.runtimeBlocker != nil {
+ 			s.runtimeBlocker.ClearAccountSchedulingBlock(id)
+ 		}
++		s.invalidateOpenAIVideoOptInCache()
+ 	})
+ 	return account, nil
+ }
+ 
+ func (s *adminServiceImpl) SetAccountError(ctx context.Context, id int64, errorMsg string) error {
+-	return s.accountRepo.SetError(ctx, id, errorMsg)
++	if err := s.accountRepo.SetError(ctx, id, errorMsg); err != nil {
++		return err
++	}
++	AfterAccountCommit(ctx, func(context.Context) {
++		s.invalidateOpenAIVideoOptInCache()
++	})
++	return nil
+ }
+ 
+ func (s *adminServiceImpl) SetAccountSchedulable(ctx context.Context, id int64, schedulable bool) (*Account, error) {
+@@ -1649,6 +1675,9 @@ func (s *adminServiceImpl) SetAccountSchedulable(ctx context.Context, id int64,
+ 	if err != nil {
+ 		return nil, err
+ 	}
++	AfterAccountCommit(ctx, func(context.Context) {
++		s.invalidateOpenAIVideoOptInCache()
++	})
+ 	return updated, nil
+ }
+ 
+diff --git a/backend/internal/service/admin_service.go b/backend/internal/service/admin_service.go
+index 8c0f91249..8432936ae 100644
+--- a/backend/internal/service/admin_service.go
++++ b/backend/internal/service/admin_service.go
+@@ -739,6 +739,21 @@ type ChannelCacheInvalidator interface {
+ 	InvalidateCache()
+ }
+ 
++type openAIVideoOptInCacheInvalidator interface {
++	InvalidateVideoOptInCache()
++}
++
++var _ openAIVideoOptInCacheInvalidator = (*OpenAIGatewayService)(nil)
++
++func (s *adminServiceImpl) invalidateOpenAIVideoOptInCache() {
++	if s == nil {
++		return
++	}
++	if invalidator, ok := s.runtimeBlocker.(openAIVideoOptInCacheInvalidator); ok && invalidator != nil {
++		invalidator.InvalidateVideoOptInCache()
++	}
++}
++
+ type adminRechargeAffiliateAccruer interface {
+ 	AccrueInviteRebate(ctx context.Context, inviteeUserID int64, baseRechargeAmount float64) (float64, error)
+ }
+diff --git a/backend/internal/service/codex_video_read_bridge.go b/backend/internal/service/codex_video_read_bridge.go
+index 6ea66d27f..8254f808e 100644
+--- a/backend/internal/service/codex_video_read_bridge.go
++++ b/backend/internal/service/codex_video_read_bridge.go
+@@ -26,9 +26,15 @@ import (
+ )
+ 
+ const (
+-	featureKeyCodexVideoReadBridge    = "codex_video_read_bridge"
+-	openAIVideoGroupOptInCacheTTL     = 5 * time.Second
+-	openAIVideoGroupOptInCacheMaxSize = 1024
++	// CodexVideoReadBridgeExtraKey is the canonical account.extra key for
++	// per-account OpenAI OAuth server-side video_read bridge overrides.
++	CodexVideoReadBridgeExtraKey = "codex_video_read_bridge"
++	// CodexVideoReadBridgeLegacyExtraKey is the legacy alias for
++	// CodexVideoReadBridgeExtraKey.
++	CodexVideoReadBridgeLegacyExtraKey = "codex_video_read_bridge_enabled"
++	featureKeyCodexVideoReadBridge     = CodexVideoReadBridgeExtraKey
++	openAIVideoGroupOptInCacheTTL      = 5 * time.Second
++	openAIVideoGroupOptInCacheMaxSize  = 1024
+ 	// maxOpenAIVideoTurnResponseBytes bounds a single inference turn's buffered
+ 	// SSE/JSON response (text, reasoning, and video_read tool call) so one turn
+ 	// can never claim the general 128 MiB response ceiling.
+@@ -199,11 +205,19 @@ func (a *Account) CodexVideoReadBridgeOverride() *bool {
+ 	if a == nil || a.Platform != PlatformOpenAI || a.Extra == nil {
+ 		return nil
+ 	}
+-	if override := boolOverrideFromMap(a.Extra, featureKeyCodexVideoReadBridge, "codex_video_read_bridge_enabled"); override != nil {
++	if raw, exists := a.Extra[featureKeyCodexVideoReadBridge]; exists {
++		if v, ok := raw.(bool); ok {
++			return boolOverridePtr(v)
++		}
++		if raw == nil {
++			return nil
++		}
++	}
++	if override := boolOverrideFromMap(a.Extra, CodexVideoReadBridgeLegacyExtraKey); override != nil {
+ 		return override
+ 	}
+ 	openaiConfig, _ := a.Extra[PlatformOpenAI].(map[string]any)
+-	return boolOverrideFromMap(openaiConfig, featureKeyCodexVideoReadBridge, "codex_video_read_bridge_enabled")
++	return boolOverrideFromMap(openaiConfig, featureKeyCodexVideoReadBridge, CodexVideoReadBridgeLegacyExtraKey)
+ }
+ 
+ // VideoStore returns the in-memory MP4 staging store for server-side video_read.
+diff --git a/backend/internal/service/codex_video_read_bridge_test.go b/backend/internal/service/codex_video_read_bridge_test.go
+index 60aca3e7f..19dd666ac 100644
+--- a/backend/internal/service/codex_video_read_bridge_test.go
++++ b/backend/internal/service/codex_video_read_bridge_test.go
+@@ -2439,11 +2439,13 @@ func TestCodexVideoReadBridgeRound5Regressions(t *testing.T) {
+ 					}
+ 					pr, pw := io.Pipe()
+ 					go func() {
++						prefix := "event: response.completed\n"
++						_, _ = pw.Write([]byte(prefix))
+ 						used := holdStore.WorkingUsed()
+ 						if used >= preparedLen+32*1024 {
+ 							usedDuringRespRead.Store(used)
+ 						}
+-						_, _ = pw.Write([]byte(sse))
++						_, _ = pw.Write([]byte(strings.TrimPrefix(sse, prefix)))
+ 						_ = pw.Close()
+ 					}()
+ 					return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"text/event-stream"}}, Body: pr}, nil
+@@ -2467,3 +2469,54 @@ func TestCodexVideoReadBridgeRound5Regressions(t *testing.T) {
+ 		require.Greater(t, usedDuringRespRead.Load(), int64(0), "preparedBody must remain charged in WorkingLease while response stream is consumed")
+ 	})
+ }
++
++func TestCodexVideoReadBridgeExplicitNilAndAdminCacheInvalidation(t *testing.T) {
++	t.Run("explicit top-level nil does not fall through to nested legacy openai override", func(t *testing.T) {
++		acc := &Account{
++			Platform: PlatformOpenAI,
++			Type:     AccountTypeOAuth,
++			Extra: map[string]any{
++				CodexVideoReadBridgeExtraKey: nil,
++				PlatformOpenAI: map[string]any{
++					CodexVideoReadBridgeExtraKey: true,
++				},
++			},
++		}
++		require.Nil(t, acc.CodexVideoReadBridgeOverride())
++	})
++
++	t.Run("adminServiceImpl invalidates OpenAIGatewayService video opt-in cache via runtimeBlocker", func(t *testing.T) {
++		ctx := context.Background()
++		groupID := int64(909)
++		apiKey := &APIKey{
++			ID:      1,
++			GroupID: &groupID,
++			Group:   &Group{ID: groupID, Platform: PlatformOpenAI},
++		}
++		repo := &videoBridgeTestAccountRepo{
++			accounts: []Account{{
++				ID:          1,
++				Platform:    PlatformOpenAI,
++				Type:        AccountTypeOAuth,
++				Status:      StatusActive,
++				Schedulable: true,
++				GroupIDs:    []int64{groupID},
++				Credentials: map[string]any{"access_token": "tok", "chatgpt_account_id": "acct_1"},
++			}},
++		}
++		gwSvc := &OpenAIGatewayService{
++			cfg:         &config.Config{},
++			accountRepo: repo,
++		}
++		require.False(t, gwSvc.IsCodexVideoReadBridgeEnabledForAPIKey(ctx, apiKey))
++
++		// Simulate account toggle enabled in DB while 5s negative cache entry is still fresh.
++		repo.accounts[0].Extra = map[string]any{CodexVideoReadBridgeExtraKey: true}
++		require.False(t, gwSvc.IsCodexVideoReadBridgeEnabledForAPIKey(ctx, apiKey), "cached negative result before invalidation")
++
++		adminSvc := &adminServiceImpl{runtimeBlocker: gwSvc}
++		adminSvc.invalidateOpenAIVideoOptInCache()
++
++		require.True(t, gwSvc.IsCodexVideoReadBridgeEnabledForAPIKey(ctx, apiKey), "invalidation must immediately expose account opt-in")
++	})
++}
+diff --git a/frontend/src/components/account/BulkEditAccountModal.vue b/frontend/src/components/account/BulkEditAccountModal.vue
+index 5bb3c1d6e..25474684b 100644
+--- a/frontend/src/components/account/BulkEditAccountModal.vue
++++ b/frontend/src/components/account/BulkEditAccountModal.vue
+@@ -1113,6 +1113,36 @@
+         </div>
+       </div>
+ 
++      <!-- Codex 视频读取桥接（仅 OpenAI OAuth） -->
++      <div v-if="allOpenAIOAuthOnly" class="border-t border-gray-200 pt-4 dark:border-dark-600">
++        <div class="mb-3 flex items-center justify-between">
++          <label
++            id="bulk-edit-codex-video-read-bridge-label"
++            class="input-label mb-0"
++            for="bulk-edit-codex-video-read-bridge-enabled"
++          >
++            {{ t('admin.accounts.openai.codexVideoReadBridge') }}
++          </label>
++          <input
++            id="bulk-edit-codex-video-read-bridge-enabled"
++            v-model="enableCodexVideoReadBridge"
++            type="checkbox"
++            class="rounded border-gray-300 text-primary-600 focus:ring-primary-500"
++          />
++        </div>
++        <div :class="!enableCodexVideoReadBridge && 'pointer-events-none opacity-50'">
++          <p class="mb-2 text-xs text-gray-500 dark:text-gray-400">
++            {{ t('admin.accounts.openai.codexVideoReadBridgeDesc') }}
++          </p>
++          <Select
++            v-model="codexVideoReadBridgeMode"
++            data-testid="bulk-codex-video-read-bridge-select"
++            :options="codexVideoReadBridgeModeOptions"
++            aria-labelledby="bulk-edit-codex-video-read-bridge-label"
++          />
++        </div>
++      </div>
++
+       <!-- Codex 指纹收敛模式（仅 OpenAI OAuth） -->
+       <div v-if="allOpenAIOAuth" class="border-t border-gray-200 pt-4 dark:border-dark-600">
+         <div class="mb-3 flex items-center justify-between">
+@@ -1866,6 +1896,14 @@ const openaiAPIKeyResponsesWebSocketV2Mode = ref<OpenAIWSMode>(OPENAI_WS_MODE_OF
+ const upstreamBillingAutoProbeMode = ref<'enabled' | 'disabled'>('enabled')
+ const codexCLIOnlyEnabled = ref(false)
+ const codexCLIOnlyAppServerEnabled = ref(false)
++type CodexVideoReadBridgeMode = 'inherit' | 'enabled' | 'disabled'
++const enableCodexVideoReadBridge = ref(false)
++const codexVideoReadBridgeMode = ref<CodexVideoReadBridgeMode>('inherit')
++const codexVideoReadBridgeModeOptions = computed(() => [
++  { value: 'inherit' as CodexVideoReadBridgeMode, label: t('admin.accounts.openai.codexVideoReadBridgeInherit') },
++  { value: 'enabled' as CodexVideoReadBridgeMode, label: t('admin.accounts.openai.codexVideoReadBridgeEnabled') },
++  { value: 'disabled' as CodexVideoReadBridgeMode, label: t('admin.accounts.openai.codexVideoReadBridgeDisabled') },
++])
+ type CodexFingerprintMode = 'off' | 'device' | 'session' | 'full'
+ const enableCodexFingerprintMode = ref(false)
+ const codexFingerprintMode = ref<CodexFingerprintMode>('off')
+@@ -2280,6 +2318,19 @@ const buildUpdatePayload = (): Record<string, unknown> | null => {
+     extra.codex_cli_only_allow_app_server = codexCLIOnlyAppServerEnabled.value
+   }
+ 
++  if (enableCodexVideoReadBridge.value && allOpenAIOAuthOnly.value) {
++    const extra = ensureExtra()
++    // 批量更新走 JSONB 合并：inherit 时显式写 null 清除账号级覆盖并回退到渠道/全局策略。
++    extra.codex_video_read_bridge_enabled = null
++    if (codexVideoReadBridgeMode.value === 'enabled') {
++      extra.codex_video_read_bridge = true
++    } else if (codexVideoReadBridgeMode.value === 'disabled') {
++      extra.codex_video_read_bridge = false
++    } else {
++      extra.codex_video_read_bridge = null
++    }
++  }
++
+   if (enableCodexFingerprintMode.value) {
+     const extra = ensureExtra()
+     // off 必须显式落键，不能靠删本地键表达。批量更新走 JSONB 顶层合并
+@@ -2417,6 +2468,7 @@ const handleSubmit = async () => {
+     enableUpstreamBillingAutoProbe.value ||
+     enableCodexCLIOnly.value ||
+     enableCodexCLIOnlyAppServer.value ||
++    (enableCodexVideoReadBridge.value && allOpenAIOAuthOnly.value) ||
+     enableCodexFingerprintMode.value ||
+     enableOpenAICompactMode.value ||
+     enableOpenAICompactModelMapping.value ||
+@@ -2573,6 +2625,8 @@ watch(
+       enableUpstreamBillingAutoProbe.value = false
+       enableCodexCLIOnly.value = false
+       enableCodexCLIOnlyAppServer.value = false
++      enableCodexVideoReadBridge.value = false
++      codexVideoReadBridgeMode.value = 'inherit'
+       enableCodexFingerprintMode.value = false
+       codexFingerprintMode.value = 'off'
+       enableOpenAICompactMode.value = false
+diff --git a/frontend/src/components/account/CreateAccountModal.vue b/frontend/src/components/account/CreateAccountModal.vue
+index 05afebd3a..32043b222 100644
+--- a/frontend/src/components/account/CreateAccountModal.vue
++++ b/frontend/src/components/account/CreateAccountModal.vue
+@@ -3769,6 +3769,28 @@
+         </div>
+       </div>
+ 
++      <!-- Codex 视频读取桥接（仅 OpenAI OAuth） -->
++      <div
++        v-if="form.platform === 'openai' && form.type === 'oauth'"
++        class="border-t border-gray-200 pt-4 dark:border-dark-600"
++      >
++        <div class="flex items-center justify-between gap-4">
++          <div class="min-w-0">
++            <label class="input-label mb-0">{{ t('admin.accounts.openai.codexVideoReadBridge') }}</label>
++            <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
++              {{ t('admin.accounts.openai.codexVideoReadBridgeDesc') }}
++            </p>
++          </div>
++          <div class="w-52 flex-shrink-0">
++            <Select
++              v-model="codexVideoReadBridgeMode"
++              data-testid="create-codex-video-read-bridge-select"
++              :options="codexVideoReadBridgeModeOptions"
++            />
++          </div>
++        </div>
++      </div>
++
+       <!-- Codex 指纹收敛模式（仅 OpenAI OAuth） -->
+       <div
+         v-if="form.platform === 'openai' && accountCategory === 'oauth-based'"
+@@ -5048,6 +5070,13 @@ const openaiAPIKeyResponsesWebSocketV2Mode = ref<OpenAIWSMode>(OPENAI_WS_MODE_OF
+ const codexCLIOnlyEnabled = ref(false)
+ const codexCLIOnlyAppServerEnabled = ref(false)
+ const codexRequestCompressionEnabled = ref(false)
++type CodexVideoReadBridgeMode = 'inherit' | 'enabled' | 'disabled'
++const codexVideoReadBridgeMode = ref<CodexVideoReadBridgeMode>('inherit')
++const codexVideoReadBridgeModeOptions = computed(() => [
++  { value: 'inherit' as CodexVideoReadBridgeMode, label: t('admin.accounts.openai.codexVideoReadBridgeInherit') },
++  { value: 'enabled' as CodexVideoReadBridgeMode, label: t('admin.accounts.openai.codexVideoReadBridgeEnabled') },
++  { value: 'disabled' as CodexVideoReadBridgeMode, label: t('admin.accounts.openai.codexVideoReadBridgeDisabled') },
++])
+ type CodexFingerprintMode = 'off' | 'device' | 'session' | 'full'
+ const codexFingerprintMode = ref<CodexFingerprintMode>('off')
+ const codexFingerprintModeOptions = computed(() => [
+@@ -5558,6 +5587,7 @@ watch(
+       codexCLIOnlyEnabled.value = false
+       codexCLIOnlyAppServerEnabled.value = false
+       codexRequestCompressionEnabled.value = false
++      codexVideoReadBridgeMode.value = 'inherit'
+     }
+     if (newPlatform !== 'anthropic') {
+       anthropicPassthroughEnabled.value = false
+@@ -5590,6 +5620,7 @@ watch(
+       codexCLIOnlyEnabled.value = false
+       codexCLIOnlyAppServerEnabled.value = false
+       codexRequestCompressionEnabled.value = false
++      codexVideoReadBridgeMode.value = 'inherit'
+     }
+     if (platform !== 'openai' || category !== 'apikey') {
+       openAIIgnoreDefaultServiceTierDowngradeEnabled.value = false
+@@ -6034,6 +6065,7 @@ const resetForm = () => {
+   codexCLIOnlyEnabled.value = false
+   codexCLIOnlyAppServerEnabled.value = false
+   codexRequestCompressionEnabled.value = false
++  codexVideoReadBridgeMode.value = 'inherit'
+   codexFingerprintMode.value = 'off'
+   anthropicPassthroughEnabled.value = false
+   anthropicAPIKeyAuthScheme.value = 'x_api_key'
+@@ -6151,6 +6183,14 @@ const buildOpenAIExtra = (base?: Record<string, unknown>): Record<string, unknow
+   } else {
+     delete extra.codex_request_compression
+   }
++  delete extra.codex_video_read_bridge_enabled
++  if (form.type === 'oauth' && codexVideoReadBridgeMode.value === 'enabled') {
++    extra.codex_video_read_bridge = true
++  } else if (form.type === 'oauth' && codexVideoReadBridgeMode.value === 'disabled') {
++    extra.codex_video_read_bridge = false
++  } else {
++    delete extra.codex_video_read_bridge
++  }
+   // 收敛是显式 opt-in：off 即默认值，不落键；device/session/full 必须显式写入，
+   // 否则管理员的选择会被当成默认而丢失（#5610）。
+   if (codexFingerprintMode.value !== 'off') {
+diff --git a/frontend/src/components/account/EditAccountModal.vue b/frontend/src/components/account/EditAccountModal.vue
+index c7709c3be..387cc4e39 100644
+--- a/frontend/src/components/account/EditAccountModal.vue
++++ b/frontend/src/components/account/EditAccountModal.vue
+@@ -2178,6 +2178,66 @@
+         </div>
+       </div>
+ 
++      <!-- OpenAI Codex server-side video_read bridge policy (direct OAuth only) -->
++      <div
++        v-if="account?.platform === 'openai' && account?.type === 'oauth' && !isSparkShadow"
++        class="border-t border-gray-200 pt-4 dark:border-dark-600"
++      >
++        <div class="overflow-hidden rounded-lg border border-indigo-100 bg-indigo-50/60 shadow-sm dark:border-indigo-900/50 dark:bg-indigo-950/20">
++          <div class="flex items-start gap-3 px-4 py-3">
++            <div class="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-md bg-white text-indigo-600 shadow-sm ring-1 ring-indigo-100 dark:bg-dark-800 dark:text-indigo-300 dark:ring-indigo-900/60">
++              <Icon name="play" size="sm" />
++            </div>
++            <div class="min-w-0 flex-1">
++              <div class="flex flex-wrap items-center gap-2">
++                <label class="input-label mb-0">{{ t('admin.accounts.openai.codexVideoReadBridge') }}</label>
++                <span
++                  class="rounded-full px-2 py-0.5 text-[11px] font-medium"
++                  :class="codexVideoReadBridgeBadgeClass"
++                >
++                  {{ codexVideoReadBridgeBadgeLabel }}
++                </span>
++              </div>
++              <p class="mt-1 text-xs leading-5 text-slate-600 dark:text-slate-300">
++                {{ t('admin.accounts.openai.codexVideoReadBridgeDesc') }}
++              </p>
++            </div>
++          </div>
++          <div class="border-t border-indigo-100 bg-white/70 p-2 dark:border-indigo-900/50 dark:bg-dark-800/70">
++            <div class="grid grid-cols-1 gap-2 sm:grid-cols-3">
++              <button
++                v-for="option in codexVideoReadBridgeOptions"
++                :key="option.value"
++                type="button"
++                :data-testid="`codex-video-read-bridge-${option.value}`"
++                @click="codexVideoReadBridgeMode = option.value"
++                :class="[
++                  'group flex min-h-[62px] min-w-0 items-start gap-2 rounded-md border px-3 py-2 text-left transition-all',
++                  codexVideoReadBridgeMode === option.value
++                    ? option.selectedCardClass
++                    : 'border-transparent bg-transparent text-slate-600 hover:border-gray-200 hover:bg-gray-50 dark:text-slate-300 dark:hover:border-dark-500 dark:hover:bg-dark-700'
++                ]"
++              >
++                <span
++                  :class="[
++                    'mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-full border transition-colors',
++                    codexVideoReadBridgeMode === option.value
++                      ? option.selectedDotClass
++                      : 'border-gray-300 text-transparent group-hover:border-gray-400 dark:border-dark-500'
++                  ]"
++                >
++                  <Icon name="check" size="xs" :stroke-width="2" />
++                </span>
++                <span class="min-w-0 flex-1">
++                  <span class="block break-words text-sm font-medium">{{ option.label }}</span>
++                  <span class="mt-0.5 block break-words text-xs leading-4 text-slate-500 dark:text-slate-400">{{ option.description }}</span>
++                </span>
++              </button>
++            </div>
++          </div>
++        </div>
++      </div>
++
+       <!-- OpenAI WS Mode 三态（off/ctx_pool/passthrough） -->
+       <div
+         v-if="account?.platform === 'openai' && (account?.type === 'oauth' || account?.type === 'setup-token' || account?.type === 'apikey')"
+@@ -4349,6 +4409,8 @@ type CodexFingerprintMode = 'off' | 'device' | 'session' | 'full'
+ const codexFingerprintMode = ref<CodexFingerprintMode>('off')
+ type CodexImageToolMode = 'inherit' | 'enabled' | 'disabled' | 'block'
+ const codexImageToolMode = ref<CodexImageToolMode>('inherit')
++type CodexVideoReadBridgeMode = 'inherit' | 'enabled' | 'disabled'
++const codexVideoReadBridgeMode = ref<CodexVideoReadBridgeMode>('inherit')
+ type AnthropicAPIKeyAuthScheme = 'x_api_key' | 'authorization_bearer'
+ const anthropicPassthroughEnabled = ref(false)
+ const anthropicAPIKeyAuthScheme = ref<AnthropicAPIKeyAuthScheme>('x_api_key')
+@@ -4469,6 +4531,55 @@ const codexImageToolBadgeClass = computed(() => {
+       return 'bg-slate-100 text-slate-600 dark:bg-dark-600 dark:text-slate-300'
+   }
+ })
++const codexVideoReadBridgeOptions = computed<Array<{
++  value: CodexVideoReadBridgeMode
++  label: string
++  description: string
++  selectedCardClass: string
++  selectedDotClass: string
++}>>(() => [
++  {
++    value: 'inherit',
++    label: t('admin.accounts.openai.codexVideoReadBridgeInherit'),
++    description: t('admin.accounts.openai.codexVideoReadBridgeInheritDesc'),
++    selectedCardClass: 'border-indigo-300 bg-indigo-50 text-indigo-900 shadow-sm ring-1 ring-indigo-200 dark:border-indigo-700 dark:bg-indigo-900/25 dark:text-indigo-100 dark:ring-indigo-800',
++    selectedDotClass: 'border-indigo-500 bg-indigo-500 text-white'
++  },
++  {
++    value: 'enabled',
++    label: t('admin.accounts.openai.codexVideoReadBridgeEnabled'),
++    description: t('admin.accounts.openai.codexVideoReadBridgeEnabledDesc'),
++    selectedCardClass: 'border-emerald-300 bg-emerald-50 text-emerald-900 shadow-sm ring-1 ring-emerald-200 dark:border-emerald-700 dark:bg-emerald-900/25 dark:text-emerald-100 dark:ring-emerald-800',
++    selectedDotClass: 'border-emerald-500 bg-emerald-500 text-white'
++  },
++  {
++    value: 'disabled',
++    label: t('admin.accounts.openai.codexVideoReadBridgeDisabled'),
++    description: t('admin.accounts.openai.codexVideoReadBridgeDisabledDesc'),
++    selectedCardClass: 'border-amber-300 bg-amber-50 text-amber-900 shadow-sm ring-1 ring-amber-200 dark:border-amber-700 dark:bg-amber-900/25 dark:text-amber-100 dark:ring-amber-800',
++    selectedDotClass: 'border-amber-500 bg-amber-500 text-white'
++  }
++])
++const codexVideoReadBridgeBadgeLabel = computed(() => {
++  switch (codexVideoReadBridgeMode.value) {
++    case 'enabled':
++      return t('admin.accounts.openai.codexVideoReadBridgeBadgeEnabled')
++    case 'disabled':
++      return t('admin.accounts.openai.codexVideoReadBridgeBadgeDisabled')
++    default:
++      return t('admin.accounts.openai.codexVideoReadBridgeBadgeInherit')
++  }
++})
++const codexVideoReadBridgeBadgeClass = computed(() => {
++  switch (codexVideoReadBridgeMode.value) {
++    case 'enabled':
++      return 'bg-emerald-100 text-emerald-700 dark:bg-emerald-900/40 dark:text-emerald-300'
++    case 'disabled':
++      return 'bg-amber-100 text-amber-700 dark:bg-amber-900/40 dark:text-amber-300'
++    default:
++      return 'bg-slate-100 text-slate-600 dark:bg-dark-600 dark:text-slate-300'
++  }
++})
+ const openAICompactModeOptions = computed(() => [
+   { value: 'auto', label: t('admin.accounts.openai.compactModeAuto') },
+   { value: 'force_on', label: t('admin.accounts.openai.compactModeForceOn') },
+@@ -4872,6 +4983,7 @@ const syncFormFromAccount = (newAccount: Account | null) => {
+   codexRequestCompressionEnabled.value = false
+   codexFingerprintMode.value = 'off'
+   codexImageToolMode.value = 'inherit'
++  codexVideoReadBridgeMode.value = 'inherit'
+   anthropicPassthroughEnabled.value = false
+   anthropicAPIKeyAuthScheme.value = 'x_api_key'
+   webSearchEmulationMode.value = 'default'
+@@ -4906,6 +5018,25 @@ const syncFormFromAccount = (newAccount: Account | null) => {
+     } else if (codexImageGenerationBridgeValue === false) {
+       codexImageToolMode.value = 'disabled'
+     }
++    if (newAccount.type === 'oauth') {
++      const nestedOpenAIExtra =
++        extra?.openai && typeof extra.openai === 'object' && !Array.isArray(extra.openai)
++          ? (extra.openai as Record<string, unknown>)
++          : undefined
++      const codexVideoReadBridgeValue =
++        typeof extra?.codex_video_read_bridge === 'boolean'
++          ? extra.codex_video_read_bridge
++          : typeof extra?.codex_video_read_bridge_enabled === 'boolean'
++            ? extra.codex_video_read_bridge_enabled
++            : typeof nestedOpenAIExtra?.codex_video_read_bridge === 'boolean'
++              ? nestedOpenAIExtra.codex_video_read_bridge
++              : nestedOpenAIExtra?.codex_video_read_bridge_enabled
++      if (codexVideoReadBridgeValue === true) {
++        codexVideoReadBridgeMode.value = 'enabled'
++      } else if (codexVideoReadBridgeValue === false) {
++        codexVideoReadBridgeMode.value = 'disabled'
++      }
++    }
+     openaiOAuthResponsesWebSocketV2Mode.value = resolveOpenAIWSModeFromExtra(extra, {
+       modeKey: 'openai_oauth_responses_websockets_v2_mode',
+       enabledKey: 'openai_oauth_responses_websockets_v2_enabled',
+@@ -6592,6 +6723,30 @@ const handleSubmit = async () => {
+           delete newExtra.codex_image_generation_explicit_tool_policy
+       }
+ 
++      if (props.account.type === 'oauth' && !isSparkShadow.value) {
++        delete newExtra.codex_video_read_bridge_enabled
++        if (newExtra.openai && typeof newExtra.openai === 'object' && !Array.isArray(newExtra.openai)) {
++          const openaiExtra = { ...(newExtra.openai as Record<string, unknown>) }
++          delete openaiExtra.codex_video_read_bridge
++          delete openaiExtra.codex_video_read_bridge_enabled
++          if (Object.keys(openaiExtra).length > 0) {
++            newExtra.openai = openaiExtra
++          } else {
++            delete newExtra.openai
++          }
++        }
++        switch (codexVideoReadBridgeMode.value) {
++          case 'enabled':
++            newExtra.codex_video_read_bridge = true
++            break
++          case 'disabled':
++            newExtra.codex_video_read_bridge = false
++            break
++          default:
++            delete newExtra.codex_video_read_bridge
++        }
++      }
++
+       if (props.account.type === 'oauth' || props.account.type === 'setup-token') {
+         if (codexCLIOnlyEnabled.value) {
+           newExtra.codex_cli_only = true
+diff --git a/frontend/src/components/account/__tests__/BulkEditAccountModal.spec.ts b/frontend/src/components/account/__tests__/BulkEditAccountModal.spec.ts
+index 18df3715e..38d6267b2 100644
+--- a/frontend/src/components/account/__tests__/BulkEditAccountModal.spec.ts
++++ b/frontend/src/components/account/__tests__/BulkEditAccountModal.spec.ts
+@@ -1306,4 +1306,54 @@ describe('BulkEditAccountModal', () => {
+     })
+     filteredWrapper.unmount()
+   })
++
++  it('OpenAI OAuth 批量编辑应支持设置 codex_video_read_bridge 三态并仅对纯 OAuth 可见', async () => {
++    const setupTokenWrapper = mountModal({
++      selectedPlatforms: ['openai'],
++      selectedTypes: ['setup-token']
++    })
++    expect(setupTokenWrapper.find('#bulk-edit-codex-video-read-bridge-enabled').exists()).toBe(false)
++    setupTokenWrapper.unmount()
++
++    const wrapper = mountModal({
++      selectedPlatforms: ['openai'],
++      selectedTypes: ['oauth']
++    })
++    expect(wrapper.find('#bulk-edit-codex-video-read-bridge-enabled').exists()).toBe(true)
++
++    vi.mocked(adminAPI.accounts.bulkUpdate).mockClear()
++    await wrapper.get('#bulk-edit-codex-video-read-bridge-enabled').setValue(true)
++    await wrapper.get('[data-testid="bulk-codex-video-read-bridge-select"]').setValue('enabled')
++    await wrapper.get('#bulk-edit-account-form').trigger('submit.prevent')
++    await flushPromises()
++    expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledWith([1, 2], {
++      extra: {
++        codex_video_read_bridge: true,
++        codex_video_read_bridge_enabled: null
++      }
++    })
++
++    vi.mocked(adminAPI.accounts.bulkUpdate).mockClear()
++    await wrapper.get('[data-testid="bulk-codex-video-read-bridge-select"]').setValue('disabled')
++    await wrapper.get('#bulk-edit-account-form').trigger('submit.prevent')
++    await flushPromises()
++    expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledWith([1, 2], {
++      extra: {
++        codex_video_read_bridge: false,
++        codex_video_read_bridge_enabled: null
++      }
++    })
++
++    vi.mocked(adminAPI.accounts.bulkUpdate).mockClear()
++    await wrapper.get('[data-testid="bulk-codex-video-read-bridge-select"]').setValue('inherit')
++    await wrapper.get('#bulk-edit-account-form').trigger('submit.prevent')
++    await flushPromises()
++    expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledWith([1, 2], {
++      extra: {
++        codex_video_read_bridge: null,
++        codex_video_read_bridge_enabled: null
++      }
++    })
++    wrapper.unmount()
++  })
+ })
+diff --git a/frontend/src/components/account/__tests__/CreateAccountModal.spec.ts b/frontend/src/components/account/__tests__/CreateAccountModal.spec.ts
+index 9d2b7e0af..32082a4f2 100644
+--- a/frontend/src/components/account/__tests__/CreateAccountModal.spec.ts
++++ b/frontend/src/components/account/__tests__/CreateAccountModal.spec.ts
+@@ -535,6 +535,33 @@ describe('CreateAccountModal OpenAI long-context billing', () => {
+     expect(importCodexSessionMock.mock.calls[0]?.[0]?.extra?.codex_request_compression).toBe(true)
+   })
+ 
++  it('shows and submits Codex video_read bridge override only for OpenAI OAuth accounts', async () => {
++    const untouched = await openCodexImportStep()
++    await untouched.get('[data-testid="import-codex-session"]').trigger('click')
++    await flushPromises()
++    expect(importCodexSessionMock.mock.calls[0]?.[0]?.extra).not.toHaveProperty('codex_video_read_bridge')
++    untouched.unmount()
++
++    importCodexSessionMock.mockClear()
++    const wrapper = mountModal()
++    await selectButtonByText(wrapper, 'OpenAI')
++    expect(wrapper.find('[data-testid="create-codex-video-read-bridge-select"]').exists()).toBe(true)
++
++    await wrapper.findComponent('[data-testid="create-codex-video-read-bridge-select"]').vm.$emit('update:modelValue', 'enabled')
++    await wrapper.get('form#create-account-form input[type="text"]').setValue('Codex Video OAuth')
++    await wrapper.get('form#create-account-form').trigger('submit.prevent')
++    await wrapper.get('[data-testid="import-codex-session"]').trigger('click')
++    await flushPromises()
++    expect(importCodexSessionMock.mock.calls[0]?.[0]?.extra?.codex_video_read_bridge).toBe(true)
++    wrapper.unmount()
++
++    const apiKeyWrapper = mountModal()
++    await selectButtonByText(apiKeyWrapper, 'OpenAI')
++    await selectButtonByText(apiKeyWrapper, 'API Key')
++    expect(apiKeyWrapper.find('[data-testid="create-codex-video-read-bridge-select"]').exists()).toBe(false)
++    apiKeyWrapper.unmount()
++  })
++
+   it('enables upstream billing probes by default for new OpenAI API key accounts', async () => {
+     await submitApiKeyAccount('openai')
+ 
+diff --git a/frontend/src/components/account/__tests__/EditAccountModal.spec.ts b/frontend/src/components/account/__tests__/EditAccountModal.spec.ts
+index 3eae44952..8ed34ba26 100644
+--- a/frontend/src/components/account/__tests__/EditAccountModal.spec.ts
++++ b/frontend/src/components/account/__tests__/EditAccountModal.spec.ts
+@@ -1813,6 +1813,60 @@ describe('EditAccountModal', () => {
+     expect(updateAccountMock.mock.calls[0]?.[1]?.extra).not.toHaveProperty('codex_image_generation_bridge')
+   })
+ 
++  it('hydrates and submits Codex video_read bridge modes for direct OpenAI OAuth accounts', async () => {
++    const account = buildAccount()
++    account.type = 'oauth'
++    account.extra = {
++      codex_video_read_bridge_enabled: true,
++      openai: { codex_video_read_bridge: false, keep_me: 'ok' }
++    }
++    updateAccountMock.mockReset()
++    checkMixedChannelRiskMock.mockReset()
++    checkMixedChannelRiskMock.mockResolvedValue({ has_risk: false })
++    updateAccountMock.mockResolvedValue(account)
++
++    const wrapper = mountModal(account)
++    expect(wrapper.text()).toContain('admin.accounts.openai.codexVideoReadBridge')
++    expect(wrapper.text()).toContain('admin.accounts.openai.codexVideoReadBridgeBadgeEnabled')
++
++    await wrapper.get('button[data-testid="codex-video-read-bridge-disabled"]').trigger('click')
++    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
++
++    expect(updateAccountMock).toHaveBeenCalledTimes(1)
++    expect(updateAccountMock.mock.calls[0]?.[1]?.extra?.codex_video_read_bridge).toBe(false)
++    expect(updateAccountMock.mock.calls[0]?.[1]?.extra).not.toHaveProperty('codex_video_read_bridge_enabled')
++    expect(updateAccountMock.mock.calls[0]?.[1]?.extra?.openai).toEqual({ keep_me: 'ok' })
++
++    updateAccountMock.mockClear()
++    await wrapper.get('button[data-testid="codex-video-read-bridge-enabled"]').trigger('click')
++    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
++    expect(updateAccountMock.mock.calls[0]?.[1]?.extra?.codex_video_read_bridge).toBe(true)
++
++    updateAccountMock.mockClear()
++    await wrapper.get('button[data-testid="codex-video-read-bridge-inherit"]').trigger('click')
++    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
++    expect(updateAccountMock.mock.calls[0]?.[1]?.extra).not.toHaveProperty('codex_video_read_bridge')
++    expect(updateAccountMock.mock.calls[0]?.[1]?.extra).not.toHaveProperty('codex_video_read_bridge_enabled')
++  })
++
++  it('hides Codex video_read bridge control for setup-token, apikey, and spark shadow accounts', () => {
++    const setupTokenWrapper = mountModal(buildOpenAISetupTokenAccount())
++    expect(setupTokenWrapper.find('[data-testid="codex-video-read-bridge-enabled"]').exists()).toBe(false)
++    setupTokenWrapper.unmount()
++
++    const apiKeyAccount = buildAccount()
++    apiKeyAccount.type = 'apikey'
++    const apiKeyWrapper = mountModal(apiKeyAccount)
++    expect(apiKeyWrapper.find('[data-testid="codex-video-read-bridge-enabled"]').exists()).toBe(false)
++    apiKeyWrapper.unmount()
++
++    const shadowAccount = buildAccount()
++    shadowAccount.parent_account_id = 99
++    const shadowWrapper = mountModal(shadowAccount)
++    expect(shadowWrapper.find('[data-testid="codex-video-read-bridge-enabled"]').exists()).toBe(false)
++    shadowWrapper.unmount()
++  })
++
+   it('setup-token account can select and submit OAuth WS mode', async () => {
+     const account = buildOpenAISetupTokenAccount()
+     updateAccountMock.mockReset()
+diff --git a/frontend/src/i18n/locales/en/admin/accounts.ts b/frontend/src/i18n/locales/en/admin/accounts.ts
+index fe4b213b0..e4361ba30 100644
+--- a/frontend/src/i18n/locales/en/admin/accounts.ts
++++ b/frontend/src/i18n/locales/en/admin/accounts.ts
+@@ -775,6 +775,18 @@ export default {
+         codexImageToolBadgeEnabled: 'Hosted bridge on',
+         codexImageToolBadgeDisabled: 'No hosted injection',
+         codexImageToolBadgeBlock: 'Client image tools stripped',
++        codexVideoReadBridge: 'Codex video_read bridge',
++        codexVideoReadBridgeDesc:
++          'Controls in-memory MP4 staging (/v1/files) and server-side video_read bridging on non-streaming /v1/responses requests for direct OpenAI OAuth accounts. Account policy takes precedence over channel and global settings.',
++        codexVideoReadBridgeInherit: 'Follow channel / global',
++        codexVideoReadBridgeInheritDesc: 'No account override; follows the channel or global bridge setting.',
++        codexVideoReadBridgeEnabled: 'Enable video_read bridge',
++        codexVideoReadBridgeEnabledDesc: 'Explicitly enable /v1/files staging and server-side video_read bridging (also enables its group when global default is off).',
++        codexVideoReadBridgeDisabled: 'Disable video_read bridge',
++        codexVideoReadBridgeDisabledDesc: 'Explicitly exclude this account from video_read bridging even when enabled by channel or global settings.',
++        codexVideoReadBridgeBadgeInherit: 'Channel / global policy',
++        codexVideoReadBridgeBadgeEnabled: 'Video bridge on',
++        codexVideoReadBridgeBadgeDisabled: 'Video bridge off',
+         compactMode: 'Compact mode',
+         compactModeDesc:
+           'Controls how this account participates in /responses/compact routing. Auto follows probe results, Force On always allows, Force Off always excludes.',
+diff --git a/frontend/src/i18n/locales/en/admin/channels.ts b/frontend/src/i18n/locales/en/admin/channels.ts
+index 779d3ada0..64e4c971e 100644
+--- a/frontend/src/i18n/locales/en/admin/channels.ts
++++ b/frontend/src/i18n/locales/en/admin/channels.ts
+@@ -216,6 +216,11 @@ export default {
+         webSearchEmulationGlobalDisabled: 'Please enable the global switch first in Settings → Gateway → Web Search Emulation',
+         codexImageGenerationBridge: 'Codex Image Generation Bridge',
+         codexImageGenerationBridgeHint: 'When enabled, only non-Responses Lite Codex /responses text requests in OpenAI groups receive the hosted image_generation tool. The bridge does not inject tools for Responses Lite; local image_gen handling follows the client and account policy. Leave this off unless routed accounts support image generation.',
++        codexVideoReadBridge: 'Codex video_read Bridge',
++        codexVideoReadBridgeHint: 'Controls /v1/files in-memory MP4 staging and server-side video_read bridging for non-streaming /v1/responses requests in OpenAI groups (direct OpenAI OAuth only; account-level overrides take precedence). "Follow global" leaves no channel override.',
++        codexVideoReadBridgeInherit: 'Follow global',
++        codexVideoReadBridgeEnabled: 'Enable',
++        codexVideoReadBridgeDisabled: 'Disable',
+         bedrockCCCompat: 'Bedrock CC Compatibility',
+         bedrockCCCompatHint: '⚠️ When enabled, requests to Bedrock accounts in this channel will be transformed for Claude Code compatibility (thinking type conversion, tool_use ID sanitization).',
+         basicSettings: 'Basic Settings',
+diff --git a/frontend/src/i18n/locales/zh/admin/accounts.ts b/frontend/src/i18n/locales/zh/admin/accounts.ts
+index b2c799b16..f72afa959 100644
+--- a/frontend/src/i18n/locales/zh/admin/accounts.ts
++++ b/frontend/src/i18n/locales/zh/admin/accounts.ts
+@@ -895,6 +895,18 @@ export default {
+         codexImageToolBadgeEnabled: 'Hosted 桥接已开启',
+         codexImageToolBadgeDisabled: '不注入 Hosted 工具',
+         codexImageToolBadgeBlock: '客户端图片工具已移除',
++        codexVideoReadBridge: 'Codex 视频读取桥接（video_read）',
++        codexVideoReadBridgeDesc:
++          '控制直连 OpenAI OAuth 账号的内存 MP4 暂存（/v1/files）与非流式 /v1/responses 服务端 video_read 桥接。账号级设置优先于渠道和全局配置；仅对直连 OAuth 账号生效。',
++        codexVideoReadBridgeInherit: '跟随渠道 / 全局',
++        codexVideoReadBridgeInheritDesc: '不写入账号覆盖；由所属渠道配置或全局配置决定。',
++        codexVideoReadBridgeEnabled: '启用视频读取桥接',
++        codexVideoReadBridgeEnabledDesc: '显式开启 /v1/files 内存暂存与服务端 video_read 抽帧桥接（全局关闭时也会放行所属分组）。',
++        codexVideoReadBridgeDisabled: '禁用视频读取桥接',
++        codexVideoReadBridgeDisabledDesc: '显式禁止本账号参与 video_read 桥接调度，即使渠道或全局已开启。',
++        codexVideoReadBridgeBadgeInherit: '渠道 / 全局策略',
++        codexVideoReadBridgeBadgeEnabled: '视频桥接已开启',
++        codexVideoReadBridgeBadgeDisabled: '视频桥接已关闭',
+         compactMode: 'Compact 模式',
+         compactModeDesc:
+           '控制本账号在 /responses/compact 调度中的参与方式。Auto 跟随探测结果，Force On 强制允许，Force Off 强制排除。',
+diff --git a/frontend/src/i18n/locales/zh/admin/channels.ts b/frontend/src/i18n/locales/zh/admin/channels.ts
+index 89eee03b7..d67638a73 100644
+--- a/frontend/src/i18n/locales/zh/admin/channels.ts
++++ b/frontend/src/i18n/locales/zh/admin/channels.ts
+@@ -216,6 +216,11 @@ export default {
+         webSearchEmulationGlobalDisabled: '请先在系统设置 → 网关 → Web Search 模拟中启用全局开关',
+         codexImageGenerationBridge: 'Codex 图片生成桥接',
+         codexImageGenerationBridgeHint: '开启后，OpenAI 分组仅会为非 Responses Lite 的 Codex /responses 文本请求自动注入 hosted image_generation 工具。桥接不会为 Responses Lite 注入工具；本地 image_gen 的处理由客户端和账号策略决定。仅在路由账号支持图片生成时开启。',
++        codexVideoReadBridge: 'Codex 视频读取桥接（video_read）',
++        codexVideoReadBridgeHint: '控制本渠道下 OpenAI 分组的 /v1/files 内存 MP4 暂存与非流式 /v1/responses 服务端 video_read 桥接（仅对直连 OpenAI OAuth 生效；账号级设置优先级更高）。选择「跟随全局」不写入渠道覆盖。',
++        codexVideoReadBridgeInherit: '跟随全局',
++        codexVideoReadBridgeEnabled: '启用',
++        codexVideoReadBridgeDisabled: '禁用',
+         bedrockCCCompat: 'Bedrock CC 兼容',
+         bedrockCCCompatHint: '⚠️ 开启后，该渠道下 Bedrock 账号的请求将进行 Claude Code 兼容处理（thinking 类型转换、tool_use ID 清理）',
+         basicSettings: '基础设置',
+diff --git a/frontend/src/views/admin/ChannelsView.vue b/frontend/src/views/admin/ChannelsView.vue
+index 4bbcda3fd..d12d72d0f 100644
+--- a/frontend/src/views/admin/ChannelsView.vue
++++ b/frontend/src/views/admin/ChannelsView.vue
+@@ -370,6 +370,27 @@
+               </div>
+             </div>
+ 
++            <!-- Codex Video Read Bridge (OpenAI only) -->
++            <div v-if="section.platform === 'openai'" class="border-t border-gray-200 pt-3 dark:border-dark-600">
++              <div class="flex items-center justify-between gap-4">
++                <div class="min-w-0">
++                  <label class="text-xs font-medium text-gray-700 dark:text-gray-300">
++                    {{ t('admin.channels.form.codexVideoReadBridge') }}
++                  </label>
++                  <p class="mt-0.5 text-[11px] text-gray-500 dark:text-gray-400">
++                    {{ t('admin.channels.form.codexVideoReadBridgeHint') }}
++                  </p>
++                </div>
++                <div class="w-36 flex-shrink-0">
++                  <Select
++                    v-model="section.codex_video_read_bridge"
++                    data-testid="channel-codex-video-read-bridge-select"
++                    :options="codexVideoReadBridgeOptions"
++                  />
++                </div>
++              </div>
++            </div>
++
+             <!-- Bedrock CC Compatibility (Anthropic only) -->
+             <div v-if="section.platform === 'anthropic'" class="border-t border-gray-200 pt-3 dark:border-dark-600">
+               <div class="flex items-center justify-between gap-4">
+@@ -709,6 +730,8 @@ interface FormPricingRule {
+ }
+ 
+ // ── Platform Section type ──
++type CodexVideoReadBridgeChannelMode = 'inherit' | 'enabled' | 'disabled'
++
+ interface PlatformSection {
+   platform: GroupPlatform
+   enabled: boolean
+@@ -718,6 +741,7 @@ interface PlatformSection {
+   model_pricing: PricingFormEntry[]
+   web_search_emulation: boolean
+   codex_image_generation_bridge: boolean
++  codex_video_read_bridge: CodexVideoReadBridgeChannelMode
+   bedrock_cc_compat: boolean
+   account_stats_pricing_rules: FormPricingRule[]
+ }
+@@ -751,6 +775,12 @@ const billingModelSourceOptions = computed(() => [
+   { value: 'response_model', label: t('admin.channels.form.billingModelSourceResponse', 'Bill by upstream response model') }
+ ])
+ 
++const codexVideoReadBridgeOptions = computed(() => [
++  { value: 'inherit' as CodexVideoReadBridgeChannelMode, label: t('admin.channels.form.codexVideoReadBridgeInherit', 'Follow global') },
++  { value: 'enabled' as CodexVideoReadBridgeChannelMode, label: t('admin.channels.form.codexVideoReadBridgeEnabled', 'Enable') },
++  { value: 'disabled' as CodexVideoReadBridgeChannelMode, label: t('admin.channels.form.codexVideoReadBridgeDisabled', 'Disable') }
++])
++
+ // ── State ──
+ const channels = ref<Channel[]>([])
+ const loading = ref(false)
+@@ -820,6 +850,7 @@ function addPlatformSection(platform: GroupPlatform) {
+     model_pricing: [],
+     web_search_emulation: false,
+     codex_image_generation_bridge: false,
++    codex_video_read_bridge: 'inherit',
+     bedrock_cc_compat: false,
+     account_stats_pricing_rules: [],
+   })
+@@ -1216,6 +1247,19 @@ function formToAPI(): { group_ids: number[], model_pricing: ChannelModelPricing[
+     delete featuresConfig.codex_image_generation_bridge
+   }
+ 
++  const codexVideoReadBridge: Record<string, boolean> = {}
++  for (const section of form.platforms) {
++    if (!section.enabled) continue
++    if (section.platform === 'openai' && section.codex_video_read_bridge !== 'inherit') {
++      codexVideoReadBridge[section.platform] = section.codex_video_read_bridge === 'enabled'
++    }
++  }
++  if (Object.keys(codexVideoReadBridge).length > 0) {
++    featuresConfig.codex_video_read_bridge = codexVideoReadBridge
++  } else {
++    delete featuresConfig.codex_video_read_bridge
++  }
++
+   // The backend reads a channel-level boolean; send false explicitly to clear it on update.
+   featuresConfig.bedrock_cc_compat = form.platforms.some(
+     section => section.enabled && section.platform === 'anthropic' && section.bedrock_cc_compat
+@@ -1289,6 +1333,18 @@ function apiToForm(channel: Channel): PlatformSection[] {
+     const webSearchEnabled = wsEmulation?.[platform] === true
+     const codexImageGenerationBridge = fc?.codex_image_generation_bridge as Record<string, boolean> | undefined
+     const codexImageGenerationBridgeEnabled = codexImageGenerationBridge?.[platform] === true
++    const rawCodexVideoReadBridge = fc?.codex_video_read_bridge
++    let codexVideoReadBridgeMode: CodexVideoReadBridgeChannelMode = 'inherit'
++    if (typeof rawCodexVideoReadBridge === 'boolean') {
++      codexVideoReadBridgeMode = rawCodexVideoReadBridge ? 'enabled' : 'disabled'
++    } else if (rawCodexVideoReadBridge && typeof rawCodexVideoReadBridge === 'object') {
++      const platformValue = (rawCodexVideoReadBridge as Record<string, unknown>)[platform]
++      if (platformValue === true) {
++        codexVideoReadBridgeMode = 'enabled'
++      } else if (platformValue === false) {
++        codexVideoReadBridgeMode = 'disabled'
++      }
++    }
+     const bedrockCCCompatEnabled = fc?.bedrock_cc_compat === true
+ 
+     sections.push({
+@@ -1300,6 +1356,7 @@ function apiToForm(channel: Channel): PlatformSection[] {
+       model_pricing: pricing,
+       web_search_emulation: webSearchEnabled,
+       codex_image_generation_bridge: codexImageGenerationBridgeEnabled,
++      codex_video_read_bridge: codexVideoReadBridgeMode,
+       bedrock_cc_compat: bedrockCCCompatEnabled,
+       account_stats_pricing_rules: [],
+     })
+diff --git a/frontend/src/views/admin/__tests__/ChannelsView.videoReadBridge.spec.ts b/frontend/src/views/admin/__tests__/ChannelsView.videoReadBridge.spec.ts
+new file mode 100644
+index 000000000..78d983d51
+--- /dev/null
++++ b/frontend/src/views/admin/__tests__/ChannelsView.videoReadBridge.spec.ts
+@@ -0,0 +1,171 @@
++import { defineComponent } from 'vue'
++import { flushPromises, mount } from '@vue/test-utils'
++import { beforeEach, describe, expect, it, vi } from 'vitest'
++import type { Channel, CreateChannelRequest, UpdateChannelRequest } from '@/api/admin/channels'
++import ChannelsView from '@/views/admin/ChannelsView.vue'
++
++const { listChannels, createChannel, updateChannel, getGroups, showSuccess, showError } = vi.hoisted(() => ({
++  listChannels: vi.fn(),
++  createChannel: vi.fn(),
++  updateChannel: vi.fn(),
++  getGroups: vi.fn(),
++  showSuccess: vi.fn(),
++  showError: vi.fn()
++}))
++
++vi.mock('@/api/admin', () => ({
++  adminAPI: {
++    channels: { list: listChannels, create: createChannel, update: updateChannel },
++    groups: { getAll: getGroups },
++    settings: { getWebSearchEmulationConfig: vi.fn().mockResolvedValue({ enabled: false }) }
++  }
++}))
++
++vi.mock('@/stores/app', () => ({ useAppStore: () => ({ showSuccess, showError }) }))
++
++vi.mock('vue-i18n', async () => ({
++  ...await vi.importActual<typeof import('vue-i18n')>('vue-i18n'),
++  useI18n: () => ({ t: (key: string) => key })
++}))
++
++function mountView() {
++  return mount(ChannelsView, {
++    global: {
++      stubs: {
++        AppLayout: defineComponent({ template: '<main><slot /></main>' }),
++        TablePageLayout: defineComponent({
++          template: '<section><slot name="filters" /><slot name="table" /><slot name="pagination" /></section>'
++        }),
++        BaseDialog: defineComponent({
++          props: ['show'],
++          template: '<section v-if="show"><slot /><slot name="footer" /></section>'
++        }),
++        DataTable: defineComponent({
++          props: ['data'],
++          template: '<div v-for="row in data" :key="row.id"><slot name="cell-actions" :row="row" /></div>'
++        }),
++        Select: defineComponent({
++          props: ['modelValue', 'options'],
++          emits: ['update:modelValue'],
++          template: '<select :value="modelValue" @change="$emit(\'update:modelValue\', $event.target.value)"><option v-for="o in options" :key="o.value" :value="o.value">{{ o.label }}</option></select>'
++        }),
++        Pagination: true,
++        ConfirmDialog: true,
++        EmptyState: true,
++        Icon: true,
++        PlatformIcon: true,
++        PricingEntryCard: true
++      }
++    }
++  })
++}
++
++type View = ReturnType<typeof mountView>
++
++async function clickButton(wrapper: View, text: string) {
++  const button = wrapper.findAll('button').find(button => button.text() === text)
++  expect(button).toBeDefined()
++  await button!.trigger('click')
++  await flushPromises()
++}
++
++function platformCheckbox(wrapper: View, platform: string) {
++  return wrapper.findAll('label')
++    .find(label => label.text() === `admin.groups.platforms.${platform}`)!
++    .get('input[type="checkbox"]')
++}
++
++function makeChannel(features: Record<string, unknown>): Channel {
++  return {
++    id: 1, name: 'OpenAI channel', description: '', status: 'active',
++    billing_model_source: 'channel_mapped', restrict_models: false,
++    features_config: features, group_ids: [22], model_pricing: [], model_mapping: {},
++    apply_pricing_to_account_stats: false, account_stats_pricing_rules: [],
++    created_at: '2026-01-01T00:00:00Z', updated_at: '2026-01-01T00:00:00Z'
++  }
++}
++
++describe('ChannelsView Codex video_read bridge', () => {
++  let stored: Channel[]
++
++  beforeEach(() => {
++    vi.clearAllMocks()
++    localStorage.clear()
++    stored = []
++    listChannels.mockImplementation(async () => ({ items: stored, total: stored.length }))
++    getGroups.mockResolvedValue([
++      { id: 22, name: 'OpenAI group', platform: 'openai', rate_multiplier: 1 }
++    ])
++    createChannel.mockImplementation(async (request: CreateChannelRequest) => {
++      const channel = makeChannel(request.features_config || {})
++      channel.group_ids = request.group_ids || []
++      stored = [channel]
++      return channel
++    })
++    updateChannel.mockImplementation(async (_id: number, request: UpdateChannelRequest) => {
++      stored = [{ ...stored[0], ...request } as Channel]
++      return stored[0]
++    })
++  })
++
++  it('omits codex_video_read_bridge when left as inherit and submits explicit true/false overrides', async () => {
++    const wrapper = mountView()
++    await flushPromises()
++    await clickButton(wrapper, 'admin.channels.createChannel')
++    await wrapper.get('input[required]').setValue('OpenAI video channel')
++    await platformCheckbox(wrapper, 'openai').setValue(true)
++    await clickButton(wrapper, 'admin.groups.platforms.openai')
++    await wrapper.findAll('label').find(label => label.text().includes('OpenAI group'))!
++      .get('input[type="checkbox"]').setValue(true)
++
++    expect(
++      (wrapper.get('[data-testid="channel-codex-video-read-bridge-select"]').element as HTMLSelectElement).value
++    ).toBe('inherit')
++
++    await wrapper.get('#channel-form').trigger('submit')
++    await flushPromises()
++    expect(showError).not.toHaveBeenCalled()
++    expect(createChannel).toHaveBeenCalledOnce()
++    expect(createChannel.mock.calls[0][0].features_config).not.toHaveProperty('codex_video_read_bridge')
++
++    await clickButton(wrapper, 'common.edit')
++    await clickButton(wrapper, 'admin.groups.platforms.openai')
++    await wrapper.get('[data-testid="channel-codex-video-read-bridge-select"]').setValue('enabled')
++    await wrapper.get('#channel-form').trigger('submit')
++    await flushPromises()
++    expect(updateChannel).toHaveBeenCalledOnce()
++    expect(updateChannel.mock.calls[0][1].features_config?.codex_video_read_bridge).toEqual({ openai: true })
++
++    updateChannel.mockClear()
++    await clickButton(wrapper, 'common.edit')
++    await clickButton(wrapper, 'admin.groups.platforms.openai')
++    expect(
++      (wrapper.get('[data-testid="channel-codex-video-read-bridge-select"]').element as HTMLSelectElement).value
++    ).toBe('enabled')
++    await wrapper.get('[data-testid="channel-codex-video-read-bridge-select"]').setValue('disabled')
++    await wrapper.get('#channel-form').trigger('submit')
++    await flushPromises()
++    expect(updateChannel.mock.calls[0][1].features_config?.codex_video_read_bridge).toEqual({ openai: false })
++
++    updateChannel.mockClear()
++    await clickButton(wrapper, 'common.edit')
++    await clickButton(wrapper, 'admin.groups.platforms.openai')
++    await wrapper.get('[data-testid="channel-codex-video-read-bridge-select"]').setValue('inherit')
++    await wrapper.get('#channel-form').trigger('submit')
++    await flushPromises()
++    expect(updateChannel.mock.calls[0][1].features_config).not.toHaveProperty('codex_video_read_bridge')
++    wrapper.unmount()
++  })
++
++  it('hydrates boolean shorthand codex_video_read_bridge from existing channel config', async () => {
++    stored = [makeChannel({ codex_video_read_bridge: true })]
++    const wrapper = mountView()
++    await flushPromises()
++    await clickButton(wrapper, 'common.edit')
++    await clickButton(wrapper, 'admin.groups.platforms.openai')
++    expect(
++      (wrapper.get('[data-testid="channel-codex-video-read-bridge-select"]').element as HTMLSelectElement).value
++    ).toBe('enabled')
++    wrapper.unmount()
++  })
++})

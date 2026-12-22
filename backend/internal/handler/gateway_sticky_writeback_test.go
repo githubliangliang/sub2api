@@ -34,6 +34,7 @@ type stickyWritebackCall struct {
 type stickyWritebackCache struct {
 	service.GatewayCache
 	accountID  int64
+	readErr    error
 	finished   bool
 	calls      []stickyWritebackCall
 	block      bool
@@ -41,6 +42,14 @@ type stickyWritebackCache struct {
 }
 
 func (s *stickyWritebackCache) GetSessionAccountID(context.Context, int64, string) (int64, error) {
+	if s.readErr != nil {
+		err := s.readErr
+		s.readErr = nil
+		return 0, err
+	}
+	if s.accountID == 0 {
+		return 0, service.ErrStickySessionNotFound
+	}
 	return s.accountID, nil
 }
 
@@ -69,9 +78,18 @@ func (s *stickyWritebackCache) RefreshSessionTTL(context.Context, int64, string,
 	return nil
 }
 
-func (s *stickyWritebackCache) CompareAndBindSessionAccountID(ctx context.Context, groupID int64, session string, account int64, _ []int64, ttl time.Duration) (bool, error) {
+func (s *stickyWritebackCache) CompareAndBindSessionAccountID(ctx context.Context, groupID int64, session string, account int64, replaceable []int64, ttl time.Duration) (bool, error) {
 	if s.accountID != 0 && s.accountID != account {
-		return false, nil
+		canReplace := false
+		for _, id := range replaceable {
+			if s.accountID == id {
+				canReplace = true
+				break
+			}
+		}
+		if !canReplace {
+			return false, nil
+		}
 	}
 	err := s.SetSessionAccountID(ctx, groupID, session, account, ttl)
 	return err == nil, err

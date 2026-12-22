@@ -1,0 +1,2907 @@
+diff --git a/backend/internal/config/config.go b/backend/internal/config/config.go
+index ea618a5d3..c2f9db7c7 100644
+--- a/backend/internal/config/config.go
++++ b/backend/internal/config/config.go
+@@ -1118,8 +1118,9 @@ type GatewayConfig struct {
+ 	// CodexImageGenerationBridgeEnabled: 是否为 Codex `/v1/responses` 自动注入 image_generation 工具和桥接指令。
+ 	// 默认关闭，避免纯文本 Codex 请求被意外改写；显式携带 image_generation 工具的请求仍按分组能力转发。
+ 	CodexImageGenerationBridgeEnabled bool `mapstructure:"codex_image_generation_bridge_enabled"`
+-	// CodexVideoReadBridgeEnabled: 是否启用基于 OpenAI OAuth 的进程内内存 MP4 暂存（/v1/files）与 `/v1/responses` video_read 服务端桥接。
+-	// 默认关闭（需显式开启）。暂存文件仅驻留当前实例内存（不落盘、不写入 Redis），多副本部署需在网关/负载均衡层按 Authorization 头保持副本亲和。
++	// CodexVideoReadBridgeEnabled: 是否启用 OpenAI 进程内内存 MP4 暂存（/v1/files）与 `/v1/responses` video_read 服务端桥接。
++	// 默认关闭（需显式开启）；对直连 OpenAI OAuth 生效，OpenAI API Key 账号需在账号级显式开启 `extra.codex_video_read_bridge=true`。
++	// 暂存文件仅驻留当前实例内存（不落盘、不写入 Redis），多副本部署需在网关/负载均衡层按 Authorization 头保持副本亲和。
+ 	CodexVideoReadBridgeEnabled bool `mapstructure:"codex_video_read_bridge_enabled"`
+ 	// ForcedCodexInstructionsTemplateFile: 服务端强制附加到 Codex 顶层 instructions 的模板文件路径。
+ 	// 模板渲染后会直接覆盖最终 instructions；若需要保留客户端 system 转换结果，请在模板中显式引用 {{ .ExistingInstructions }}。
+diff --git a/backend/internal/handler/gateway_handler_responses.go b/backend/internal/handler/gateway_handler_responses.go
+index b387aacb2..abd419920 100644
+--- a/backend/internal/handler/gateway_handler_responses.go
++++ b/backend/internal/handler/gateway_handler_responses.go
+@@ -73,7 +73,7 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
+ 		if _, matched, _ := openaivideo.Reference(body); matched &&
+ 			(h.openAIGatewayService.IsCodexVideoReadBridgeEnabled(c.Request.Context(), nil, apiKey) ||
+ 				h.openAIGatewayService.IsCodexVideoReadBridgeEnabledForAPIKey(c.Request.Context(), apiKey)) {
+-			h.responsesErrorResponse(c, http.StatusBadRequest, "invalid_request_error", "video_read requires an OpenAI OAuth group")
++			h.responsesErrorResponse(c, http.StatusBadRequest, "invalid_request_error", "video_read requires an OpenAI OAuth or video_read-enabled API key group")
+ 			return
+ 		}
+ 	}
+diff --git a/backend/internal/handler/openai_video_files.go b/backend/internal/handler/openai_video_files.go
+index 1f2eae54f..e1acfa6d1 100644
+--- a/backend/internal/handler/openai_video_files.go
++++ b/backend/internal/handler/openai_video_files.go
+@@ -125,7 +125,7 @@ func (h *OpenAIGatewayHandler) prepareResponsesVideoRead(
+ 	}
+ 	owner, ownerOK := videoCallerOwner(subject, apiKey)
+ 	store := h.gatewayService.VideoStore()
+-	videoBytes, releaseFileLease, found := store.Acquire(owner, ownerOK, fileID)
++	videoBytes, videoFilename, releaseFileLease, found := store.AcquireWithFilename(owner, ownerOK, fileID)
+ 	if !found {
+ 		h.errorResponse(c, http.StatusNotFound, "invalid_request_error", "Video file not found")
+ 		return true, nil, true
+@@ -134,7 +134,7 @@ func (h *OpenAIGatewayHandler) prepareResponsesVideoRead(
+ 		if releaseFileLease != nil {
+ 			releaseFileLease()
+ 		}
+-		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "video_read requires an OpenAI OAuth model")
++		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "video_read requires an OpenAI OAuth or video_read-enabled API key model")
+ 		return true, nil, true
+ 	}
+ 	releaseAll := sync.OnceFunc(func() {
+@@ -142,7 +142,7 @@ func (h *OpenAIGatewayHandler) prepareResponsesVideoRead(
+ 			releaseFileLease()
+ 		}
+ 	})
+-	ctx := openaivideo.WithFile(c.Request.Context(), fileID, videoBytes)
++	ctx := openaivideo.WithFileWithName(c.Request.Context(), fileID, videoFilename, videoBytes)
+ 	ctx = openaivideo.WithClientModel(ctx, clientRequestedModel(c, reqModel))
+ 	if h.securityAuditCoordinator != nil || h.contentModerationService != nil {
+ 		ctx = openaivideo.WithFrameModerator(ctx, h.buildVideoFrameModerator(c, reqLog, apiKey, subject, reqModel))
+diff --git a/backend/internal/pkg/openaivideo/errors.go b/backend/internal/pkg/openaivideo/errors.go
+index e0fcb5b30..90c90738d 100644
+--- a/backend/internal/pkg/openaivideo/errors.go
++++ b/backend/internal/pkg/openaivideo/errors.go
+@@ -69,8 +69,9 @@ func NewTurnError(reason string) TurnError {
+ }
+ 
+ // ErrUnsupported indicates that the selected account cannot execute server-side
+-// video inspection because direct OpenAI OAuth credentials are required.
+-var ErrUnsupported = TurnError{reason: "video_read requires a direct OpenAI OAuth credential"}
++// video inspection because either a direct OpenAI OAuth credential or an
++// explicitly enabled OpenAI API key credential is required.
++var ErrUnsupported = TurnError{reason: "video_read requires a direct OpenAI OAuth credential or an OpenAI API key with video_read bridge enabled"}
+ 
+ func (e TurnError) Error() string       { return e.reason }
+ func (TurnError) StatusCode() int       { return http.StatusUnprocessableEntity }
+diff --git a/backend/internal/pkg/openaivideo/files.go b/backend/internal/pkg/openaivideo/files.go
+index 52fb1bf02..351baa83d 100644
+--- a/backend/internal/pkg/openaivideo/files.go
++++ b/backend/internal/pkg/openaivideo/files.go
+@@ -1011,24 +1011,32 @@ func (s *Store) commit(owner OwnerHash, data []byte, filename string, reserved i
+ // immediately, while owner and global memory quotas are refunded only after the
+ // last active lease is released.
+ func (s *Store) Acquire(owner OwnerHash, hasOwner bool, id string) ([]byte, func(), bool) {
++	data, _, release, ok := s.AcquireWithFilename(owner, hasOwner, id)
++	return data, release, ok
++}
++
++// AcquireWithFilename behaves like Acquire and also returns the sanitized
++// filename originally supplied during upload.
++func (s *Store) AcquireWithFilename(owner OwnerHash, hasOwner bool, id string) ([]byte, string, func(), bool) {
+ 	if s == nil || !hasOwner || !validStoreFileID(id) {
+-		return nil, nil, false
++		return nil, "", nil, false
+ 	}
+ 	s.mu.Lock()
+ 	entry := s.files[id]
+ 	if entry == nil || !entry.owner.matches(owner) {
+ 		s.mu.Unlock()
+-		return nil, nil, false
++		return nil, "", nil, false
+ 	}
+ 	if !s.now().Before(entry.expires) {
+ 		s.removeLocked(id)
+ 		s.mu.Unlock()
+-		return nil, nil, false
++		return nil, "", nil, false
+ 	}
+ 	entry.refs++
+ 	data := entry.data
++	filename := entry.filename
+ 	s.mu.Unlock()
+-	return data, sync.OnceFunc(func() {
++	return data, filename, sync.OnceFunc(func() {
+ 		s.releaseLease(entry)
+ 	}), true
+ }
+diff --git a/backend/internal/pkg/openaivideo/turn.go b/backend/internal/pkg/openaivideo/turn.go
+index 59e251fce..75718a5a6 100644
+--- a/backend/internal/pkg/openaivideo/turn.go
++++ b/backend/internal/pkg/openaivideo/turn.go
+@@ -3,6 +3,7 @@ package openaivideo
+ import (
+ 	"bytes"
+ 	"context"
++	"encoding/json"
+ 	"errors"
+ 	"fmt"
+ 	"maps"
+@@ -25,14 +26,25 @@ type (
+ type FrameModeratorFunc func(ctx context.Context, frames []string) error
+ 
+ type stagedFile struct {
+-	id   string
+-	data []byte
++	id       string
++	filename string
++	data     []byte
+ }
+ 
+ // WithFile attaches a caller-verified staged video file to ctx without placing
+ // raw media bytes in JSON payloads, headers, or logs.
+ func WithFile(ctx context.Context, id string, data []byte) context.Context {
+-	return context.WithValue(ctx, fileKey{}, stagedFile{id: id, data: data})
++	return WithFileWithName(ctx, id, "", data)
++}
++
++// WithFileWithName behaves like WithFile and records the sanitized upload
++// filename for upstream API-key relay uploads.
++func WithFileWithName(ctx context.Context, id, filename string, data []byte) context.Context {
++	return context.WithValue(ctx, fileKey{}, stagedFile{
++		id:       id,
++		filename: sanitizeFilename(filename),
++		data:     data,
++	})
+ }
+ 
+ // WithClientModel records the client-requested model name before channel or
+@@ -89,6 +101,15 @@ func FileID(ctx context.Context) string {
+ 	return fileFromContext(ctx).id
+ }
+ 
++// FileName returns the sanitized staged video filename attached to ctx,
++// defaulting to "video.mp4" when none was recorded.
++func FileName(ctx context.Context) string {
++	if name := strings.TrimSpace(fileFromContext(ctx).filename); name != "" {
++		return name
++	}
++	return defaultFilename
++}
++
+ var (
+ 	videoReadMarkerBytes           = []byte("video_read")
+ 	inputVideoReferenceMarkerBytes = []byte("input_video_reference")
+@@ -181,6 +202,49 @@ func Reference(body []byte) (string, bool, error) {
+ 	return id, true, nil
+ }
+ 
++// RewriteReferenceFileID replaces the input_video_reference file_id inside a
++// validated server-side video_read request body with upstreamFileID while
++// preserving all other request fields.
++func RewriteReferenceFileID(body []byte, expectedFileID, upstreamFileID string) ([]byte, error) {
++	upstreamFileID = strings.TrimSpace(upstreamFileID)
++	if upstreamFileID == "" {
++		return nil, TurnError{reason: "missing upstream video file_id"}
++	}
++	id, matched, refErr := Reference(body)
++	if !matched || refErr != nil || (expectedFileID != "" && id != expectedFileID) {
++		return nil, TurnError{reason: "invalid hosted video request"}
++	}
++	doc := ojson.NewDoc(body)
++	replaced := false
++	for i, m := range doc.Get("input").Array() {
++		for j, p := range m.Get("content").Array() {
++			if p.Get("type").String() != "input_video_reference" {
++				continue
++			}
++			var partMap map[string]any
++			dec := json.NewDecoder(strings.NewReader(p.Raw))
++			dec.UseNumber()
++			if err := dec.Decode(&partMap); err != nil || partMap == nil {
++				return nil, fmt.Errorf("decode input_video_reference part: %w", err)
++			}
++			partMap["file_id"] = upstreamFileID
++			if err := doc.Set(fmt.Sprintf("input.%d.content.%d", i, j), partMap); err != nil {
++				return nil, fmt.Errorf("rewrite input_video_reference file_id: %w", err)
++			}
++			replaced = true
++		}
++	}
++	if !replaced {
++		return nil, TurnError{reason: "invalid hosted video request"}
++	}
++	out := doc.Bytes()
++	rewrittenID, ok, err := Reference(out)
++	if !ok || err != nil || rewrittenID != upstreamFileID {
++		return nil, TurnError{reason: "rewritten video request failed validation"}
++	}
++	return out, nil
++}
++
+ // Viewer uploads a staged video and extracts sampled frames for a single request.
+ type Viewer interface {
+ 	Upload(ctx context.Context, data []byte, model string) (string, error)
+diff --git a/backend/internal/pkg/openaivideo/turn_test.go b/backend/internal/pkg/openaivideo/turn_test.go
+index d66a8ed45..f61b0eebc 100644
+--- a/backend/internal/pkg/openaivideo/turn_test.go
++++ b/backend/internal/pkg/openaivideo/turn_test.go
+@@ -592,3 +592,39 @@ func (v *scriptedTurnViewer) View(_ context.Context, _ string, _, _, _ float64)
+ 	v.calls++
+ 	return v.fn(v.calls)
+ }
++
++func TestRewriteReferenceFileIDAndFileNameContext(t *testing.T) {
++	ctx := WithFileWithName(t.Context(), "file-local01", "../clips/demo.mp4", []byte("mp4-bytes"))
++	if got := FileID(ctx); got != "file-local01" {
++		t.Fatalf("FileID = %q, want file-local01", got)
++	}
++	if got := FileName(ctx); got != "demo.mp4" {
++		t.Fatalf("FileName = %q, want demo.mp4", got)
++	}
++	if got := FileName(WithFile(t.Context(), "file-local02", []byte("mp4-bytes"))); got != "video.mp4" {
++		t.Fatalf("default FileName = %q, want video.mp4", got)
++	}
++
++	raw := []byte(`{"model":"gpt-5.4","instructions":"check clip","tools":[{"type":"video_read","execution":"server"}],"input":[{"role":"user","content":[{"type":"input_text","text":"Describe it"},{"type":"input_video_reference","execution":"server","\u0066ile_id":"file-local01","extra_tag":"keep"}]}]}`)
++	rewritten, err := RewriteReferenceFileID(raw, "file-local01", "file-upstream99")
++	if err != nil {
++		t.Fatalf("RewriteReferenceFileID error: %v", err)
++	}
++	id, matched, refErr := Reference(rewritten)
++	if !matched || refErr != nil || id != "file-upstream99" {
++		t.Fatalf("Reference(rewritten) = (%q, %v, %v), want (file-upstream99, true, nil)", id, matched, refErr)
++	}
++	if !strings.Contains(string(rewritten), `"extra_tag":"keep"`) {
++		t.Fatalf("expected extra_tag preserved, got %s", string(rewritten))
++	}
++	if strings.Contains(string(rewritten), "file-local01") {
++		t.Fatalf("stale local file_id remained in rewritten payload: %s", string(rewritten))
++	}
++
++	if _, err := RewriteReferenceFileID(raw, "file-wrong", "file-upstream99"); err == nil {
++		t.Fatal("expected error when expectedFileID does not match")
++	}
++	if _, err := RewriteReferenceFileID(raw, "file-local01", "   "); err == nil {
++		t.Fatal("expected error when upstreamFileID is blank")
++	}
++}
+diff --git a/backend/internal/repository/scheduler_cache.go b/backend/internal/repository/scheduler_cache.go
+index 7fcee6270..51e95e6f5 100644
+--- a/backend/internal/repository/scheduler_cache.go
++++ b/backend/internal/repository/scheduler_cache.go
+@@ -1730,8 +1730,8 @@ func filterSchedulerExtra(extra map[string]any) map[string]any {
+ 		"openai_oauth_passthrough",
+ 		// 透传账号显式开启按模型筛选后，候选过滤同样依赖本投影里的开关判定白名单。
+ 		"openai_passthrough_model_filter",
+-		// OpenAI OAuth video_read 账号级桥接开关必须进投影：候选过滤按
+-		// CodexVideoReadBridgeOverride 判断该账号是否显式启用/禁用 video_read。
++		// OpenAI video_read 账号级桥接开关必须进投影：候选过滤按
++		// CodexVideoReadBridgeOverride 判断 OAuth 与 API Key 账号是否显式启用/禁用 video_read。
+ 		service.CodexVideoReadBridgeExtraKey,
+ 		service.CodexVideoReadBridgeLegacyExtraKey,
+ 		// 生图尺寸档位在候选过滤阶段按本投影判定，裁掉后受限账号会接到不允许的档位。
+diff --git a/backend/internal/repository/scheduler_cache_test.go b/backend/internal/repository/scheduler_cache_test.go
+index 5ca549735..3e6a94600 100644
+--- a/backend/internal/repository/scheduler_cache_test.go
++++ b/backend/internal/repository/scheduler_cache_test.go
+@@ -93,6 +93,49 @@ func TestSchedulerMetadataAccountKeepsOpenAIVideoReadBridgeProjection(t *testing
+ 	disabledOverride := disabledMeta.CodexVideoReadBridgeOverride()
+ 	require.NotNil(t, disabledOverride)
+ 	require.False(t, *disabledOverride)
++
++	apiKeyOptIn := service.Account{
++		ID:       27,
++		Platform: service.PlatformOpenAI,
++		Type:     service.AccountTypeAPIKey,
++		Credentials: map[string]any{
++			"api_key":  "sk-relay-video",
++			"base_url": "https://relay.example.com/v1",
++		},
++		Extra: map[string]any{
++			service.CodexVideoReadBridgeExtraKey: true,
++			"openai_passthrough":                 true,
++		},
++	}
++	_, apiKeyPayload, err := marshalSchedulerCacheAccount(apiKeyOptIn)
++	require.NoError(t, err)
++	var apiKeyMeta service.Account
++	require.NoError(t, json.Unmarshal([]byte(apiKeyPayload), &apiKeyMeta))
++	require.True(t, apiKeyMeta.SupportsOpenAIEndpointCapability(service.OpenAIEndpointCapabilityCodexVideoRead))
++	apiKeyOverride := apiKeyMeta.CodexVideoReadBridgeOverride()
++	require.NotNil(t, apiKeyOverride)
++	require.True(t, *apiKeyOverride)
++
++	apiKeyDefault := apiKeyOptIn
++	apiKeyDefault.Extra = nil
++	apiKeyDefaultMeta := buildSchedulerMetadataAccount(apiKeyDefault)
++	require.False(t, apiKeyDefaultMeta.SupportsOpenAIEndpointCapability(service.OpenAIEndpointCapabilityCodexVideoRead))
++
++	apiKeyNoResponses := apiKeyOptIn
++	apiKeyNoResponses.Extra = map[string]any{
++		service.CodexVideoReadBridgeExtraKey: true,
++		"openai_responses_mode":              "force_chat_completions",
++	}
++	apiKeyNoResponsesMeta := buildSchedulerMetadataAccount(apiKeyNoResponses)
++	require.False(t, apiKeyNoResponsesMeta.SupportsOpenAIEndpointCapability(service.OpenAIEndpointCapabilityCodexVideoRead))
++
++	apiKeyEmbeddingsOnly := apiKeyOptIn
++	apiKeyEmbeddingsOnly.Credentials = map[string]any{
++		"api_key":             "sk-relay-video",
++		"openai_capabilities": []string{"embeddings"},
++	}
++	apiKeyEmbeddingsOnlyMeta := buildSchedulerMetadataAccount(apiKeyEmbeddingsOnly)
++	require.False(t, apiKeyEmbeddingsOnlyMeta.SupportsOpenAIEndpointCapability(service.OpenAIEndpointCapabilityCodexVideoRead))
+ }
+ 
+ func TestSchedulerMetadataAccountKeepsProArgonQuotaIsolation(t *testing.T) {
+diff --git a/backend/internal/server/routes/gateway_video_read_test.go b/backend/internal/server/routes/gateway_video_read_test.go
+index ce5014929..52fca2170 100644
+--- a/backend/internal/server/routes/gateway_video_read_test.go
++++ b/backend/internal/server/routes/gateway_video_read_test.go
+@@ -1816,3 +1816,258 @@ func TestGatewayVideoReadCompositeDeleteBypassDoesNotBreakCustomVoicesAndInfligh
+ 		require.Equal(t, "Video upstream request failed", gjson.GetBytes(w.Body.Bytes(), "error.message").String())
+ 	})
+ }
++
++func TestGatewayVideoReadAPIKeyCascadingAndFailover(t *testing.T) {
++	t.Run("2-hop Sub2API APIKey relay cascades to upstream Sub2API OAuth and cleans up remote staging", func(t *testing.T) {
++		upstreamOAuth := newOAuthVideoTestAccount(8801, 1, nil)
++		upstreamHarness := newVideoRouteHarness(t, true, service.PlatformOpenAI, []service.Account{upstreamOAuth})
++
++		// Higher-priority unopted API key (priority 1) must be skipped; opted-in API key (priority 2)
++		// enables staging for the group even when global default is off.
++		unoptedAPIKey := service.Account{
++			ID:          8700,
++			Name:        "apikey-unopted",
++			Platform:    service.PlatformOpenAI,
++			Type:        service.AccountTypeAPIKey,
++			Status:      service.StatusActive,
++			Schedulable: true,
++			Concurrency: 4,
++			Priority:    1,
++			GroupIDs:    []int64{7100},
++			Credentials: map[string]any{
++				"api_key":  "sk-unopted",
++				"base_url": "https://never-called.example.com",
++			},
++		}
++		relayAPIKey := service.Account{
++			ID:          8701,
++			Name:        "apikey-sub2api-relay",
++			Platform:    service.PlatformOpenAI,
++			Type:        service.AccountTypeAPIKey,
++			Status:      service.StatusActive,
++			Schedulable: true,
++			Concurrency: 4,
++			Priority:    2,
++			GroupIDs:    []int64{7100},
++			Credentials: map[string]any{
++				"api_key":  "sk-video-alice",
++				"base_url": "https://upstream-sub2api.internal/v1",
++			},
++			Extra: map[string]any{
++				service.CodexVideoReadBridgeExtraKey: true,
++			},
++		}
++
++		downstreamHarness := newVideoRouteHarness(t, false, service.PlatformOpenAI, []service.Account{unoptedAPIKey, relayAPIKey})
++		downstreamHarness.upstream.customReply = func(accountID int64, req *http.Request, body []byte) *http.Response {
++			require.Equal(t, int64(8701), accountID, "unopted API key must never be called for video_read")
++			require.Equal(t, "upstream-sub2api.internal", req.URL.Host)
++
++			forwardedReq := httptest.NewRequest(req.Method, req.URL.RequestURI(), bytes.NewReader(body))
++			forwardedReq.Header = req.Header.Clone()
++			forwardedReq.ContentLength = int64(len(body))
++			w := httptest.NewRecorder()
++			upstreamHarness.router.ServeHTTP(w, forwardedReq)
++			return w.Result()
++		}
++
++		// 1. Upload MP4 to downstream Sub2API (/v1/files enabled by API key account opt-in).
++		wUpload := httptest.NewRecorder()
++		downstreamHarness.router.ServeHTTP(wUpload, buildMultipartMP4Request(t, "/v1/files", "sk-video-alice", routeTestMP4Bytes()))
++		require.Equal(t, http.StatusOK, wUpload.Code, "%s", wUpload.Body.String())
++		localFileID := gjson.GetBytes(wUpload.Body.Bytes(), "id").String()
++		require.True(t, strings.HasPrefix(localFileID, "file-"))
++
++		// 2. Call downstream /v1/responses -> cascades through upstream /v1/files + /v1/responses -> upstream OAuth account 8801.
++		wResp := httptest.NewRecorder()
++		req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(fmt.Sprintf(`{
++			"model": "gpt-5.4",
++			"instructions": "Cascade inspect.",
++			"tools": [{"type": "video_read", "execution": "server"}],
++			"input": [{"type": "message", "role": "user", "content": [
++				{"type": "input_text", "text": "Verify frames."},
++				{"type": "input_video_reference", "execution": "server", "file_id": %q}
++			]}]
++		}`, localFileID)))
++		req.Header.Set("Content-Type", "application/json")
++		req.Header.Set("Authorization", "Bearer sk-video-alice")
++		downstreamHarness.router.ServeHTTP(wResp, req)
++
++		require.Equal(t, http.StatusOK, wResp.Code, "%s", wResp.Body.String())
++		require.Equal(t, "Video verified on account 8801", gjson.GetBytes(wResp.Body.Bytes(), "output.1.content.0.text").String())
++		require.Equal(t, "video_read_call", gjson.GetBytes(wResp.Body.Bytes(), "output.0.type").String())
++		require.Equal(t, int64(130), gjson.GetBytes(wResp.Body.Bytes(), "usage.input_tokens").Int())
++		require.Equal(t, int64(25), gjson.GetBytes(wResp.Body.Bytes(), "usage.output_tokens").Int())
++
++		// 3. Downstream must have issued upload -> responses -> delete against upstream Sub2API,
++		// and upstream's in-memory VideoStore must already be empty.
++		downstreamCalls := downstreamHarness.upstream.snapshot()
++		require.Len(t, downstreamCalls, 3)
++		require.Equal(t, http.MethodPost, downstreamCalls[0].method)
++		require.Equal(t, "https://upstream-sub2api.internal/v1/files", downstreamCalls[0].url)
++		require.Equal(t, http.MethodPost, downstreamCalls[1].method)
++		require.Equal(t, "https://upstream-sub2api.internal/v1/responses", downstreamCalls[1].url)
++		require.Equal(t, "Cascade inspect.", gjson.GetBytes(downstreamCalls[1].body, "instructions").String())
++		require.Equal(t, http.MethodDelete, downstreamCalls[2].method)
++		require.True(t, strings.HasPrefix(downstreamCalls[2].url, "https://upstream-sub2api.internal/v1/files/file-"))
++
++		// Upstream staged file was already deleted, so retrying DELETE directly on upstream returns 404.
++		remoteFileID := strings.TrimPrefix(downstreamCalls[2].url, "https://upstream-sub2api.internal/v1/files/")
++		wUpstreamCheck := httptest.NewRecorder()
++		reqUpstreamDel := httptest.NewRequest(http.MethodDelete, "/v1/files/"+remoteFileID, nil)
++		reqUpstreamDel.Header.Set("Authorization", "Bearer sk-video-alice")
++		upstreamHarness.router.ServeHTTP(wUpstreamCheck, reqUpstreamDel)
++		require.Equal(t, http.StatusNotFound, wUpstreamCheck.Code)
++
++		// 4. Caller can still clean up its local staged file on downstream.
++		wDel := httptest.NewRecorder()
++		reqDel := httptest.NewRequest(http.MethodDelete, "/v1/files/"+localFileID, nil)
++		reqDel.Header.Set("Authorization", "Bearer sk-video-alice")
++		downstreamHarness.router.ServeHTTP(wDel, reqDel)
++		require.Equal(t, http.StatusOK, wDel.Code, "%s", wDel.Body.String())
++		require.True(t, gjson.GetBytes(wDel.Body.Bytes(), "deleted").Bool())
++	})
++
++	t.Run("APIKey /v1/files 404 fails over cleanly to fallback OAuth account", func(t *testing.T) {
++		badRelayAPIKey := service.Account{
++			ID:          8710,
++			Name:        "apikey-no-files",
++			Platform:    service.PlatformOpenAI,
++			Type:        service.AccountTypeAPIKey,
++			Status:      service.StatusActive,
++			Schedulable: true,
++			Concurrency: 4,
++			Priority:    1,
++			GroupIDs:    []int64{7100},
++			Credentials: map[string]any{
++				"api_key":  "sk-no-files",
++				"base_url": "https://no-files-relay.example.com",
++			},
++			Extra: map[string]any{
++				service.CodexVideoReadBridgeExtraKey: true,
++			},
++		}
++		fallbackOAuth := newOAuthVideoTestAccount(8711, 2, nil)
++		h := newVideoRouteHarness(t, true, service.PlatformOpenAI, []service.Account{badRelayAPIKey, fallbackOAuth})
++		h.upstream.customReply = func(accountID int64, req *http.Request, _ []byte) *http.Response {
++			if accountID == 8710 && req.Method == http.MethodPost && req.URL.String() == "https://no-files-relay.example.com/v1/files" {
++				return &http.Response{
++					StatusCode: http.StatusNotFound,
++					Header:     http.Header{"Content-Type": []string{"application/json"}},
++					Body:       io.NopCloser(strings.NewReader(`{"error":{"type":"not_found_error","message":"Files API is not enabled"}}`)),
++				}
++			}
++			return nil
++		}
++
++		wUpload := httptest.NewRecorder()
++		h.router.ServeHTTP(wUpload, buildMultipartMP4Request(t, "/v1/files", "sk-video-alice", routeTestMP4Bytes()))
++		require.Equal(t, http.StatusOK, wUpload.Code)
++		fileID := gjson.GetBytes(wUpload.Body.Bytes(), "id").String()
++
++		wResp := httptest.NewRecorder()
++		req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(fmt.Sprintf(`{
++			"model": "gpt-5.4",
++			"tools": [{"type": "video_read", "execution": "server"}],
++			"input": [{"type": "message", "role": "user", "content": [
++				{"type": "input_text", "text": "Verify frames."},
++				{"type": "input_video_reference", "execution": "server", "file_id": %q}
++			]}]
++		}`, fileID)))
++		req.Header.Set("Content-Type", "application/json")
++		req.Header.Set("Authorization", "Bearer sk-video-alice")
++		h.router.ServeHTTP(wResp, req)
++
++		require.Equal(t, http.StatusOK, wResp.Code, "%s", wResp.Body.String())
++		require.Equal(t, "Video verified on account 8711", gjson.GetBytes(wResp.Body.Bytes(), "output.1.content.0.text").String())
++		calls := h.upstream.snapshot()
++		require.Greater(t, len(calls), 2)
++		require.Equal(t, int64(8710), calls[0].accountID)
++		require.Equal(t, int64(8711), calls[1].accountID)
++	})
++
++	t.Run("composite group with opted-in OpenAI API key narrows video_read to OpenAI and rejects Anthropic", func(t *testing.T) {
++		upstreamOAuth := newOAuthVideoTestAccount(8821, 1, nil)
++		upstreamHarness := newVideoRouteHarness(t, true, service.PlatformOpenAI, []service.Account{upstreamOAuth})
++
++		accAnthropic := service.Account{
++			ID:          8720,
++			Name:        "claude-member",
++			Platform:    service.PlatformAnthropic,
++			Type:        service.AccountTypeAPIKey,
++			Status:      service.StatusActive,
++			Schedulable: true,
++			Concurrency: 4,
++			Priority:    1,
++			GroupIDs:    []int64{7100},
++			Credentials: map[string]any{
++				"api_key":       "sk-ant",
++				"model_mapping": map[string]any{"claude-sonnet-4-5": "claude-sonnet-4-5"},
++			},
++		}
++		accOpenAIRelay := service.Account{
++			ID:          8721,
++			Name:        "openai-apikey-member",
++			Platform:    service.PlatformOpenAI,
++			Type:        service.AccountTypeAPIKey,
++			Status:      service.StatusActive,
++			Schedulable: true,
++			Concurrency: 4,
++			Priority:    2,
++			GroupIDs:    []int64{7100},
++			Credentials: map[string]any{
++				"api_key":       "sk-video-alice",
++				"base_url":      "https://composite-upstream.internal",
++				"model_mapping": map[string]any{"gpt-5.4": "gpt-5.4"},
++			},
++			Extra: map[string]any{
++				service.CodexVideoReadBridgeExtraKey: true,
++			},
++		}
++		h := newVideoRouteHarness(t, false, service.PlatformComposite, []service.Account{accAnthropic, accOpenAIRelay})
++		h.upstream.customReply = func(accountID int64, req *http.Request, body []byte) *http.Response {
++			require.Equal(t, int64(8721), accountID)
++			forwardedReq := httptest.NewRequest(req.Method, req.URL.RequestURI(), bytes.NewReader(body))
++			forwardedReq.Header = req.Header.Clone()
++			forwardedReq.ContentLength = int64(len(body))
++			w := httptest.NewRecorder()
++			upstreamHarness.router.ServeHTTP(w, forwardedReq)
++			return w.Result()
++		}
++
++		wUpload := httptest.NewRecorder()
++		h.router.ServeHTTP(wUpload, buildMultipartMP4Request(t, "/v1/files", "sk-video-alice", routeTestMP4Bytes()))
++		require.Equal(t, http.StatusOK, wUpload.Code, "%s", wUpload.Body.String())
++		fileID := gjson.GetBytes(wUpload.Body.Bytes(), "id").String()
++
++		wOpenAI := httptest.NewRecorder()
++		reqOpenAI := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(fmt.Sprintf(`{
++			"model": "gpt-5.4",
++			"tools": [{"type": "video_read", "execution": "server"}],
++			"input": [{"type": "message", "role": "user", "content": [
++				{"type": "input_text", "text": "Verify frames."},
++				{"type": "input_video_reference", "execution": "server", "file_id": %q}
++			]}]
++		}`, fileID)))
++		reqOpenAI.Header.Set("Content-Type", "application/json")
++		reqOpenAI.Header.Set("Authorization", "Bearer sk-video-alice")
++		h.router.ServeHTTP(wOpenAI, reqOpenAI)
++		require.Equal(t, http.StatusOK, wOpenAI.Code, "%s", wOpenAI.Body.String())
++		require.Equal(t, "Video verified on account 8821", gjson.GetBytes(wOpenAI.Body.Bytes(), "output.1.content.0.text").String())
++
++		wClaude := httptest.NewRecorder()
++		reqClaude := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(fmt.Sprintf(`{
++			"model": "claude-sonnet-4-5",
++			"tools": [{"type": "video_read", "execution": "server"}],
++			"input": [{"type": "message", "role": "user", "content": [
++				{"type": "input_text", "text": "Verify frames."},
++				{"type": "input_video_reference", "execution": "server", "file_id": %q}
++			]}]
++		}`, fileID)))
++		reqClaude.Header.Set("Content-Type", "application/json")
++		reqClaude.Header.Set("Authorization", "Bearer sk-video-alice")
++		h.router.ServeHTTP(wClaude, reqClaude)
++		require.Equal(t, http.StatusBadRequest, wClaude.Code, "%s", wClaude.Body.String())
++		require.Contains(t, wClaude.Body.String(), "video_read requires an OpenAI OAuth")
++	})
++}
+diff --git a/backend/internal/service/account.go b/backend/internal/service/account.go
+index fc171cd3e..e262009fe 100644
+--- a/backend/internal/service/account.go
++++ b/backend/internal/service/account.go
+@@ -117,7 +117,8 @@ const (
+ 	// 调度，避免把请求调度到会在 forward 阶段被降级为 Chat Completions 的账号（#4417）。
+ 	OpenAIEndpointCapabilityResponses OpenAIEndpointCapability = "responses"
+ 	// OpenAIEndpointCapabilityCodexVideoRead 要求直连 OpenAI OAuth 凭据（具备 chatgpt_account_id，
+-	// 排除 API Key / PAT / Agent Identity / 透传 / 影子账号）用于服务端 video_read 桥接。
++	// 排除 PAT / Agent Identity / 透传 / 影子账号）或显式开启 codex_video_read_bridge 且支持
++	// Responses API 的 OpenAI API Key 账号，用于服务端 video_read 桥接/中继。
+ 	OpenAIEndpointCapabilityCodexVideoRead OpenAIEndpointCapability = "codex_video_read"
+ )
+ 
+@@ -2126,16 +2127,32 @@ func (a *Account) SupportsOpenAIEndpointCapability(capability OpenAIEndpointCapa
+ 			!a.IsOpenAIPersonalAccessToken() &&
+ 			!a.IsOpenAIAgentIdentity()
+ 	case OpenAIEndpointCapabilityCodexVideoRead:
+-		if a.Platform != PlatformOpenAI ||
+-			a.Type != AccountTypeOAuth ||
+-			a.IsOpenAIPersonalAccessToken() ||
+-			a.IsOpenAIAgentIdentity() ||
+-			a.IsOpenAIPassthroughEnabled() ||
+-			a.IsShadow() ||
+-			strings.TrimSpace(a.GetChatGPTAccountID()) == "" {
++		if a.Platform != PlatformOpenAI || a.IsShadow() {
+ 			return false
+ 		}
+-		if override := a.CodexVideoReadBridgeOverride(); override != nil && !*override {
++		switch a.Type {
++		case AccountTypeOAuth:
++			if a.IsOpenAIPersonalAccessToken() ||
++				a.IsOpenAIAgentIdentity() ||
++				a.IsOpenAIPassthroughEnabled() ||
++				strings.TrimSpace(a.GetChatGPTAccountID()) == "" {
++				return false
++			}
++			if override := a.CodexVideoReadBridgeOverride(); override != nil && !*override {
++				return false
++			}
++		case AccountTypeAPIKey:
++			// API Key 账号的上游可能是普通 OpenAI 兼容网关而非 OAuth 桥接上游，
++			// 必须由管理员在账号级显式开启 codex_video_read_bridge=true 才参与调度，
++			// 且上游必须支持 Responses API。
++			override := a.CodexVideoReadBridgeOverride()
++			if override == nil || !*override {
++				return false
++			}
++			if !openai_compat.ShouldUseResponsesAPI(a.Extra) {
++				return false
++			}
++		default:
+ 			return false
+ 		}
+ 		capability = OpenAIEndpointCapabilityChatCompletions
+diff --git a/backend/internal/service/codex_video_read_apikey_relay.go b/backend/internal/service/codex_video_read_apikey_relay.go
+new file mode 100644
+index 000000000..61d4d7505
+--- /dev/null
++++ b/backend/internal/service/codex_video_read_apikey_relay.go
+@@ -0,0 +1,818 @@
++package service
++
++import (
++	"bytes"
++	"context"
++	"errors"
++	"fmt"
++	"io"
++	"log/slog"
++	"mime/multipart"
++	"net/http"
++	"strings"
++	"sync"
++	"time"
++
++	pkghttputil "github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
++	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
++	"github.com/Wei-Shaw/sub2api/internal/pkg/openaivideo"
++	"github.com/Wei-Shaw/sub2api/internal/util/responseheaders"
++	"github.com/gin-gonic/gin"
++	"github.com/tidwall/gjson"
++	"github.com/tidwall/sjson"
++)
++
++const (
++	openAIVideoAPIKeyFilesPurpose     = "user_data"
++	openAIVideoAPIKeyUploadTimeout    = openaivideo.DefaultUploadTimeout
++	openAIVideoAPIKeyDeleteTimeout    = 5 * time.Second
++	maxOpenAIAPIKeyFilesResponseBytes = 1 << 20
++	maxOpenAIAPIKeyFileIDLen          = 256
++)
++
++func (s *OpenAIGatewayService) resolveOpenAIAPIKeyVideoReadURLs(account *Account) (filesURL, responsesURL string, err error) {
++	if account == nil || account.Type != AccountTypeAPIKey {
++		return "", "", errors.New("account must be an OpenAI API key account")
++	}
++	baseURL := strings.TrimSpace(account.GetOpenAIBaseURL())
++	if baseURL == "" {
++		baseURL = "https://api.openai.com"
++	}
++	validatedURL, err := s.validateUpstreamBaseURL(baseURL)
++	if err != nil {
++		return "", "", err
++	}
++	return buildOpenAIFilesURL(validatedURL), buildOpenAIResponsesURLForPlatform(account.Platform, validatedURL), nil
++}
++
++func resolveOpenAIAPIKeyVideoHeaderTimeout(idleTimeout time.Duration) time.Duration {
++	if idleTimeout <= 0 {
++		return 0
++	}
++	return idleTimeout * openaivideo.MaxInferenceTurns
++}
++
++func isValidUpstreamVideoFileID(id string) bool {
++	if len(id) == 0 || len(id) > maxOpenAIAPIKeyFileIDLen {
++		return false
++	}
++	if id == "." || id == ".." || strings.Contains(id, "..") {
++		return false
++	}
++	for i := 0; i < len(id); i++ {
++		c := id[i]
++		if c <= 0x20 || c >= 0x7f {
++			return false
++		}
++		switch c {
++		case '/', '\\', '?', '#', '%':
++			return false
++		}
++	}
++	return true
++}
++
++func sanitizeMultipartHeaderFilename(name string) string {
++	name = strings.TrimSpace(name)
++	if i := strings.LastIndexAny(name, `/\`); i >= 0 {
++		name = name[i+1:]
++	}
++	buf := make([]byte, 0, len(name))
++	for i := 0; i < len(name); i++ {
++		c := name[i]
++		if c < 0x20 || c == 0x7f || c == '"' || c == '\\' {
++			continue
++		}
++		buf = append(buf, c)
++	}
++	cleaned := strings.TrimSpace(string(buf))
++	if cleaned == "" || cleaned == "." || cleaned == ".." {
++		return "video.mp4"
++	}
++	return cleaned
++}
++
++func buildZeroCopyVideoMultipartBody(filename string, videoData []byte) (contentType string, contentLength int64, openBody func() io.ReadCloser) {
++	boundary := multipart.NewWriter(io.Discard).Boundary()
++	safeFilename := sanitizeMultipartHeaderFilename(filename)
++
++	prefixBytes := []byte("--" + boundary +
++		"\r\nContent-Disposition: form-data; name=\"purpose\"\r\n\r\n" +
++		openAIVideoAPIKeyFilesPurpose +
++		"\r\n--" + boundary +
++		"\r\nContent-Disposition: form-data; name=\"file\"; filename=\"" +
++		safeFilename +
++		"\"\r\nContent-Type: video/mp4\r\n\r\n")
++	suffixBytes := []byte("\r\n--" + boundary + "--\r\n")
++	contentType = "multipart/form-data; boundary=" + boundary
++	contentLength = int64(len(prefixBytes)) + int64(len(videoData)) + int64(len(suffixBytes))
++	openBody = func() io.ReadCloser {
++		return io.NopCloser(io.MultiReader(
++			bytes.NewReader(prefixBytes),
++			bytes.NewReader(videoData),
++			bytes.NewReader(suffixBytes),
++		))
++	}
++	return contentType, contentLength, openBody
++}
++
++func (s *OpenAIGatewayService) prepareOpenAIAPIKeyVideoReadPayload(
++	ctx context.Context,
++	account *Account,
++	body []byte,
++	originalModel string,
++	billingModel string,
++	upstreamModel string,
++) ([]byte, string, *string, *string, string, error) {
++	working := body
++	if !account.IsOpenAIPassthroughEnabled() && upstreamModel != "" && strings.TrimSpace(gjson.GetBytes(working, "model").String()) != upstreamModel {
++		patched, err := sjson.SetBytes(working, "model", upstreamModel)
++		if err != nil {
++			return nil, "", nil, nil, "", fmt.Errorf("set video relay model: %w", err)
++		}
++		working = patched
++	}
++
++	policyModel := strings.TrimSpace(gjson.GetBytes(working, "model").String())
++	if policyModel == "" {
++		policyModel = firstNonEmpty(upstreamModel, originalModel)
++	}
++
++	normalizedGPT63, err := normalizeGPT63ResponsesRequest(working, policyModel)
++	if err != nil {
++		return nil, "", nil, nil, "", err
++	}
++	working = normalizedGPT63
++
++	filteredNone, err := filterOpenAIResponsesNoneReasoningEffortForAccount(account, working)
++	if err != nil {
++		return nil, "", nil, nil, "", err
++	}
++	working = filteredNone
++
++	if cappedBody, changed, policyErr := enforceOpenAIGPT63PersistentCeilingFromContext(ctx, account, policyModel, working); policyErr != nil {
++		return nil, "", nil, nil, "", policyErr
++	} else if changed {
++		working = cappedBody
++	}
++
++	updatedBody, policyErr := s.applyOpenAIFastPolicyToBody(ctx, account, policyModel, working)
++	if policyErr != nil {
++		return nil, "", nil, nil, "", policyErr
++	}
++	working = updatedBody
++
++	view := newOpenAIRequestView(working)
++	serviceTier := normalizeOpenAIServiceTier(view.ServiceTier)
++	reasoningEffort := extractOpenAIReasoningEffortFromView(view, policyModel, billingModel, originalModel)
++	return working, strings.TrimSpace(view.PromptCacheKey), serviceTier, reasoningEffort, policyModel, nil
++}
++
++func (s *OpenAIGatewayService) applyOpenAIAPIKeyVideoFileHeaders(
++	ctx context.Context,
++	req *http.Request,
++	account *Account,
++	token string,
++	contentType string,
++) error {
++	authHeaders, err := s.buildOpenAIAuthenticationHeaders(ctx, account, token)
++	if err != nil {
++		return fmt.Errorf("build openai authentication headers: %w", err)
++	}
++	for key, values := range authHeaders {
++		for _, value := range values {
++			req.Header.Add(key, value)
++		}
++	}
++	req.Header.Set("Accept", "application/json")
++	if customUA := account.GetOpenAIUserAgent(); customUA != "" {
++		req.Header.Set("User-Agent", customUA)
++	}
++	if s.cfg != nil && s.cfg.Gateway.ForceCodexCLI {
++		req.Header.Set("User-Agent", CodexCanonicalUserAgent())
++	}
++	account.ApplyHeaderOverrides(req.Context(), req.Header)
++	if contentType != "" {
++		req.Header.Set("Content-Type", contentType)
++	}
++	return nil
++}
++
++func (s *OpenAIGatewayService) uploadOpenAIAPIKeyVideoFile(
++	ctx context.Context,
++	c *gin.Context,
++	account *Account,
++	filesURL string,
++	token string,
++	proxyURL string,
++	filename string,
++	videoData []byte,
++	upstreamModel string,
++) (string, error) {
++	uploadCtx, cancelUpload := context.WithTimeout(ctx, openAIVideoAPIKeyUploadTimeout)
++	defer cancelUpload()
++
++	contentType, contentLength, openBody := buildZeroCopyVideoMultipartBody(filename, videoData)
++	req, err := http.NewRequestWithContext(uploadCtx, http.MethodPost, filesURL, openBody())
++	if err != nil {
++		return "", fmt.Errorf("build upstream video file upload request: %w", err)
++	}
++	req.ContentLength = contentLength
++	req.GetBody = func() (io.ReadCloser, error) {
++		return openBody(), nil
++	}
++	if err := s.applyOpenAIAPIKeyVideoFileHeaders(uploadCtx, req, account, token, contentType); err != nil {
++		return "", err
++	}
++
++	resp, doErr := s.doOpenAIVideoDirectHTTP(req, proxyURL, account, false)
++	if doErr != nil {
++		if resp != nil && resp.Body != nil {
++			_ = resp.Body.Close()
++		}
++		if ctx.Err() != nil {
++			return "", ctx.Err()
++		}
++		if uploadCtx.Err() != nil {
++			return "", s.writeOpenAIVideoLocalError(c, http.StatusGatewayTimeout, "upstream_error", "Video upload to upstream timed out", openaivideo.ErrIdleTimeout)
++		}
++		if strings.HasPrefix(doErr.Error(), "unexpected redirect status ") {
++			return "", s.writeOpenAIVideoPostUploadFailure(c, openaivideo.NewPostUploadStatusError(http.StatusBadGateway))
++		}
++		return "", s.handleOpenAIUpstreamTransportError(ctx, c, account, doErr, false)
++	}
++	stopCloseOnDeadline := context.AfterFunc(uploadCtx, func() {
++		_ = resp.Body.Close()
++	})
++	defer stopCloseOnDeadline()
++	defer func() { _ = resp.Body.Close() }()
++
++	respBody, readErr := io.ReadAll(io.LimitReader(resp.Body, maxOpenAIAPIKeyFilesResponseBytes+1))
++	if readErr != nil {
++		if ctx.Err() != nil {
++			return "", ctx.Err()
++		}
++		if uploadCtx.Err() != nil {
++			return "", s.writeOpenAIVideoLocalError(c, http.StatusGatewayTimeout, "upstream_error", "Video upload to upstream timed out", openaivideo.ErrIdleTimeout)
++		}
++		return "", s.writeOpenAIVideoPostUploadFailure(c, openaivideo.NewPostUploadStatusError(http.StatusBadGateway))
++	}
++	if int64(len(respBody)) > maxOpenAIAPIKeyFilesResponseBytes {
++		return "", s.writeOpenAIVideoPostUploadFailure(c, openaivideo.NewPostUploadStatusError(http.StatusBadGateway))
++	}
++
++	if resp.StatusCode >= http.StatusBadRequest {
++		errBody := s.redactAgentIdentitySensitiveBody(uploadCtx, account, respBody)
++		if hit, code, cyberMsg := detectOpenAICyberPolicy(errBody); hit {
++			MarkOpsCyberPolicy(c, CyberPolicyMark{
++				Code:           code,
++				Message:        cyberMsg,
++				Body:           truncateString(string(errBody), 4096),
++				UpstreamStatus: resp.StatusCode,
++			})
++			setOpsUpstreamError(c, resp.StatusCode, cyberMsg, truncateString(string(errBody), 2048))
++			if ctx.Err() == nil && c != nil && c.Writer != nil && !c.Writer.Written() {
++				writeOpenAIPassthroughResponseHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
++				respCT := resp.Header.Get("Content-Type")
++				if respCT == "" {
++					respCT = "application/json"
++				}
++				MarkResponseCommitted(c)
++				c.Writer.Header().Set("Content-Type", respCT)
++				c.Data(resp.StatusCode, respCT, errBody)
++			}
++			return "", openaivideo.NewPostUploadStatusError(resp.StatusCode)
++		}
++
++		upstreamMsg := sanitizeUpstreamErrorMessage(strings.TrimSpace(extractUpstreamErrorMessage(errBody)))
++		upstreamCode := strings.TrimSpace(extractUpstreamErrorCode(errBody))
++		setOpsUpstreamError(c, resp.StatusCode, upstreamMsg, "")
++		if resp.StatusCode == http.StatusForbidden &&
++			strings.EqualFold(strings.TrimSpace(gjson.GetBytes(errBody, "error.type").String()), "content_policy_violation") {
++			if ctx.Err() != nil {
++				return "", ctx.Err()
++			}
++			return "", s.writeOpenAIVideoPostUploadFailure(c, openaivideo.NewModerationError(http.StatusForbidden, "Request blocked by content policy"))
++		}
++
++		switch resp.StatusCode {
++		case http.StatusBadRequest, http.StatusUnsupportedMediaType:
++			return "", s.writeOpenAIVideoLocalError(
++				c,
++				http.StatusBadRequest,
++				"invalid_request_error",
++				"Video upstream rejected the uploaded file",
++				openaivideo.NewTurnError("video upstream rejected uploaded file"),
++			)
++		case http.StatusRequestEntityTooLarge:
++			return "", s.writeOpenAIVideoLocalError(
++				c,
++				http.StatusRequestEntityTooLarge,
++				"invalid_request_error",
++				"Video file exceeds the upstream size limit",
++				openaivideo.NewTurnError("video file exceeds upstream size limit"),
++			)
++		case http.StatusUnprocessableEntity:
++			return "", s.writeOpenAIVideoLocalError(
++				c,
++				http.StatusUnprocessableEntity,
++				"invalid_request_error",
++				openaivideo.ErrUnsupported.Error(),
++				openaivideo.ErrUnsupported,
++			)
++		}
++
++		appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
++			ProxyID:            opsUpstreamProxyID(account),
++			ProxyName:          opsUpstreamProxyName(account),
++			Platform:           account.Platform,
++			AccountID:          account.ID,
++			AccountName:        account.Name,
++			UpstreamStatusCode: resp.StatusCode,
++			UpstreamRequestID:  resp.Header.Get("x-request-id"),
++			Kind:               "failover",
++			Message:            upstreamMsg,
++		})
++
++		isFilesCompatOrStoragePressure := resp.StatusCode == http.StatusNotFound ||
++			resp.StatusCode == http.StatusMethodNotAllowed ||
++			resp.StatusCode == http.StatusNotImplemented ||
++			(resp.StatusCode == http.StatusTooManyRequests && upstreamCode == "video_storage_quota_exceeded") ||
++			(resp.StatusCode == http.StatusServiceUnavailable && upstreamCode == "video_storage_full")
++		if isFilesCompatOrStoragePressure {
++			return "", &UpstreamFailoverError{
++				StatusCode:      resp.StatusCode,
++				ResponseHeaders: resp.Header.Clone(),
++				ResponseBody:    errBody,
++				Stage:           GatewayFailureStageRequestCompatibility,
++			}
++		}
++
++		synthResp := &http.Response{
++			StatusCode: resp.StatusCode,
++			Header:     resp.Header.Clone(),
++			Body:       io.NopCloser(bytes.NewReader(errBody)),
++		}
++		shouldDisable := s.handleFailoverSideEffects(ctx, synthResp, account, errBody, upstreamModel)
++		return "", s.newOpenAIAccountFailoverError(account, resp.StatusCode, resp.Header, errBody, upstreamMsg, shouldDisable, false)
++	}
++
++	if !gjson.ValidBytes(respBody) || !gjson.ParseBytes(respBody).IsObject() {
++		return "", s.writeOpenAIVideoPostUploadFailure(c, openaivideo.NewPostUploadStatusError(http.StatusBadGateway))
++	}
++	upstreamFileID := strings.TrimSpace(gjson.GetBytes(respBody, "id").String())
++	if !isValidUpstreamVideoFileID(upstreamFileID) {
++		return "", s.writeOpenAIVideoPostUploadFailure(c, openaivideo.NewPostUploadStatusError(http.StatusBadGateway))
++	}
++	return upstreamFileID, nil
++}
++
++func (s *OpenAIGatewayService) deleteOpenAIAPIKeyVideoFile(
++	ctx context.Context,
++	account *Account,
++	filesURL string,
++	upstreamFileID string,
++	token string,
++	proxyURL string,
++) {
++	if s == nil || s.httpUpstream == nil || account == nil || upstreamFileID == "" {
++		return
++	}
++	deleteURL, err := appendOpenAIFilesIDURL(filesURL, upstreamFileID)
++	if err != nil {
++		return
++	}
++	baseCtx := context.Background()
++	if ctx != nil {
++		baseCtx = context.WithoutCancel(ctx)
++	}
++	deleteCtx, cancel := context.WithTimeout(baseCtx, openAIVideoAPIKeyDeleteTimeout)
++	defer cancel()
++
++	req, err := http.NewRequestWithContext(deleteCtx, http.MethodDelete, deleteURL, nil)
++	if err != nil {
++		return
++	}
++	if err := s.applyOpenAIAPIKeyVideoFileHeaders(deleteCtx, req, account, token, ""); err != nil {
++		return
++	}
++	resp, err := s.doOpenAIVideoDirectHTTP(req, proxyURL, account, false)
++	if err != nil {
++		if resp != nil && resp.Body != nil {
++			_ = resp.Body.Close()
++		}
++		slog.Debug("openai api-key video_read upstream file cleanup failed", "account_id", account.ID, "error", err)
++		return
++	}
++	stopCloseOnDeadline := context.AfterFunc(deleteCtx, func() {
++		_ = resp.Body.Close()
++	})
++	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
++	stopCloseOnDeadline()
++	_ = resp.Body.Close()
++}
++
++func validateOpenAIAPIKeyVideoResponsePayload(payload []byte) bool {
++	if len(payload) == 0 || !gjson.ValidBytes(payload) {
++		return false
++	}
++	root := gjson.ParseBytes(payload)
++	if !root.IsObject() || root.Get("error").IsObject() {
++		return false
++	}
++	status := strings.ToLower(strings.TrimSpace(root.Get("status").String()))
++	switch status {
++	case "failed", "cancelled", "canceled":
++		return false
++	case "incomplete":
++		if len(root.Get("output").Array()) > 0 || root.Get("incomplete_details").IsObject() {
++			return true
++		}
++		usage, ok := extractOpenAIUsageFromJSONBytes(payload)
++		return ok && openAIUsageHasBillableTokens(usage)
++	default:
++		return openAIVideoTurnPayloadIsUsable(payload)
++	}
++}
++
++func (s *OpenAIGatewayService) forwardOpenAIAPIKeyVideoRead(
++	ctx context.Context,
++	c *gin.Context,
++	account *Account,
++	body []byte,
++	startTime time.Time,
++) (*OpenAIForwardResult, error) {
++	videoData := openaivideo.File(ctx)
++	localFileID := openaivideo.FileID(ctx)
++	videoFilename := openaivideo.FileName(ctx)
++	if refID, matched, refErr := openaivideo.Reference(body); !matched || refErr != nil || len(videoData) == 0 || refID != localFileID {
++		err := openaivideo.NewTurnError("invalid hosted video request")
++		return nil, s.writeOpenAIVideoLocalError(c, http.StatusUnprocessableEntity, "invalid_request_error", err.Error(), err)
++	}
++
++	forwardInputModel := strings.TrimSpace(gjson.GetBytes(body, "model").String())
++	clientModel := resolveOpenAIVideoClientModel(ctx, forwardInputModel)
++	billingModel, upstreamModel := resolveOpenAIForwardMappedModels(account, forwardInputModel, false)
++	if isCodexSparkModel(upstreamModel) {
++		msg := fmt.Sprintf("model %s does not support video_read", upstreamModel)
++		MarkOpsClientBusinessLimited(c, OpsClientBusinessLimitedReasonLocalPolicyDenied)
++		return nil, s.writeOpenAIVideoLocalError(
++			c,
++			http.StatusBadRequest,
++			"invalid_request_error",
++			msg,
++			openaivideo.NewTurnError(msg),
++		)
++	}
++	SetOpsUpstreamModel(c, upstreamModel)
++
++	token, _, err := s.GetAccessToken(ctx, account)
++	if err != nil {
++		return nil, err
++	}
++	token = strings.TrimSpace(token)
++	if token == "" {
++		return nil, s.writeOpenAIVideoLocalError(c, http.StatusUnprocessableEntity, "invalid_request_error", openaivideo.ErrUnsupported.Error(), openaivideo.ErrUnsupported)
++	}
++	filesURL, responsesURL, err := s.resolveOpenAIAPIKeyVideoReadURLs(account)
++	if err != nil {
++		return nil, s.writeOpenAIVideoLocalError(c, http.StatusBadGateway, "upstream_error", "Invalid video upstream URL", err)
++	}
++
++	workingLease := openaivideo.WorkingLeaseFromContext(ctx)
++	if workingLease != nil {
++		defer func() {
++			_ = workingLease.SetTransformBytes(0)
++			_ = workingLease.SetInferResponseBytes(0)
++			_ = workingLease.SetTurnPayloadBytes(0)
++		}()
++		if err := workingLease.SetTransformBytes(int64(len(body))*2 + 64<<10); err != nil {
++			return nil, s.writeOpenAIVideoPostUploadFailure(c, err)
++		}
++	}
++
++	preparedTemplateBody, promptCacheKey, serviceTier, reasoningEffort, finalModel, prepErr := s.prepareOpenAIAPIKeyVideoReadPayload(
++		ctx, account, body, forwardInputModel, billingModel, upstreamModel,
++	)
++	if prepErr != nil {
++		var fastBlockedErr *OpenAIFastBlockedError
++		if errors.As(prepErr, &fastBlockedErr) {
++			writeOpenAIFastPolicyBlockedResponse(c, fastBlockedErr)
++			MarkResponseCommitted(c)
++			return nil, fastBlockedErr
++		}
++		if IsReasoningEffortPolicyDenied(prepErr) {
++			writeOpenAIReasoningEffortPolicyDeniedResponse(c, prepErr)
++			MarkResponseCommitted(c)
++			return nil, prepErr
++		}
++		return nil, s.writeOpenAIVideoLocalError(c, http.StatusBadRequest, "invalid_request_error", prepErr.Error(), openaivideo.NewTurnError(prepErr.Error()))
++	}
++	if workingLease != nil {
++		if err := workingLease.SetTransformBytes(int64(len(preparedTemplateBody))); err != nil {
++			return nil, s.writeOpenAIVideoPostUploadFailure(c, err)
++		}
++	}
++	if err := ctx.Err(); err != nil {
++		return nil, err
++	}
++
++	proxyURL := ""
++	if account.ProxyID != nil && account.Proxy != nil {
++		proxyURL = account.Proxy.URL()
++	}
++	isCodexCLI := false
++	if c != nil {
++		isCodexCLI = openai.IsCodexOfficialClientByHeaders(c.GetHeader("User-Agent"), c.GetHeader("originator"))
++	}
++	if s.cfg != nil && s.cfg.Gateway.ForceCodexCLI {
++		isCodexCLI = true
++	}
++
++	upstreamFileID, uploadErr := s.uploadOpenAIAPIKeyVideoFile(
++		ctx, c, account, filesURL, token, proxyURL, videoFilename, videoData, finalModel,
++	)
++	if uploadErr != nil {
++		return nil, uploadErr
++	}
++	defer s.deleteOpenAIAPIKeyVideoFile(ctx, account, filesURL, upstreamFileID, token, proxyURL)
++
++	if err := ctx.Err(); err != nil {
++		return nil, err
++	}
++
++	if workingLease != nil {
++		if err := workingLease.SetTransformBytes(int64(len(preparedTemplateBody))*2 + 64<<10); err != nil {
++			return nil, s.writeOpenAIVideoPostUploadFailure(c, err)
++		}
++	}
++	rewrittenBody, rewriteErr := openaivideo.RewriteReferenceFileID(preparedTemplateBody, localFileID, upstreamFileID)
++	if rewriteErr != nil {
++		return nil, s.writeOpenAIVideoPostUploadFailure(c, rewriteErr)
++	}
++	if workingLease != nil {
++		if err := workingLease.SetTransformBytes(int64(len(rewrittenBody))); err != nil {
++			return nil, s.writeOpenAIVideoPostUploadFailure(c, err)
++		}
++	}
++
++	reqView := newOpenAIRequestView(rewrittenBody)
++	syncOpenAIResponsesInstructionsEchoRaw(c, reqView.HasInstructions, reqView.InstructionsRaw)
++
++	var (
++		upstreamReq *http.Request
++		buildErr    error
++	)
++	if account.IsOpenAIPassthroughEnabled() {
++		upstreamReq, buildErr = s.buildUpstreamRequestOpenAIPassthrough(ctx, c, account, rewrittenBody, token)
++	} else {
++		upstreamReq, buildErr = s.buildUpstreamRequest(ctx, c, account, rewrittenBody, token, false, promptCacheKey, isCodexCLI)
++	}
++	if buildErr != nil {
++		return nil, s.writeOpenAIVideoPostUploadFailure(c, buildErr)
++	}
++	upstreamReq.Header.Set("Accept", "application/json")
++	upstreamReq.Header.Del(responsesLiteHeaderKey)
++	upstreamReq.Header.Del("X-Codex-Turn-State")
++
++	if upstreamReq.URL == nil || upstreamReq.URL.String() != responsesURL {
++		return nil, s.writeOpenAIVideoLocalError(c, http.StatusUnprocessableEntity, "invalid_request_error", openaivideo.ErrUnsupported.Error(), openaivideo.ErrUnsupported)
++	}
++
++	idleTimeout := resolveOpenAIVideoStreamIdleTimeout(s.cfg)
++	headerTimeout := resolveOpenAIAPIKeyVideoHeaderTimeout(idleTimeout)
++	drainTimeout := resolveOpenAIVideoDrainTimeout(s.cfg)
++
++	detachedTurnCtx, releaseDetachedTurnCtx := detachUpstreamContext(ctx, drainTimeout)
++	defer releaseDetachedTurnCtx()
++	turnReqCtx, cancelTurnReq := pkghttputil.NewUpstreamAttemptContext(detachedTurnCtx, drainTimeout)
++	defer cancelTurnReq()
++	upstreamReq = upstreamReq.WithContext(turnReqCtx)
++
++	var turnHeaderTimedOut bool
++	var turnHeaderMu sync.Mutex
++	var turnHeaderTimer *time.Timer
++	if headerTimeout > 0 {
++		turnHeaderTimer = time.AfterFunc(headerTimeout, func() {
++			turnHeaderMu.Lock()
++			turnHeaderTimedOut = true
++			turnHeaderMu.Unlock()
++			cancelTurnReq()
++		})
++	}
++
++	upstreamStart := time.Now()
++	resp, doErr := s.doOpenAIVideoDirectHTTP(upstreamReq, proxyURL, account, false)
++	if turnHeaderTimer != nil {
++		turnHeaderTimer.Stop()
++	}
++	SetOpsLatencyMs(c, OpsUpstreamLatencyMsKey, time.Since(upstreamStart).Milliseconds())
++	if doErr != nil {
++		if resp != nil && resp.Body != nil {
++			_ = resp.Body.Close()
++		}
++		turnHeaderMu.Lock()
++		timedOut := turnHeaderTimedOut
++		turnHeaderMu.Unlock()
++		if timedOut && ctx.Err() == nil {
++			return nil, s.writeOpenAIVideoPostUploadFailure(c, openaivideo.ErrIdleTimeout)
++		}
++		if ctx.Err() != nil {
++			return nil, ctx.Err()
++		}
++		return nil, s.writeOpenAIVideoPostUploadFailure(c, doErr)
++	}
++	idleRespBody := openaivideo.NewIdleTimeoutReader(resp.Body, idleTimeout, cancelTurnReq)
++	defer func() { _ = idleRespBody.Close() }()
++	resp.Body = idleRespBody
++
++	resultModel := forwardInputModel
++	if resultModel == "" {
++		resultModel = clientModel
++	}
++	buildForwardResult := func(usage OpenAIUsage, responseID string, clientDisconnect bool) *OpenAIForwardResult {
++		res := &OpenAIForwardResult{
++			RequestID:                     resp.Header.Get("x-request-id"),
++			UpstreamHeaders:               resp.Header.Clone(),
++			ResponseHeaders:               resp.Header.Clone(),
++			ResponseID:                    responseID,
++			Usage:                         usage,
++			Model:                         resultModel,
++			BillingModel:                  billingModel,
++			UpstreamModel:                 finalModel,
++			UpstreamResponseModel:         observedUpstreamResponseModel(c),
++			UpstreamResponseModelConflict: observedUpstreamResponseModelConflict(c),
++			UpstreamResponseServiceTier:   observedUpstreamResponseServiceTier(c),
++			ServiceTier:                   resolvedOpenAIUpstreamServiceTier(c, serviceTier),
++			ReasoningEffort:               reasoningEffort,
++			Stream:                        false,
++			OpenAIWSMode:                  false,
++			Duration:                      time.Since(startTime),
++			ClientDisconnect:              clientDisconnect,
++		}
++		stampOpenAIResponsesUpstreamEndpoint(c, res)
++		return res
++	}
++
++	if resp.StatusCode >= http.StatusBadRequest {
++		errBody := s.readUpstreamErrorBody(resp)
++		errBody = s.redactAgentIdentitySensitiveBody(turnReqCtx, account, errBody)
++		if hit, code, cyberMsg := detectOpenAICyberPolicy(errBody); hit {
++			MarkOpsCyberPolicy(c, CyberPolicyMark{
++				Code:           code,
++				Message:        cyberMsg,
++				Body:           truncateString(string(errBody), 4096),
++				UpstreamStatus: resp.StatusCode,
++			})
++			setOpsUpstreamError(c, resp.StatusCode, cyberMsg, truncateString(string(errBody), 2048))
++			if ctx.Err() == nil && c != nil && c.Writer != nil && !c.Writer.Written() {
++				writeOpenAIPassthroughResponseHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
++				contentType := resp.Header.Get("Content-Type")
++				if contentType == "" {
++					contentType = "application/json"
++				}
++				MarkResponseCommitted(c)
++				c.Writer.Header().Set("Content-Type", contentType)
++				c.Data(resp.StatusCode, contentType, errBody)
++			}
++			return nil, openaivideo.NewPostUploadStatusError(resp.StatusCode)
++		}
++
++		upstreamMsg := sanitizeUpstreamErrorMessage(strings.TrimSpace(extractUpstreamErrorMessage(errBody)))
++		setOpsUpstreamError(c, resp.StatusCode, upstreamMsg, "")
++		if resp.StatusCode == http.StatusForbidden &&
++			strings.EqualFold(strings.TrimSpace(gjson.GetBytes(errBody, "error.type").String()), "content_policy_violation") {
++			if ctx.Err() != nil {
++				return nil, ctx.Err()
++			}
++			return nil, s.writeOpenAIVideoPostUploadFailure(c, openaivideo.NewModerationError(http.StatusForbidden, "Request blocked by content policy"))
++		}
++
++		appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
++			ProxyID:            opsUpstreamProxyID(account),
++			ProxyName:          opsUpstreamProxyName(account),
++			Platform:           account.Platform,
++			AccountID:          account.ID,
++			AccountName:        account.Name,
++			UpstreamStatusCode: resp.StatusCode,
++			UpstreamRequestID:  resp.Header.Get("x-request-id"),
++			Kind:               "error",
++			Message:            upstreamMsg,
++		})
++		_ = s.handleFailoverSideEffects(turnReqCtx, resp, account, errBody, finalModel)
++		if ctx.Err() != nil {
++			return nil, ctx.Err()
++		}
++		return nil, s.writeOpenAIVideoPostUploadFailure(c, openaivideo.NewPostUploadStatusError(resp.StatusCode))
++	}
++
++	rawRespBody, readErr := readOpenAIVideoTurnResponseBody(
++		resp.Body,
++		isEventStreamResponse(resp.Header),
++		resolveOpenAIVideoTurnResponseReadLimit(s.cfg),
++		workingLease,
++	)
++	if readErr != nil {
++		var partialRes *OpenAIForwardResult
++		if partialUsage, _, ok := s.extractPartialOpenAIVideoTurnUsage(c, rawRespBody, true); ok {
++			partialRes = buildForwardResult(partialUsage, "", ctx.Err() != nil)
++		}
++		if ctx.Err() != nil {
++			return partialRes, ctx.Err()
++		}
++		return partialRes, s.writeOpenAIVideoPostUploadFailure(c, readErr)
++	}
++
++	if workingLease != nil && len(rawRespBody) > 0 {
++		if err := workingLease.SetInferResponseBytes(int64(cap(rawRespBody) + len(rawRespBody))); err != nil {
++			var partialRes *OpenAIForwardResult
++			if partialUsage, _, ok := s.extractPartialOpenAIVideoTurnUsage(c, rawRespBody, true); ok {
++				partialRes = buildForwardResult(partialUsage, "", ctx.Err() != nil)
++			}
++			return partialRes, s.writeOpenAIVideoPostUploadFailure(c, err)
++		}
++	}
++
++	finalPayload, turnUsage, hasTurnUsage, _, parseErr := s.extractOpenAIVideoTurnResponseJSON(c, resp, account, rawRespBody, finalModel, nil, true)
++	billableResult := func(clientDisconnect bool) *OpenAIForwardResult {
++		if !hasTurnUsage || !openAIUsageHasBillableTokens(turnUsage) {
++			return nil
++		}
++		return buildForwardResult(turnUsage, strings.TrimSpace(extractOpenAIResponseIDFromJSONBytes(finalPayload)), clientDisconnect)
++	}
++	if parseErr != nil {
++		if ctx.Err() != nil {
++			return billableResult(true), ctx.Err()
++		}
++		return billableResult(false), s.writeOpenAIVideoPostUploadFailure(c, parseErr)
++	}
++	if !validateOpenAIAPIKeyVideoResponsePayload(finalPayload) {
++		if hit, code, cyberMsg := detectOpenAICyberPolicy(finalPayload); hit {
++			MarkOpsCyberPolicy(c, CyberPolicyMark{
++				Code:           code,
++				Message:        cyberMsg,
++				Body:           truncateString(string(finalPayload), 4096),
++				UpstreamStatus: resp.StatusCode,
++				UpstreamInTok:  turnUsage.InputTokens,
++				UpstreamOutTok: turnUsage.OutputTokens,
++			})
++			setOpsUpstreamError(c, http.StatusBadRequest, cyberMsg, truncateString(string(finalPayload), 2048))
++			if ctx.Err() == nil && c != nil && c.Writer != nil && !c.Writer.Written() {
++				responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
++				c.Writer.Header().Set("Content-Type", "application/json")
++				msg := cyberMsg
++				if msg == "" {
++					msg = "Request blocked by content policy"
++				}
++				MarkResponseCommitted(c)
++				c.JSON(http.StatusBadRequest, gin.H{
++					"error": gin.H{
++						"type":    "invalid_request_error",
++						"code":    code,
++						"message": msg,
++					},
++				})
++			}
++			return billableResult(ctx.Err() != nil), openaivideo.NewPostUploadStatusError(http.StatusBadRequest)
++		}
++		if ctx.Err() != nil {
++			return billableResult(true), ctx.Err()
++		}
++		return billableResult(false), s.writeOpenAIVideoPostUploadFailure(c, openaivideo.NewPostUploadStatusError(http.StatusBadGateway))
++	}
++
++	if ctx.Err() != nil {
++		return billableResult(true), ctx.Err()
++	}
++
++	if workingLease != nil {
++		_ = workingLease.SetInferResponseBytes(0)
++	}
++	if clientModel != "" {
++		fromModel := strings.TrimSpace(gjson.GetBytes(finalPayload, "model").String())
++		if fromModel == "" {
++			fromModel = firstNonEmpty(finalModel, forwardInputModel)
++		}
++		if fromModel != "" && fromModel != clientModel {
++			finalPayload = s.replaceModelInResponseBody(finalPayload, fromModel, clientModel)
++		}
++	}
++	finalPayload = restoreOpenAIResponsesInstructionsEchoInResponse(c, finalPayload)
++	finalPayload = ensureOpenAIResponseObjectCreatedAt(finalPayload)
++	if workingLease != nil {
++		if err := workingLease.SetTurnPayloadBytes(int64(len(finalPayload))); err != nil {
++			return billableResult(false), s.writeOpenAIVideoPostUploadFailure(c, err)
++		}
++	}
++
++	usageValue, hasFinalUsage := extractOpenAIUsageFromJSONBytes(finalPayload)
++	if !hasFinalUsage && hasTurnUsage {
++		usageValue = turnUsage
++	}
++	if c != nil && c.Writer != nil && !c.Writer.Written() {
++		responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
++		c.Writer.Header().Set("Content-Type", "application/json")
++		c.Data(http.StatusOK, "application/json", finalPayload)
++	}
++	return buildForwardResult(usageValue, strings.TrimSpace(extractOpenAIResponseIDFromJSONBytes(finalPayload)), false), nil
++}
+diff --git a/backend/internal/service/codex_video_read_apikey_relay_test.go b/backend/internal/service/codex_video_read_apikey_relay_test.go
+new file mode 100644
+index 000000000..008e900ef
+--- /dev/null
++++ b/backend/internal/service/codex_video_read_apikey_relay_test.go
+@@ -0,0 +1,554 @@
++package service
++
++import (
++	"bytes"
++	"context"
++	"errors"
++	"io"
++	"mime"
++	"mime/multipart"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/Wei-Shaw/sub2api/internal/config"
++	"github.com/Wei-Shaw/sub2api/internal/pkg/openaivideo"
++	"github.com/gin-gonic/gin"
++	"github.com/stretchr/testify/require"
++	"github.com/tidwall/gjson"
++)
++
++func TestOpenAIAPIKeyVideoReadURLHelpers(t *testing.T) {
++	urlCases := []struct {
++		base string
++		want string
++	}{
++		{"https://api.openai.com", "https://api.openai.com/v1/files"},
++		{"https://api.openai.com/v1", "https://api.openai.com/v1/files"},
++		{"https://api.openai.com/v1/", "https://api.openai.com/v1/files"},
++		{"https://relay.example.com/openai/v1", "https://relay.example.com/openai/v1/files"},
++		{"https://relay.example.com/v1/responses", "https://relay.example.com/v1/files"},
++		{"https://relay.example.com/openai/v1/responses", "https://relay.example.com/openai/v1/files"},
++		{"https://relay.example.com/responses", "https://relay.example.com/v1/files"},
++		{"https://relay.example.com/v4", "https://relay.example.com/v4/files"},
++		{"https://relay.example.com/v1?api-version=2026", "https://relay.example.com/v1/files?api-version=2026"},
++	}
++	for _, tc := range urlCases {
++		require.Equal(t, tc.want, buildOpenAIFilesURL(tc.base), "base=%s", tc.base)
++	}
++
++	delURL, err := appendOpenAIFilesIDURL("https://relay.example.com/v1/files?api-version=2026", "file-abc_123")
++	require.NoError(t, err)
++	require.Equal(t, "https://relay.example.com/v1/files/file-abc_123?api-version=2026", delURL)
++
++	require.True(t, isValidUpstreamVideoFileID("file-0123456789abcdef"))
++	require.True(t, isValidUpstreamVideoFileID("file_abc123"))
++	for _, bad := range []string{"", ".", "..", "file/../x", "file/1", `file\1`, "file?a=1", "file#x", "file%2f1", "file 1", "file\r\n1", strings.Repeat("a", 257)} {
++		require.False(t, isValidUpstreamVideoFileID(bad), "expected invalid id: %q", bad)
++	}
++
++	require.Equal(t, "clip.mp4", sanitizeMultipartHeaderFilename(`/tmp/dir/clip.mp4`))
++	require.Equal(t, "clip.mp4", sanitizeMultipartHeaderFilename(`C:\dir\clip.mp4`))
++	require.Equal(t, "demo.mp4", sanitizeMultipartHeaderFilename("de\"mo\r\n.mp4"))
++	require.Equal(t, "video.mp4", sanitizeMultipartHeaderFilename(".."))
++}
++
++func headerValueCaseInsensitive(h http.Header, name string) string {
++	for k, vals := range h {
++		if strings.EqualFold(k, name) && len(vals) > 0 {
++			return vals[0]
++		}
++	}
++	return ""
++}
++
++func TestForwardOpenAIAPIKeyVideoReadRelayEndToEnd(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++
++	videoBytes := testVideoMP4Bytes()
++	const localFileID = "file-aabbccddeeff001122334455"
++	const upstreamFileID = "file-upstream998877665544"
++
++	for _, tc := range []struct {
++		name              string
++		passthrough       bool
++		requestModel      string
++		modelMapping      map[string]any
++		wantUpstreamModel string
++		wantResponseModel string
++		wantCustomHeader  string
++	}{
++		{
++			name:              "standard api key relay maps model, uploads multipart, forwards responses, and cleans up file",
++			passthrough:       false,
++			requestModel:      "public-video-model",
++			modelMapping:      map[string]any{"public-video-model": "gpt-5.4"},
++			wantUpstreamModel: "gpt-5.4",
++			wantResponseModel: "public-video-model",
++			wantCustomHeader:  "relay-v1",
++		},
++		{
++			name:              "passthrough api key relay preserves model and executes upload-forward-delete lifecycle",
++			passthrough:       true,
++			requestModel:      "gpt-5.4",
++			wantUpstreamModel: "gpt-5.4",
++			wantResponseModel: "gpt-5.4",
++			wantCustomHeader:  "relay-v1",
++		},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			upstream := &scriptedVideoUpstream{}
++			upstream.handler = func(req *http.Request, body []byte, _ int) (*http.Response, error) {
++				switch {
++				case req.Method == http.MethodPost && req.URL.String() == "https://relay.example.com/v1/files":
++					require.Equal(t, "Bearer sk-upstream-relay", req.Header.Get("Authorization"))
++					require.Equal(t, tc.wantCustomHeader, headerValueCaseInsensitive(req.Header, "X-Relay-Tag"))
++					require.Greater(t, req.ContentLength, int64(len(videoBytes)))
++
++					mediaType, params, err := mime.ParseMediaType(req.Header.Get("Content-Type"))
++					require.NoError(t, err)
++					require.Equal(t, "multipart/form-data", mediaType)
++					mr := multipart.NewReader(bytes.NewReader(body), params["boundary"])
++					parts := map[string][]byte{}
++					var uploadedFilename string
++					for {
++						part, errPart := mr.NextPart()
++						if errors.Is(errPart, io.EOF) {
++							break
++						}
++						require.NoError(t, errPart)
++						data, errRead := io.ReadAll(part)
++						require.NoError(t, errRead)
++						parts[part.FormName()] = data
++						if part.FormName() == "file" {
++							uploadedFilename = part.FileName()
++						}
++						_ = part.Close()
++					}
++					require.Equal(t, "user_data", string(parts["purpose"]))
++					require.Equal(t, videoBytes, parts["file"])
++					require.Equal(t, "sample-clip.mp4", uploadedFilename)
++
++					return &http.Response{
++						StatusCode: http.StatusOK,
++						Header:     http.Header{"Content-Type": []string{"application/json"}},
++						Body:       io.NopCloser(strings.NewReader(`{"id":"` + upstreamFileID + `","object":"file","purpose":"user_data","status":"processed"}`)),
++					}, nil
++
++				case req.Method == http.MethodPost && req.URL.String() == "https://relay.example.com/v1/responses":
++					require.Equal(t, "Bearer sk-upstream-relay", req.Header.Get("Authorization"))
++					require.Equal(t, tc.wantCustomHeader, headerValueCaseInsensitive(req.Header, "X-Relay-Tag"))
++					require.Equal(t, "application/json", req.Header.Get("Accept"))
++					require.Empty(t, req.Header.Get(responsesLiteHeaderKey))
++					require.Empty(t, req.Header.Get("X-Codex-Turn-State"))
++
++					require.Equal(t, tc.wantUpstreamModel, gjson.GetBytes(body, "model").String())
++					require.Equal(t, "Inspect carefully.", gjson.GetBytes(body, "instructions").String())
++					require.Equal(t, "video_read", gjson.GetBytes(body, "tools.0.type").String())
++					require.Equal(t, "server", gjson.GetBytes(body, "tools.0.execution").String())
++					require.Equal(t, upstreamFileID, gjson.GetBytes(body, "input.0.content.1.file_id").String())
++					require.NotContains(t, string(body), localFileID)
++
++					return &http.Response{
++						StatusCode: http.StatusOK,
++						Header: http.Header{
++							"Content-Type": []string{"application/json"},
++							"X-Request-Id": []string{"req-relay-video-1"},
++						},
++						Body: io.NopCloser(strings.NewReader(`{
++							"id": "resp_relay_video_1",
++							"object": "response",
++							"status": "completed",
++							"model": "` + tc.wantUpstreamModel + `",
++							"instructions": "Inspect carefully.",
++							"service_tier": "default",
++							"output": [
++								{"type":"video_read_call","id":"vrc_1","call_id":"call_1","status":"completed","execution":"server","start_seconds":0,"end_seconds":2,"modalities":["frames"],"frames":{"fps":1}},
++								{"id":"msg_1","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"Relay inspected the video successfully."}]}
++							],
++							"usage": {
++								"input_tokens": 420,
++								"input_tokens_details": {"cached_tokens": 120},
++								"output_tokens": 65,
++								"total_tokens": 485
++							}
++						}`)),
++					}, nil
++
++				case req.Method == http.MethodDelete && req.URL.String() == "https://relay.example.com/v1/files/"+upstreamFileID:
++					require.Equal(t, "Bearer sk-upstream-relay", req.Header.Get("Authorization"))
++					require.Equal(t, tc.wantCustomHeader, headerValueCaseInsensitive(req.Header, "X-Relay-Tag"))
++					return &http.Response{
++						StatusCode: http.StatusOK,
++						Header:     http.Header{"Content-Type": []string{"application/json"}},
++						Body:       io.NopCloser(strings.NewReader(`{"id":"` + upstreamFileID + `","object":"file","deleted":true}`)),
++					}, nil
++
++				default:
++					t.Fatalf("unexpected upstream request: %s %s", req.Method, req.URL.String())
++					return nil, nil
++				}
++			}
++
++			cfg := &config.Config{}
++			cfg.Gateway.CodexVideoReadBridgeEnabled = false // global off; account opt-in drives it
++			svc := &OpenAIGatewayService{
++				cfg:          cfg,
++				httpUpstream: upstream,
++			}
++
++			creds := map[string]any{
++				"api_key":                 "sk-upstream-relay",
++				"base_url":                "https://relay.example.com/v1",
++				"header_override_enabled": true,
++				"header_overrides": map[string]any{
++					"X-Relay-Tag": tc.wantCustomHeader,
++				},
++			}
++			if tc.modelMapping != nil {
++				creds["model_mapping"] = tc.modelMapping
++			}
++			extra := map[string]any{
++				CodexVideoReadBridgeExtraKey: true,
++			}
++			if tc.passthrough {
++				extra["openai_passthrough"] = true
++			}
++			account := &Account{
++				ID:          701,
++				Name:        "relay-apikey",
++				Platform:    PlatformOpenAI,
++				Type:        AccountTypeAPIKey,
++				Status:      StatusActive,
++				Schedulable: true,
++				Concurrency: 4,
++				Credentials: creds,
++				Extra:       extra,
++			}
++
++			reqBody := []byte(`{
++				"model": "` + tc.requestModel + `",
++				"instructions": "Inspect carefully.",
++				"tools": [{"type": "video_read", "execution": "server"}],
++				"input": [{
++					"type": "message",
++					"role": "user",
++					"content": [
++						{"type": "input_text", "text": "What is in the clip?"},
++						{"type": "input_video_reference", "execution": "server", "file_id": "` + localFileID + `"}
++					]
++				}]
++			}`)
++
++			rec := httptest.NewRecorder()
++			c, _ := gin.CreateTestContext(rec)
++			req := httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(reqBody))
++			req.Header.Set("Content-Type", "application/json")
++			req.Header.Set(responsesLiteHeaderKey, "1")
++			req.Header.Set("X-Codex-Turn-State", "stale-turn-state")
++			ctx := openaivideo.WithFileWithName(req.Context(), localFileID, "sample-clip.mp4", videoBytes)
++			ctx = openaivideo.WithClientModel(ctx, tc.requestModel)
++			lease, leaseErr := svc.VideoStore().AcquireWorkingLease()
++			require.NoError(t, leaseErr)
++			defer lease.ReleaseAll()
++			ctx = openaivideo.WithWorkingLease(ctx, lease)
++			req = req.WithContext(ctx)
++			c.Request = req
++
++			result, err := svc.Forward(ctx, c, account, reqBody)
++			require.NoError(t, err)
++			require.NotNil(t, result)
++			require.Equal(t, http.StatusOK, rec.Code)
++			require.Equal(t, "application/json", rec.Header().Get("Content-Type"))
++			require.Equal(t, tc.wantResponseModel, gjson.GetBytes(rec.Body.Bytes(), "model").String())
++			require.Equal(t, "Inspect carefully.", gjson.GetBytes(rec.Body.Bytes(), "instructions").String())
++			require.Greater(t, gjson.GetBytes(rec.Body.Bytes(), "created_at").Int(), int64(0))
++			require.Equal(t, "Relay inspected the video successfully.", gjson.GetBytes(rec.Body.Bytes(), "output.1.content.0.text").String())
++
++			require.Equal(t, "req-relay-video-1", result.RequestID)
++			require.Equal(t, "resp_relay_video_1", result.ResponseID)
++			require.Equal(t, 420, result.Usage.InputTokens)
++			require.Equal(t, 120, result.Usage.CacheReadInputTokens)
++			require.Equal(t, 65, result.Usage.OutputTokens)
++			require.Equal(t, tc.wantUpstreamModel, result.UpstreamModel)
++			require.Equal(t, tc.wantUpstreamModel, result.UpstreamResponseModel)
++			require.False(t, result.Stream)
++
++			calls := upstream.snapshot()
++			require.Len(t, calls, 3, "expected upload -> responses -> delete")
++			require.Equal(t, http.MethodPost, calls[0].method)
++			require.True(t, calls[0].redirectsDisabled)
++			require.Equal(t, http.MethodPost, calls[1].method)
++			require.True(t, calls[1].redirectsDisabled)
++			require.Equal(t, http.MethodDelete, calls[2].method)
++			require.True(t, calls[2].redirectsDisabled)
++			require.Equal(t, int64(0), svc.VideoStore().WorkingUsed())
++		})
++	}
++}
++
++func TestForwardOpenAIAPIKeyVideoReadPreUploadAndPostUploadBoundaries(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++
++	videoBytes := testVideoMP4Bytes()
++	const localFileID = "file-11223344556677889900aabb"
++	const upstreamFileID = "file-up-boundary-01"
++
++	newBody := func(model string) []byte {
++		return []byte(`{
++			"model": "` + model + `",
++			"tools": [{"type": "video_read", "execution": "server"}],
++			"input": [{
++				"type": "message",
++				"role": "user",
++				"content": [
++					{"type": "input_text", "text": "Inspect"},
++					{"type": "input_video_reference", "execution": "server", "file_id": "` + localFileID + `"}
++				]
++			}]
++		}`)
++	}
++
++	newAccount := func() *Account {
++		return &Account{
++			ID:          710,
++			Name:        "relay-boundary",
++			Platform:    PlatformOpenAI,
++			Type:        AccountTypeAPIKey,
++			Status:      StatusActive,
++			Schedulable: true,
++			Concurrency: 4,
++			Credentials: map[string]any{
++				"api_key":  "sk-relay",
++				"base_url": "https://relay.example.com",
++			},
++			Extra: map[string]any{CodexVideoReadBridgeExtraKey: true},
++		}
++	}
++
++	t.Run("spark model rejected before upload", func(t *testing.T) {
++		upstream := &scriptedVideoUpstream{
++			handler: func(req *http.Request, _ []byte, _ int) (*http.Response, error) {
++				t.Fatalf("unexpected upstream call: %s %s", req.Method, req.URL.String())
++				return nil, nil
++			},
++		}
++		svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream}
++		rec := httptest.NewRecorder()
++		c, _ := gin.CreateTestContext(rec)
++		body := newBody("gpt-5.3-codex-spark")
++		req := httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(body))
++		ctx := openaivideo.WithFile(req.Context(), localFileID, videoBytes)
++		c.Request = req.WithContext(ctx)
++
++		_, err := svc.Forward(ctx, c, newAccount(), body)
++		require.Error(t, err)
++		require.Equal(t, http.StatusBadRequest, rec.Code)
++		require.Contains(t, rec.Body.String(), "does not support video_read")
++		require.Empty(t, upstream.snapshot())
++	})
++
++	t.Run("files endpoint 404 returns account-neutral compatibility failover", func(t *testing.T) {
++		upstream := &scriptedVideoUpstream{
++			handler: func(req *http.Request, _ []byte, _ int) (*http.Response, error) {
++				require.Equal(t, http.MethodPost, req.Method)
++				require.Equal(t, "https://relay.example.com/v1/files", req.URL.String())
++				return &http.Response{
++					StatusCode: http.StatusNotFound,
++					Header:     http.Header{"Content-Type": []string{"application/json"}},
++					Body:       io.NopCloser(strings.NewReader(`{"error":{"type":"not_found_error","message":"Files API is not enabled"}}`)),
++				}, nil
++			},
++		}
++		svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream}
++		rec := httptest.NewRecorder()
++		c, _ := gin.CreateTestContext(rec)
++		body := newBody("gpt-5.4")
++		req := httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(body))
++		ctx := openaivideo.WithFile(req.Context(), localFileID, videoBytes)
++		c.Request = req.WithContext(ctx)
++
++		_, err := svc.Forward(ctx, c, newAccount(), body)
++		var failoverErr *UpstreamFailoverError
++		require.ErrorAs(t, err, &failoverErr)
++		require.Equal(t, http.StatusNotFound, failoverErr.StatusCode)
++		require.True(t, failoverErr.ShouldRetryNextAccount())
++		require.False(t, failoverErr.ShouldReportAccountScheduleFailure())
++		require.False(t, c.Writer.Written(), "failover must leave response uncommitted for next account")
++	})
++
++	t.Run("files endpoint 413 returns local non-failover error", func(t *testing.T) {
++		upstream := &scriptedVideoUpstream{
++			handler: func(_ *http.Request, _ []byte, _ int) (*http.Response, error) {
++				return &http.Response{
++					StatusCode: http.StatusRequestEntityTooLarge,
++					Header:     http.Header{"Content-Type": []string{"application/json"}},
++					Body:       io.NopCloser(strings.NewReader(`{"error":{"code":"file_too_large","message":"too large"}}`)),
++				}, nil
++			},
++		}
++		svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream}
++		rec := httptest.NewRecorder()
++		c, _ := gin.CreateTestContext(rec)
++		body := newBody("gpt-5.4")
++		req := httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(body))
++		ctx := openaivideo.WithFile(req.Context(), localFileID, videoBytes)
++		c.Request = req.WithContext(ctx)
++
++		_, err := svc.Forward(ctx, c, newAccount(), body)
++		var failoverErr *UpstreamFailoverError
++		require.False(t, errors.As(err, &failoverErr))
++		require.True(t, openaivideo.IsAccountNeutralError(err))
++		require.Equal(t, http.StatusRequestEntityTooLarge, rec.Code)
++	})
++
++	t.Run("post-upload 429 on responses stops without failover and cleans up upstream file", func(t *testing.T) {
++		var deleted atomic.Bool
++		upstream := &scriptedVideoUpstream{
++			handler: func(req *http.Request, _ []byte, _ int) (*http.Response, error) {
++				switch {
++				case req.Method == http.MethodPost && strings.HasSuffix(req.URL.Path, "/v1/files"):
++					return &http.Response{
++						StatusCode: http.StatusOK,
++						Header:     http.Header{"Content-Type": []string{"application/json"}},
++						Body:       io.NopCloser(strings.NewReader(`{"id":"` + upstreamFileID + `"}`)),
++					}, nil
++				case req.Method == http.MethodPost && strings.HasSuffix(req.URL.Path, "/v1/responses"):
++					return &http.Response{
++						StatusCode: http.StatusTooManyRequests,
++						Header:     http.Header{"Content-Type": []string{"application/json"}},
++						Body:       io.NopCloser(strings.NewReader(`{"error":{"message":"rate limited upstream"}}`)),
++					}, nil
++				case req.Method == http.MethodDelete && strings.HasSuffix(req.URL.Path, "/v1/files/"+upstreamFileID):
++					deleted.Store(true)
++					return &http.Response{
++						StatusCode: http.StatusOK,
++						Header:     http.Header{"Content-Type": []string{"application/json"}},
++						Body:       io.NopCloser(strings.NewReader(`{"deleted":true}`)),
++					}, nil
++				default:
++					t.Fatalf("unexpected request: %s %s", req.Method, req.URL.String())
++					return nil, nil
++				}
++			},
++		}
++		svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream}
++		rec := httptest.NewRecorder()
++		c, _ := gin.CreateTestContext(rec)
++		body := newBody("gpt-5.4")
++		req := httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(body))
++		ctx := openaivideo.WithFile(req.Context(), localFileID, videoBytes)
++		c.Request = req.WithContext(ctx)
++
++		_, err := svc.Forward(ctx, c, newAccount(), body)
++		var failoverErr *UpstreamFailoverError
++		require.False(t, errors.As(err, &failoverErr), "post-upload failure must not fail over")
++		require.Equal(t, http.StatusTooManyRequests, rec.Code)
++		require.True(t, deleted.Load(), "upstream file must be cleaned up on post-upload error")
++	})
++
++	t.Run("post-upload 403 content_policy_violation returns account-neutral ModerationError and cleans up", func(t *testing.T) {
++		var deleted atomic.Bool
++		upstream := &scriptedVideoUpstream{
++			handler: func(req *http.Request, _ []byte, _ int) (*http.Response, error) {
++				switch {
++				case req.Method == http.MethodPost && strings.HasSuffix(req.URL.Path, "/v1/files"):
++					return &http.Response{
++						StatusCode: http.StatusOK,
++						Header:     http.Header{"Content-Type": []string{"application/json"}},
++						Body:       io.NopCloser(strings.NewReader(`{"id":"` + upstreamFileID + `"}`)),
++					}, nil
++				case req.Method == http.MethodPost && strings.HasSuffix(req.URL.Path, "/v1/responses"):
++					return &http.Response{
++						StatusCode: http.StatusForbidden,
++						Header:     http.Header{"Content-Type": []string{"application/json"}},
++						Body:       io.NopCloser(strings.NewReader(`{"error":{"type":"content_policy_violation","message":"blocked frame"}}`)),
++					}, nil
++				case req.Method == http.MethodDelete && strings.HasSuffix(req.URL.Path, "/v1/files/"+upstreamFileID):
++					deleted.Store(true)
++					return &http.Response{
++						StatusCode: http.StatusOK,
++						Header:     http.Header{"Content-Type": []string{"application/json"}},
++						Body:       io.NopCloser(strings.NewReader(`{"deleted":true}`)),
++					}, nil
++				default:
++					t.Fatalf("unexpected request: %s %s", req.Method, req.URL.String())
++					return nil, nil
++				}
++			},
++		}
++		svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream}
++		rec := httptest.NewRecorder()
++		c, _ := gin.CreateTestContext(rec)
++		body := newBody("gpt-5.4")
++		req := httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(body))
++		ctx := openaivideo.WithFile(req.Context(), localFileID, videoBytes)
++		c.Request = req.WithContext(ctx)
++
++		_, err := svc.Forward(ctx, c, newAccount(), body)
++		require.True(t, openaivideo.IsAccountNeutralError(err))
++		require.Equal(t, http.StatusForbidden, rec.Code)
++		require.Equal(t, "content_policy_violation", gjson.GetBytes(rec.Body.Bytes(), "error.type").String())
++		require.True(t, deleted.Load())
++	})
++
++	t.Run("client disconnect mid-responses still drains usage and deletes upstream file", func(t *testing.T) {
++		var deleted atomic.Bool
++		reqCtx, cancelReq := context.WithCancel(context.Background())
++		upstream := &scriptedVideoUpstream{
++			handler: func(req *http.Request, _ []byte, _ int) (*http.Response, error) {
++				switch {
++				case req.Method == http.MethodPost && strings.HasSuffix(req.URL.Path, "/v1/files"):
++					return &http.Response{
++						StatusCode: http.StatusOK,
++						Header:     http.Header{"Content-Type": []string{"application/json"}},
++						Body:       io.NopCloser(strings.NewReader(`{"id":"` + upstreamFileID + `"}`)),
++					}, nil
++				case req.Method == http.MethodPost && strings.HasSuffix(req.URL.Path, "/v1/responses"):
++					// Simulate client disconnecting while upstream completes its call.
++					cancelReq()
++					time.Sleep(15 * time.Millisecond)
++					require.NoError(t, req.Context().Err(), "detached drain context must survive client cancel")
++					return &http.Response{
++						StatusCode: http.StatusOK,
++						Header:     http.Header{"Content-Type": []string{"application/json"}},
++						Body: io.NopCloser(strings.NewReader(`{
++							"id":"resp_drain_1","object":"response","status":"completed","model":"gpt-5.4",
++							"output":[{"id":"msg_1","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"done"}]}],
++							"usage":{"input_tokens":310,"output_tokens":40,"total_tokens":350}
++						}`)),
++					}, nil
++				case req.Method == http.MethodDelete && strings.HasSuffix(req.URL.Path, "/v1/files/"+upstreamFileID):
++					require.NoError(t, req.Context().Err(), "cleanup delete must use WithoutCancel context")
++					deleted.Store(true)
++					return &http.Response{
++						StatusCode: http.StatusOK,
++						Header:     http.Header{"Content-Type": []string{"application/json"}},
++						Body:       io.NopCloser(strings.NewReader(`{"deleted":true}`)),
++					}, nil
++				default:
++					t.Fatalf("unexpected request: %s %s", req.Method, req.URL.String())
++					return nil, nil
++				}
++			},
++		}
++		svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream}
++		rec := httptest.NewRecorder()
++		c, _ := gin.CreateTestContext(rec)
++		body := newBody("gpt-5.4")
++		req := httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(body)).WithContext(reqCtx)
++		ctx := openaivideo.WithFile(req.Context(), localFileID, videoBytes)
++		c.Request = req.WithContext(ctx)
++
++		res, err := svc.Forward(ctx, c, newAccount(), body)
++		require.ErrorIs(t, err, context.Canceled)
++		require.NotNil(t, res, "completed upstream usage must still be returned for billing on disconnect")
++		require.True(t, res.ClientDisconnect)
++		require.Equal(t, 310, res.Usage.InputTokens)
++		require.Equal(t, 40, res.Usage.OutputTokens)
++		require.True(t, deleted.Load(), "upstream staged file must still be deleted after disconnect")
++	})
++}
+diff --git a/backend/internal/service/codex_video_read_bridge.go b/backend/internal/service/codex_video_read_bridge.go
+index 8254f808e..06b49b426 100644
+--- a/backend/internal/service/codex_video_read_bridge.go
++++ b/backend/internal/service/codex_video_read_bridge.go
+@@ -27,7 +27,8 @@ import (
+ 
+ const (
+ 	// CodexVideoReadBridgeExtraKey is the canonical account.extra key for
+-	// per-account OpenAI OAuth server-side video_read bridge overrides.
++	// per-account OpenAI server-side video_read bridge overrides (direct OAuth
++	// tri-state override and explicit opt-in for OAuth-backed API key relays).
+ 	CodexVideoReadBridgeExtraKey = "codex_video_read_bridge"
+ 	// CodexVideoReadBridgeLegacyExtraKey is the legacy alias for
+ 	// CodexVideoReadBridgeExtraKey.
+@@ -254,8 +255,11 @@ func (s *OpenAIGatewayService) isCodexVideoReadBridgeEnabledForGroupID(ctx conte
+ }
+ 
+ // IsCodexVideoReadBridgeEnabled evaluates account -> channel -> global precedence
+-// for OpenAI OAuth server-side video_read bridging. When account is nil, only
+-// channel and global settings are consulted.
++// for OpenAI server-side video_read bridging. Direct OAuth accounts inherit
++// channel/global policy when unset; API key accounts require an explicit
++// per-account opt-in (codex_video_read_bridge=true) and never inherit channel or
++// global enablement. When account is nil, only channel and global settings are
++// consulted.
+ func (s *OpenAIGatewayService) IsCodexVideoReadBridgeEnabled(ctx context.Context, account *Account, apiKey *APIKey) bool {
+ 	if account != nil {
+ 		if account.Platform != PlatformOpenAI {
+@@ -264,6 +268,9 @@ func (s *OpenAIGatewayService) IsCodexVideoReadBridgeEnabled(ctx context.Context
+ 		if override := account.CodexVideoReadBridgeOverride(); override != nil {
+ 			return *override
+ 		}
++		if account.Type == AccountTypeAPIKey {
++			return false
++		}
+ 	}
+ 	var groupID *int64
+ 	if apiKey != nil {
+@@ -396,6 +403,9 @@ func openAIVideoReadAccountBridgeVetoReason(
+ 		}
+ 		return ""
+ 	}
++	if account.Type == AccountTypeAPIKey {
++		return "video_read_bridge_disabled"
++	}
+ 	if svc == nil {
+ 		return ""
+ 	}
+@@ -431,7 +441,8 @@ func isOpenAIVideoReadModelUnsupportedForAccount(
+ 
+ // OpenAIVideoReadLacksCompatibleCredential reports whether the caller's group
+ // has persistently configured OpenAI accounts, none of which is an enabled
+-// direct (non-plugin) OAuth credential capable of executing video_read.
++// direct (non-plugin) OAuth or opted-in API key credential capable of executing
++// video_read.
+ func (s *OpenAIGatewayService) OpenAIVideoReadLacksCompatibleCredential(ctx context.Context, apiKey *APIKey) bool {
+ 	if s == nil || apiKey == nil {
+ 		return false
+@@ -537,6 +548,9 @@ func (s *OpenAIGatewayService) forwardOpenAICodexVideoRead(
+ 	if s.httpUpstream == nil {
+ 		return nil, s.writeOpenAIVideoLocalError(c, http.StatusBadGateway, "upstream_error", "Video upstream client is not configured", errors.New("httpUpstream is nil"))
+ 	}
++	if account.Type == AccountTypeAPIKey {
++		return s.forwardOpenAIAPIKeyVideoRead(ctx, c, account, body, startTime)
++	}
+ 
+ 	if _, err := s.prepareCodexAccountIdentitySource(ctx, c, account); err != nil {
+ 		return nil, err
+diff --git a/backend/internal/service/codex_video_read_bridge_test.go b/backend/internal/service/codex_video_read_bridge_test.go
+index 19dd666ac..395bcc140 100644
+--- a/backend/internal/service/codex_video_read_bridge_test.go
++++ b/backend/internal/service/codex_video_read_bridge_test.go
+@@ -223,9 +223,77 @@ func TestSupportsOpenAIEndpointCapabilityCodexVideoRead(t *testing.T) {
+ 			want: false,
+ 		},
+ 		{
+-			name: "apikey account is unsupported",
++			name: "apikey account without explicit opt-in is unsupported",
+ 			mutate: func(a *Account) *Account {
+ 				a.Type = AccountTypeAPIKey
++				a.Credentials = map[string]any{"api_key": "sk-test"}
++				return a
++			},
++			want: false,
++		},
++		{
++			name: "apikey account with explicit opt-in is supported",
++			mutate: func(a *Account) *Account {
++				a.Type = AccountTypeAPIKey
++				a.Credentials = map[string]any{"api_key": "sk-test", "base_url": "https://relay.example.com"}
++				a.Extra = map[string]any{"codex_video_read_bridge": true}
++				return a
++			},
++			want: true,
++		},
++		{
++			name: "apikey account with explicit opt-in and passthrough is supported",
++			mutate: func(a *Account) *Account {
++				a.Type = AccountTypeAPIKey
++				a.Credentials = map[string]any{"api_key": "sk-test", "base_url": "https://relay.example.com"}
++				a.Extra = map[string]any{"codex_video_read_bridge": true, "openai_passthrough": true}
++				return a
++			},
++			want: true,
++		},
++		{
++			name: "apikey account with explicit false is unsupported",
++			mutate: func(a *Account) *Account {
++				a.Type = AccountTypeAPIKey
++				a.Credentials = map[string]any{"api_key": "sk-test"}
++				a.Extra = map[string]any{"codex_video_read_bridge": false}
++				return a
++			},
++			want: false,
++		},
++		{
++			name: "apikey account with opt-in but responses disabled is unsupported",
++			mutate: func(a *Account) *Account {
++				a.Type = AccountTypeAPIKey
++				a.Credentials = map[string]any{"api_key": "sk-test"}
++				a.Extra = map[string]any{
++					"codex_video_read_bridge": true,
++					"openai_responses_mode":   "force_chat_completions",
++				}
++				return a
++			},
++			want: false,
++		},
++		{
++			name: "apikey account with opt-in but embeddings-only capabilities is unsupported",
++			mutate: func(a *Account) *Account {
++				a.Type = AccountTypeAPIKey
++				a.Credentials = map[string]any{
++					"api_key":             "sk-test",
++					"openai_capabilities": []string{"embeddings"},
++				}
++				a.Extra = map[string]any{"codex_video_read_bridge": true}
++				return a
++			},
++			want: false,
++		},
++		{
++			name: "non-openai apikey account with opt-in is unsupported",
++			mutate: func(a *Account) *Account {
++				a.Platform = PlatformAnthropic
++				a.Type = AccountTypeAPIKey
++				a.Credentials = map[string]any{"api_key": "sk-ant"}
++				a.Extra = map[string]any{"codex_video_read_bridge": true}
+ 				return a
+ 			},
+ 			want: false,
+@@ -400,19 +468,44 @@ func TestCodexVideoReadBridgeFeatureGatePrecedence(t *testing.T) {
+ 		require.False(t, svcGlobalOn.IsCodexVideoReadBridgeEnabled(ctx, &optOutAcc, openAIKey))
+ 	})
+ 
+-	t.Run("apikey account opt-in does not enable staging", func(t *testing.T) {
+-		apiKeyAcc := Account{
++	t.Run("apikey account requires explicit opt-in and never inherits channel or global", func(t *testing.T) {
++		apiKeyDefault := Account{
++			ID:          201,
++			Platform:    PlatformOpenAI,
++			Type:        AccountTypeAPIKey,
++			Status:      StatusActive,
++			Schedulable: true,
++			GroupIDs:    []int64{groupID},
++			Credentials: map[string]any{"api_key": "sk-default"},
++		}
++		svcGlobalOn := makeService(true, boolPtr(true), []Account{apiKeyDefault})
++		require.False(t, svcGlobalOn.IsCodexVideoReadBridgeEnabled(ctx, &apiKeyDefault, openAIKey))
++		require.Equal(t, "video_read_bridge_disabled", openAIVideoReadAccountBridgeVetoReason(ctx, svcGlobalOn, &groupID, &apiKeyDefault))
++
++		apiKeyOptIn := Account{
+ 			ID:          202,
+ 			Platform:    PlatformOpenAI,
+ 			Type:        AccountTypeAPIKey,
+ 			Status:      StatusActive,
+ 			Schedulable: true,
+ 			GroupIDs:    []int64{groupID},
+-			Credentials: map[string]any{"api_key": "sk-test"},
++			Credentials: map[string]any{"api_key": "sk-optin"},
+ 			Extra:       map[string]any{"codex_video_read_bridge": true},
+ 		}
+-		svc := makeService(false, nil, []Account{apiKeyAcc})
+-		require.False(t, svc.IsCodexVideoReadBridgeEnabledForAPIKey(ctx, openAIKey))
++		svcGlobalOff := makeService(false, boolPtr(false), []Account{apiKeyOptIn})
++		require.True(t, svcGlobalOff.IsCodexVideoReadBridgeEnabled(ctx, &apiKeyOptIn, openAIKey))
++		require.Empty(t, openAIVideoReadAccountBridgeVetoReason(ctx, svcGlobalOff, &groupID, &apiKeyOptIn))
++		require.True(t, svcGlobalOff.IsCodexVideoReadBridgeEnabledForAPIKey(ctx, openAIKey))
++		require.False(t, svcGlobalOff.IsCodexVideoReadBridgeEnabledForAPIKey(ctx, anthropicKey))
++
++		// An API key account whose Responses API is disabled must not enable group staging.
++		apiKeyChatOnly := apiKeyOptIn
++		apiKeyChatOnly.Extra = map[string]any{
++			"codex_video_read_bridge": true,
++			"openai_responses_mode":   "force_chat_completions",
++		}
++		svcChatOnly := makeService(false, nil, []Account{apiKeyChatOnly})
++		require.False(t, svcChatOnly.IsCodexVideoReadBridgeEnabledForAPIKey(ctx, openAIKey))
+ 	})
+ }
+ 
+diff --git a/backend/internal/service/openai_endpoint_url.go b/backend/internal/service/openai_endpoint_url.go
+index 5b0bf68b4..2cc4792b4 100644
+--- a/backend/internal/service/openai_endpoint_url.go
++++ b/backend/internal/service/openai_endpoint_url.go
+@@ -31,6 +31,30 @@ func buildOpenAIResponsesInputTokensURL(base string) string {
+ 	return buildOpenAIEndpointURL(base, "/v1/responses/input_tokens")
+ }
+ 
++func buildOpenAIFilesURL(base string) string {
++	normalized := strings.TrimSpace(base)
++	if parsed, err := url.Parse(normalized); err == nil {
++		path := strings.TrimRight(parsed.Path, "/")
++		if strings.HasSuffix(path, "/responses") {
++			parsed.Path = strings.TrimSuffix(path, "/responses")
++			parsed.RawPath = ""
++			normalized = parsed.String()
++		}
++	}
++	return buildOpenAIEndpointURL(normalized, "/v1/files")
++}
++
++func appendOpenAIFilesIDURL(filesURL, fileID string) (string, error) {
++	parsed, err := url.Parse(strings.TrimSpace(filesURL))
++	if err != nil {
++		return "", err
++	}
++	parsed.Path = strings.TrimRight(parsed.Path, "/") + "/" + url.PathEscape(strings.TrimSpace(fileID))
++	parsed.RawPath = ""
++	parsed.Fragment = ""
++	return parsed.String(), nil
++}
++
+ func openAIBaseURLHasVersionSuffix(raw string) bool {
+ 	trimmed := strings.TrimSpace(raw)
+ 	if trimmed == "" {
+diff --git a/deploy/config.example.yaml b/deploy/config.example.yaml
+index f7b15feda..aeee4e6b7 100644
+--- a/deploy/config.example.yaml
++++ b/deploy/config.example.yaml
+@@ -332,8 +332,12 @@ gateway:
+   # 仍会在分组允许图片生成的情况下正常转发。
+   codex_image_generation_bridge_enabled: false
+   # Enable opt-in temporary MP4 staging (/v1/files) and server-side video_read bridging
+-  # for non-streaming /v1/responses requests backed by direct OpenAI OAuth credentials.
+-  # 是否为直连 OpenAI OAuth 账号开启可选的内存 MP4 暂存（/v1/files）与非流式 /v1/responses 服务端 video_read 桥接。
++  # for non-streaming /v1/responses requests backed by direct OpenAI OAuth credentials
++  # (OpenAI API key accounts backed by OAuth/video_read relays can opt in per account via
++  # extra.codex_video_read_bridge=true and never inherit global/channel enablement).
++  # 是否为直连 OpenAI OAuth 账号开启可选的内存 MP4 暂存（/v1/files）与非流式 /v1/responses 服务端 video_read 桥接
++  # （上游为 OAuth/video_read 网关的 OpenAI API Key 账号可在账号级显式开启 extra.codex_video_read_bridge=true，
++  # 不会随全局或渠道开关隐式开启）。
+   #
+   # Default false keeps /v1/files disabled and passes /v1/responses requests untouched.
+   # Can also be overridden per channel (features_config.codex_video_read_bridge) or per
+diff --git a/frontend/src/components/account/BulkEditAccountModal.vue b/frontend/src/components/account/BulkEditAccountModal.vue
+index 25474684b..3a45be6e4 100644
+--- a/frontend/src/components/account/BulkEditAccountModal.vue
++++ b/frontend/src/components/account/BulkEditAccountModal.vue
+@@ -1113,8 +1113,8 @@
+         </div>
+       </div>
+ 
+-      <!-- Codex 视频读取桥接（仅 OpenAI OAuth） -->
+-      <div v-if="allOpenAIOAuthOnly" class="border-t border-gray-200 pt-4 dark:border-dark-600">
++      <!-- Codex 视频读取桥接（OpenAI OAuth / API Key） -->
++      <div v-if="allOpenAIVideoReadCapable" class="border-t border-gray-200 pt-4 dark:border-dark-600">
+         <div class="mb-3 flex items-center justify-between">
+           <label
+             id="bulk-edit-codex-video-read-bridge-label"
+@@ -1132,7 +1132,11 @@
+         </div>
+         <div :class="!enableCodexVideoReadBridge && 'pointer-events-none opacity-50'">
+           <p class="mb-2 text-xs text-gray-500 dark:text-gray-400">
+-            {{ t('admin.accounts.openai.codexVideoReadBridgeDesc') }}
++            {{
++              allOpenAIAPIKey
++                ? t('admin.accounts.openai.codexVideoReadBridgeApiKeyDesc')
++                : t('admin.accounts.openai.codexVideoReadBridgeDesc')
++            }}
+           </p>
+           <Select
+             v-model="codexVideoReadBridgeMode"
+@@ -1769,6 +1773,15 @@ const allOpenAIAPIKey = computed(() => {
+   )
+ })
+ 
++const allOpenAIVideoReadCapable = computed(() => {
++  return (
++    targetSelectedPlatforms.value.length === 1 &&
++    targetSelectedPlatforms.value[0] === 'openai' &&
++    targetSelectedTypes.value.length > 0 &&
++    targetSelectedTypes.value.every(t => t === 'oauth' || t === 'apikey')
++  )
++})
++
+ // 上游倍率自动探测已放宽到全部 API-key 平台：只要求所选类型全为 apikey，
+ // 平台不限（sub2api 上游即可应答 /v1/sub2api/billing）。
+ const allBillingProbeCapable = computed(() => {
+@@ -1899,11 +1912,28 @@ const codexCLIOnlyAppServerEnabled = ref(false)
+ type CodexVideoReadBridgeMode = 'inherit' | 'enabled' | 'disabled'
+ const enableCodexVideoReadBridge = ref(false)
+ const codexVideoReadBridgeMode = ref<CodexVideoReadBridgeMode>('inherit')
+-const codexVideoReadBridgeModeOptions = computed(() => [
+-  { value: 'inherit' as CodexVideoReadBridgeMode, label: t('admin.accounts.openai.codexVideoReadBridgeInherit') },
+-  { value: 'enabled' as CodexVideoReadBridgeMode, label: t('admin.accounts.openai.codexVideoReadBridgeEnabled') },
+-  { value: 'disabled' as CodexVideoReadBridgeMode, label: t('admin.accounts.openai.codexVideoReadBridgeDisabled') },
+-])
++const codexVideoReadBridgeModeOptions = computed(() => {
++  if (allOpenAIAPIKey.value) {
++    return [
++      { value: 'disabled' as CodexVideoReadBridgeMode, label: t('admin.accounts.openai.codexVideoReadBridgeDisabled') },
++      { value: 'enabled' as CodexVideoReadBridgeMode, label: t('admin.accounts.openai.codexVideoReadBridgeEnabled') },
++    ]
++  }
++  return [
++    { value: 'inherit' as CodexVideoReadBridgeMode, label: t('admin.accounts.openai.codexVideoReadBridgeInherit') },
++    { value: 'enabled' as CodexVideoReadBridgeMode, label: t('admin.accounts.openai.codexVideoReadBridgeEnabled') },
++    { value: 'disabled' as CodexVideoReadBridgeMode, label: t('admin.accounts.openai.codexVideoReadBridgeDisabled') },
++  ]
++})
++watch(
++  allOpenAIAPIKey,
++  (isAPIKeyOnly) => {
++    if (isAPIKeyOnly && codexVideoReadBridgeMode.value === 'inherit') {
++      codexVideoReadBridgeMode.value = 'disabled'
++    }
++  },
++  { immediate: true }
++)
+ type CodexFingerprintMode = 'off' | 'device' | 'session' | 'full'
+ const enableCodexFingerprintMode = ref(false)
+ const codexFingerprintMode = ref<CodexFingerprintMode>('off')
+@@ -2318,11 +2348,13 @@ const buildUpdatePayload = (): Record<string, unknown> | null => {
+     extra.codex_cli_only_allow_app_server = codexCLIOnlyAppServerEnabled.value
+   }
+ 
+-  if (enableCodexVideoReadBridge.value && allOpenAIOAuthOnly.value) {
++  if (enableCodexVideoReadBridge.value && allOpenAIVideoReadCapable.value) {
+     const extra = ensureExtra()
+-    // 批量更新走 JSONB 合并：inherit 时显式写 null 清除账号级覆盖并回退到渠道/全局策略。
++    // 批量更新走 JSONB 合并：inherit（或 API Key 关闭）时显式写 null 清除账号级覆盖。
+     extra.codex_video_read_bridge_enabled = null
+-    if (codexVideoReadBridgeMode.value === 'enabled') {
++    if (allOpenAIAPIKey.value) {
++      extra.codex_video_read_bridge = codexVideoReadBridgeMode.value === 'enabled' ? true : null
++    } else if (codexVideoReadBridgeMode.value === 'enabled') {
+       extra.codex_video_read_bridge = true
+     } else if (codexVideoReadBridgeMode.value === 'disabled') {
+       extra.codex_video_read_bridge = false
+@@ -2468,7 +2500,7 @@ const handleSubmit = async () => {
+     enableUpstreamBillingAutoProbe.value ||
+     enableCodexCLIOnly.value ||
+     enableCodexCLIOnlyAppServer.value ||
+-    (enableCodexVideoReadBridge.value && allOpenAIOAuthOnly.value) ||
++    (enableCodexVideoReadBridge.value && allOpenAIVideoReadCapable.value) ||
+     enableCodexFingerprintMode.value ||
+     enableOpenAICompactMode.value ||
+     enableOpenAICompactModelMapping.value ||
+@@ -2626,7 +2658,7 @@ watch(
+       enableCodexCLIOnly.value = false
+       enableCodexCLIOnlyAppServer.value = false
+       enableCodexVideoReadBridge.value = false
+-      codexVideoReadBridgeMode.value = 'inherit'
++      codexVideoReadBridgeMode.value = allOpenAIAPIKey.value ? 'disabled' : 'inherit'
+       enableCodexFingerprintMode.value = false
+       codexFingerprintMode.value = 'off'
+       enableOpenAICompactMode.value = false
+diff --git a/frontend/src/components/account/CreateAccountModal.vue b/frontend/src/components/account/CreateAccountModal.vue
+index 32043b222..323d1edae 100644
+--- a/frontend/src/components/account/CreateAccountModal.vue
++++ b/frontend/src/components/account/CreateAccountModal.vue
+@@ -3769,16 +3769,20 @@
+         </div>
+       </div>
+ 
+-      <!-- Codex 视频读取桥接（仅 OpenAI OAuth） -->
++      <!-- Codex 视频读取桥接（OpenAI OAuth 三态 / API Key 显式开关） -->
+       <div
+-        v-if="form.platform === 'openai' && form.type === 'oauth'"
++        v-if="form.platform === 'openai' && (form.type === 'oauth' || form.type === 'apikey')"
+         class="border-t border-gray-200 pt-4 dark:border-dark-600"
+       >
+         <div class="flex items-center justify-between gap-4">
+           <div class="min-w-0">
+             <label class="input-label mb-0">{{ t('admin.accounts.openai.codexVideoReadBridge') }}</label>
+             <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
+-              {{ t('admin.accounts.openai.codexVideoReadBridgeDesc') }}
++              {{
++                form.type === 'apikey'
++                  ? t('admin.accounts.openai.codexVideoReadBridgeApiKeyDesc')
++                  : t('admin.accounts.openai.codexVideoReadBridgeDesc')
++              }}
+             </p>
+           </div>
+           <div class="w-52 flex-shrink-0">
+@@ -5072,11 +5076,19 @@ const codexCLIOnlyAppServerEnabled = ref(false)
+ const codexRequestCompressionEnabled = ref(false)
+ type CodexVideoReadBridgeMode = 'inherit' | 'enabled' | 'disabled'
+ const codexVideoReadBridgeMode = ref<CodexVideoReadBridgeMode>('inherit')
+-const codexVideoReadBridgeModeOptions = computed(() => [
+-  { value: 'inherit' as CodexVideoReadBridgeMode, label: t('admin.accounts.openai.codexVideoReadBridgeInherit') },
+-  { value: 'enabled' as CodexVideoReadBridgeMode, label: t('admin.accounts.openai.codexVideoReadBridgeEnabled') },
+-  { value: 'disabled' as CodexVideoReadBridgeMode, label: t('admin.accounts.openai.codexVideoReadBridgeDisabled') },
+-])
++const codexVideoReadBridgeModeOptions = computed(() => {
++  if (form.type === 'apikey') {
++    return [
++      { value: 'disabled' as CodexVideoReadBridgeMode, label: t('admin.accounts.openai.codexVideoReadBridgeDisabled') },
++      { value: 'enabled' as CodexVideoReadBridgeMode, label: t('admin.accounts.openai.codexVideoReadBridgeEnabled') },
++    ]
++  }
++  return [
++    { value: 'inherit' as CodexVideoReadBridgeMode, label: t('admin.accounts.openai.codexVideoReadBridgeInherit') },
++    { value: 'enabled' as CodexVideoReadBridgeMode, label: t('admin.accounts.openai.codexVideoReadBridgeEnabled') },
++    { value: 'disabled' as CodexVideoReadBridgeMode, label: t('admin.accounts.openai.codexVideoReadBridgeDisabled') },
++  ]
++})
+ type CodexFingerprintMode = 'off' | 'device' | 'session' | 'full'
+ const codexFingerprintMode = ref<CodexFingerprintMode>('off')
+ const codexFingerprintModeOptions = computed(() => [
+@@ -5620,6 +5632,8 @@ watch(
+       codexCLIOnlyEnabled.value = false
+       codexCLIOnlyAppServerEnabled.value = false
+       codexRequestCompressionEnabled.value = false
++      codexVideoReadBridgeMode.value = category === 'apikey' ? 'disabled' : 'inherit'
++    } else if (platform === 'openai' && category === 'oauth-based') {
+       codexVideoReadBridgeMode.value = 'inherit'
+     }
+     if (platform !== 'openai' || category !== 'apikey') {
+@@ -6184,10 +6198,20 @@ const buildOpenAIExtra = (base?: Record<string, unknown>): Record<string, unknow
+     delete extra.codex_request_compression
+   }
+   delete extra.codex_video_read_bridge_enabled
+-  if (form.type === 'oauth' && codexVideoReadBridgeMode.value === 'enabled') {
+-    extra.codex_video_read_bridge = true
+-  } else if (form.type === 'oauth' && codexVideoReadBridgeMode.value === 'disabled') {
+-    extra.codex_video_read_bridge = false
++  if (form.type === 'oauth') {
++    if (codexVideoReadBridgeMode.value === 'enabled') {
++      extra.codex_video_read_bridge = true
++    } else if (codexVideoReadBridgeMode.value === 'disabled') {
++      extra.codex_video_read_bridge = false
++    } else {
++      delete extra.codex_video_read_bridge
++    }
++  } else if (form.type === 'apikey') {
++    if (codexVideoReadBridgeMode.value === 'enabled') {
++      extra.codex_video_read_bridge = true
++    } else {
++      delete extra.codex_video_read_bridge
++    }
+   } else {
+     delete extra.codex_video_read_bridge
+   }
+diff --git a/frontend/src/components/account/EditAccountModal.vue b/frontend/src/components/account/EditAccountModal.vue
+index 387cc4e39..2c2725914 100644
+--- a/frontend/src/components/account/EditAccountModal.vue
++++ b/frontend/src/components/account/EditAccountModal.vue
+@@ -2178,9 +2178,9 @@
+         </div>
+       </div>
+ 
+-      <!-- OpenAI Codex server-side video_read bridge policy (direct OAuth only) -->
++      <!-- OpenAI Codex server-side video_read bridge policy (direct OAuth tri-state / API key explicit opt-in) -->
+       <div
+-        v-if="account?.platform === 'openai' && account?.type === 'oauth' && !isSparkShadow"
++        v-if="account?.platform === 'openai' && (account?.type === 'oauth' || account?.type === 'apikey') && !isSparkShadow"
+         class="border-t border-gray-200 pt-4 dark:border-dark-600"
+       >
+         <div class="overflow-hidden rounded-lg border border-indigo-100 bg-indigo-50/60 shadow-sm dark:border-indigo-900/50 dark:bg-indigo-950/20">
+@@ -2199,12 +2199,21 @@
+                 </span>
+               </div>
+               <p class="mt-1 text-xs leading-5 text-slate-600 dark:text-slate-300">
+-                {{ t('admin.accounts.openai.codexVideoReadBridgeDesc') }}
++                {{
++                  account?.type === 'apikey'
++                    ? t('admin.accounts.openai.codexVideoReadBridgeApiKeyDesc')
++                    : t('admin.accounts.openai.codexVideoReadBridgeDesc')
++                }}
+               </p>
+             </div>
+           </div>
+           <div class="border-t border-indigo-100 bg-white/70 p-2 dark:border-indigo-900/50 dark:bg-dark-800/70">
+-            <div class="grid grid-cols-1 gap-2 sm:grid-cols-3">
++            <div
++              :class="[
++                'grid grid-cols-1 gap-2',
++                account?.type === 'apikey' ? 'sm:grid-cols-2' : 'sm:grid-cols-3'
++              ]"
++            >
+               <button
+                 v-for="option in codexVideoReadBridgeOptions"
+                 :key="option.value"
+@@ -4537,29 +4546,49 @@ const codexVideoReadBridgeOptions = computed<Array<{
+   description: string
+   selectedCardClass: string
+   selectedDotClass: string
+-}>>(() => [
+-  {
+-    value: 'inherit',
+-    label: t('admin.accounts.openai.codexVideoReadBridgeInherit'),
+-    description: t('admin.accounts.openai.codexVideoReadBridgeInheritDesc'),
+-    selectedCardClass: 'border-indigo-300 bg-indigo-50 text-indigo-900 shadow-sm ring-1 ring-indigo-200 dark:border-indigo-700 dark:bg-indigo-900/25 dark:text-indigo-100 dark:ring-indigo-800',
+-    selectedDotClass: 'border-indigo-500 bg-indigo-500 text-white'
+-  },
+-  {
+-    value: 'enabled',
+-    label: t('admin.accounts.openai.codexVideoReadBridgeEnabled'),
+-    description: t('admin.accounts.openai.codexVideoReadBridgeEnabledDesc'),
+-    selectedCardClass: 'border-emerald-300 bg-emerald-50 text-emerald-900 shadow-sm ring-1 ring-emerald-200 dark:border-emerald-700 dark:bg-emerald-900/25 dark:text-emerald-100 dark:ring-emerald-800',
+-    selectedDotClass: 'border-emerald-500 bg-emerald-500 text-white'
+-  },
+-  {
+-    value: 'disabled',
+-    label: t('admin.accounts.openai.codexVideoReadBridgeDisabled'),
+-    description: t('admin.accounts.openai.codexVideoReadBridgeDisabledDesc'),
+-    selectedCardClass: 'border-amber-300 bg-amber-50 text-amber-900 shadow-sm ring-1 ring-amber-200 dark:border-amber-700 dark:bg-amber-900/25 dark:text-amber-100 dark:ring-amber-800',
+-    selectedDotClass: 'border-amber-500 bg-amber-500 text-white'
++}>>(() => {
++  if (props.account?.type === 'apikey') {
++    return [
++      {
++        value: 'disabled',
++        label: t('admin.accounts.openai.codexVideoReadBridgeDisabled'),
++        description: t('admin.accounts.openai.codexVideoReadBridgeApiKeyDisabledDesc'),
++        selectedCardClass: 'border-amber-300 bg-amber-50 text-amber-900 shadow-sm ring-1 ring-amber-200 dark:border-amber-700 dark:bg-amber-900/25 dark:text-amber-100 dark:ring-amber-800',
++        selectedDotClass: 'border-amber-500 bg-amber-500 text-white'
++      },
++      {
++        value: 'enabled',
++        label: t('admin.accounts.openai.codexVideoReadBridgeEnabled'),
++        description: t('admin.accounts.openai.codexVideoReadBridgeApiKeyEnabledDesc'),
++        selectedCardClass: 'border-emerald-300 bg-emerald-50 text-emerald-900 shadow-sm ring-1 ring-emerald-200 dark:border-emerald-700 dark:bg-emerald-900/25 dark:text-emerald-100 dark:ring-emerald-800',
++        selectedDotClass: 'border-emerald-500 bg-emerald-500 text-white'
++      }
++    ]
+   }
+-])
++  return [
++    {
++      value: 'inherit',
++      label: t('admin.accounts.openai.codexVideoReadBridgeInherit'),
++      description: t('admin.accounts.openai.codexVideoReadBridgeInheritDesc'),
++      selectedCardClass: 'border-indigo-300 bg-indigo-50 text-indigo-900 shadow-sm ring-1 ring-indigo-200 dark:border-indigo-700 dark:bg-indigo-900/25 dark:text-indigo-100 dark:ring-indigo-800',
++      selectedDotClass: 'border-indigo-500 bg-indigo-500 text-white'
++    },
++    {
++      value: 'enabled',
++      label: t('admin.accounts.openai.codexVideoReadBridgeEnabled'),
++      description: t('admin.accounts.openai.codexVideoReadBridgeEnabledDesc'),
++      selectedCardClass: 'border-emerald-300 bg-emerald-50 text-emerald-900 shadow-sm ring-1 ring-emerald-200 dark:border-emerald-700 dark:bg-emerald-900/25 dark:text-emerald-100 dark:ring-emerald-800',
++      selectedDotClass: 'border-emerald-500 bg-emerald-500 text-white'
++    },
++    {
++      value: 'disabled',
++      label: t('admin.accounts.openai.codexVideoReadBridgeDisabled'),
++      description: t('admin.accounts.openai.codexVideoReadBridgeDisabledDesc'),
++      selectedCardClass: 'border-amber-300 bg-amber-50 text-amber-900 shadow-sm ring-1 ring-amber-200 dark:border-amber-700 dark:bg-amber-900/25 dark:text-amber-100 dark:ring-amber-800',
++      selectedDotClass: 'border-amber-500 bg-amber-500 text-white'
++    }
++  ]
++})
+ const codexVideoReadBridgeBadgeLabel = computed(() => {
+   switch (codexVideoReadBridgeMode.value) {
+     case 'enabled':
+@@ -5018,20 +5047,28 @@ const syncFormFromAccount = (newAccount: Account | null) => {
+     } else if (codexImageGenerationBridgeValue === false) {
+       codexImageToolMode.value = 'disabled'
+     }
+-    if (newAccount.type === 'oauth') {
++    if (newAccount.type === 'oauth' || newAccount.type === 'apikey') {
+       const nestedOpenAIExtra =
+         extra?.openai && typeof extra.openai === 'object' && !Array.isArray(extra.openai)
+           ? (extra.openai as Record<string, unknown>)
+           : undefined
++      const hasExplicitTopLevelNull =
++        extra !== undefined &&
++        Object.prototype.hasOwnProperty.call(extra, 'codex_video_read_bridge') &&
++        extra.codex_video_read_bridge === null
+       const codexVideoReadBridgeValue =
+         typeof extra?.codex_video_read_bridge === 'boolean'
+           ? extra.codex_video_read_bridge
+-          : typeof extra?.codex_video_read_bridge_enabled === 'boolean'
+-            ? extra.codex_video_read_bridge_enabled
+-            : typeof nestedOpenAIExtra?.codex_video_read_bridge === 'boolean'
+-              ? nestedOpenAIExtra.codex_video_read_bridge
+-              : nestedOpenAIExtra?.codex_video_read_bridge_enabled
+-      if (codexVideoReadBridgeValue === true) {
++          : hasExplicitTopLevelNull
++            ? undefined
++            : typeof extra?.codex_video_read_bridge_enabled === 'boolean'
++              ? extra.codex_video_read_bridge_enabled
++              : typeof nestedOpenAIExtra?.codex_video_read_bridge === 'boolean'
++                ? nestedOpenAIExtra.codex_video_read_bridge
++                : nestedOpenAIExtra?.codex_video_read_bridge_enabled
++      if (newAccount.type === 'apikey') {
++        codexVideoReadBridgeMode.value = codexVideoReadBridgeValue === true ? 'enabled' : 'disabled'
++      } else if (codexVideoReadBridgeValue === true) {
+         codexVideoReadBridgeMode.value = 'enabled'
+       } else if (codexVideoReadBridgeValue === false) {
+         codexVideoReadBridgeMode.value = 'disabled'
+@@ -6723,7 +6760,7 @@ const handleSubmit = async () => {
+           delete newExtra.codex_image_generation_explicit_tool_policy
+       }
+ 
+-      if (props.account.type === 'oauth' && !isSparkShadow.value) {
++      if ((props.account.type === 'oauth' || props.account.type === 'apikey') && !isSparkShadow.value) {
+         delete newExtra.codex_video_read_bridge_enabled
+         if (newExtra.openai && typeof newExtra.openai === 'object' && !Array.isArray(newExtra.openai)) {
+           const openaiExtra = { ...(newExtra.openai as Record<string, unknown>) }
+@@ -6735,15 +6772,23 @@ const handleSubmit = async () => {
+             delete newExtra.openai
+           }
+         }
+-        switch (codexVideoReadBridgeMode.value) {
+-          case 'enabled':
++        if (props.account.type === 'apikey') {
++          if (codexVideoReadBridgeMode.value === 'enabled') {
+             newExtra.codex_video_read_bridge = true
+-            break
+-          case 'disabled':
+-            newExtra.codex_video_read_bridge = false
+-            break
+-          default:
++          } else {
+             delete newExtra.codex_video_read_bridge
++          }
++        } else {
++          switch (codexVideoReadBridgeMode.value) {
++            case 'enabled':
++              newExtra.codex_video_read_bridge = true
++              break
++            case 'disabled':
++              newExtra.codex_video_read_bridge = false
++              break
++            default:
++              delete newExtra.codex_video_read_bridge
++          }
+         }
+       }
+ 
+diff --git a/frontend/src/components/account/__tests__/BulkEditAccountModal.spec.ts b/frontend/src/components/account/__tests__/BulkEditAccountModal.spec.ts
+index 38d6267b2..7308dfc62 100644
+--- a/frontend/src/components/account/__tests__/BulkEditAccountModal.spec.ts
++++ b/frontend/src/components/account/__tests__/BulkEditAccountModal.spec.ts
+@@ -1355,5 +1355,39 @@ describe('BulkEditAccountModal', () => {
+       }
+     })
+     wrapper.unmount()
++
++    // OpenAI API Key 批量编辑仅展示启用/禁用两态：启用写 true，禁用清为 null
++    const apiKeyWrapper = mountModal({
++      selectedPlatforms: ['openai'],
++      selectedTypes: ['apikey']
++    })
++    expect(apiKeyWrapper.find('#bulk-edit-codex-video-read-bridge-enabled').exists()).toBe(true)
++    const apiKeySelect = apiKeyWrapper.get('[data-testid="bulk-codex-video-read-bridge-select"]')
++    expect((apiKeySelect.element as HTMLSelectElement).value).toBe('disabled')
++    expect(apiKeySelect.findAll('option').map(o => o.attributes('value'))).toEqual(['disabled', 'enabled'])
++
++    vi.mocked(adminAPI.accounts.bulkUpdate).mockClear()
++    await apiKeyWrapper.get('#bulk-edit-codex-video-read-bridge-enabled').setValue(true)
++    await apiKeySelect.setValue('enabled')
++    await apiKeyWrapper.get('#bulk-edit-account-form').trigger('submit.prevent')
++    await flushPromises()
++    expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledWith([1, 2], {
++      extra: {
++        codex_video_read_bridge: true,
++        codex_video_read_bridge_enabled: null
++      }
++    })
++
++    vi.mocked(adminAPI.accounts.bulkUpdate).mockClear()
++    await apiKeySelect.setValue('disabled')
++    await apiKeyWrapper.get('#bulk-edit-account-form').trigger('submit.prevent')
++    await flushPromises()
++    expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledWith([1, 2], {
++      extra: {
++        codex_video_read_bridge: null,
++        codex_video_read_bridge_enabled: null
++      }
++    })
++    apiKeyWrapper.unmount()
+   })
+ })
+diff --git a/frontend/src/components/account/__tests__/CreateAccountModal.spec.ts b/frontend/src/components/account/__tests__/CreateAccountModal.spec.ts
+index 32082a4f2..8634ff27a 100644
+--- a/frontend/src/components/account/__tests__/CreateAccountModal.spec.ts
++++ b/frontend/src/components/account/__tests__/CreateAccountModal.spec.ts
+@@ -535,7 +535,7 @@ describe('CreateAccountModal OpenAI long-context billing', () => {
+     expect(importCodexSessionMock.mock.calls[0]?.[0]?.extra?.codex_request_compression).toBe(true)
+   })
+ 
+-  it('shows and submits Codex video_read bridge override only for OpenAI OAuth accounts', async () => {
++  it('shows and submits Codex video_read bridge override for OpenAI OAuth and explicit opt-in for OpenAI API Key accounts', async () => {
+     const untouched = await openCodexImportStep()
+     await untouched.get('[data-testid="import-codex-session"]').trigger('click')
+     await flushPromises()
+@@ -555,11 +555,32 @@ describe('CreateAccountModal OpenAI long-context billing', () => {
+     expect(importCodexSessionMock.mock.calls[0]?.[0]?.extra?.codex_video_read_bridge).toBe(true)
+     wrapper.unmount()
+ 
++    // OpenAI API Key defaults to disabled (omits codex_video_read_bridge) and supports explicit opt-in.
++    createAccountMock.mockClear()
++    const apiKeyDefaultWrapper = await submitApiKeyAccount('openai')
++    expect(createAccountMock.mock.calls[0]?.[0]?.extra).not.toHaveProperty('codex_video_read_bridge')
++    apiKeyDefaultWrapper.unmount()
++
++    createAccountMock.mockClear()
+     const apiKeyWrapper = mountModal()
+     await selectButtonByText(apiKeyWrapper, 'OpenAI')
+     await selectButtonByText(apiKeyWrapper, 'API Key')
+-    expect(apiKeyWrapper.find('[data-testid="create-codex-video-read-bridge-select"]').exists()).toBe(false)
++    const apiKeySelect = apiKeyWrapper.findComponent('[data-testid="create-codex-video-read-bridge-select"]')
++    expect(apiKeySelect.exists()).toBe(true)
++    expect((apiKeySelect.props('options') as Array<{ value: string }>).map(o => o.value)).toEqual(['disabled', 'enabled'])
++    await apiKeySelect.vm.$emit('update:modelValue', 'enabled')
++    await apiKeyWrapper.get('form#create-account-form input[type="text"]').setValue('Codex Video Relay APIKey')
++    await apiKeyWrapper.get('form#create-account-form input[type="password"]').setValue('sk-relay-video')
++    await apiKeyWrapper.get('form#create-account-form').trigger('submit.prevent')
++    await flushPromises()
++    expect(createAccountMock.mock.calls[0]?.[0]?.extra?.codex_video_read_bridge).toBe(true)
+     apiKeyWrapper.unmount()
++
++    // Non-OpenAI API Key does not show the control.
++    const anthropicWrapper = mountModal()
++    await selectButtonByText(anthropicWrapper, 'admin.accounts.claudeConsole')
++    expect(anthropicWrapper.find('[data-testid="create-codex-video-read-bridge-select"]').exists()).toBe(false)
++    anthropicWrapper.unmount()
+   })
+ 
+   it('enables upstream billing probes by default for new OpenAI API key accounts', async () => {
+diff --git a/frontend/src/components/account/__tests__/EditAccountModal.spec.ts b/frontend/src/components/account/__tests__/EditAccountModal.spec.ts
+index 8ed34ba26..d198db293 100644
+--- a/frontend/src/components/account/__tests__/EditAccountModal.spec.ts
++++ b/frontend/src/components/account/__tests__/EditAccountModal.spec.ts
+@@ -1849,17 +1849,52 @@ describe('EditAccountModal', () => {
+     expect(updateAccountMock.mock.calls[0]?.[1]?.extra).not.toHaveProperty('codex_video_read_bridge_enabled')
+   })
+ 
+-  it('hides Codex video_read bridge control for setup-token, apikey, and spark shadow accounts', () => {
++  it('hydrates and submits Codex video_read bridge explicit opt-in for OpenAI API Key accounts', async () => {
++    const account = buildAccount()
++    account.type = 'apikey'
++    account.extra = {
++      openai: { codex_video_read_bridge_enabled: true, keep_me: 'ok' }
++    }
++    updateAccountMock.mockReset()
++    checkMixedChannelRiskMock.mockReset()
++    checkMixedChannelRiskMock.mockResolvedValue({ has_risk: false })
++    updateAccountMock.mockResolvedValue(account)
++
++    const wrapper = mountModal(account)
++    expect(wrapper.text()).toContain('admin.accounts.openai.codexVideoReadBridge')
++    expect(wrapper.text()).toContain('admin.accounts.openai.codexVideoReadBridgeApiKeyDesc')
++    expect(wrapper.text()).toContain('admin.accounts.openai.codexVideoReadBridgeBadgeEnabled')
++    expect(wrapper.find('button[data-testid="codex-video-read-bridge-inherit"]').exists()).toBe(false)
++    expect(wrapper.find('button[data-testid="codex-video-read-bridge-enabled"]').exists()).toBe(true)
++    expect(wrapper.find('button[data-testid="codex-video-read-bridge-disabled"]').exists()).toBe(true)
++
++    await wrapper.get('button[data-testid="codex-video-read-bridge-disabled"]').trigger('click')
++    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
++    expect(updateAccountMock).toHaveBeenCalledTimes(1)
++    expect(updateAccountMock.mock.calls[0]?.[1]?.extra).not.toHaveProperty('codex_video_read_bridge')
++    expect(updateAccountMock.mock.calls[0]?.[1]?.extra).not.toHaveProperty('codex_video_read_bridge_enabled')
++    expect(updateAccountMock.mock.calls[0]?.[1]?.extra?.openai).toEqual({ keep_me: 'ok' })
++
++    updateAccountMock.mockClear()
++    await wrapper.get('button[data-testid="codex-video-read-bridge-enabled"]').trigger('click')
++    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
++    expect(updateAccountMock.mock.calls[0]?.[1]?.extra?.codex_video_read_bridge).toBe(true)
++    wrapper.unmount()
++
++    // Unset API key defaults to disabled badge.
++    const defaultAPIKey = buildAccount()
++    defaultAPIKey.type = 'apikey'
++    defaultAPIKey.extra = {}
++    const defaultWrapper = mountModal(defaultAPIKey)
++    expect(defaultWrapper.text()).toContain('admin.accounts.openai.codexVideoReadBridgeBadgeDisabled')
++    defaultWrapper.unmount()
++  })
++
++  it('hides Codex video_read bridge control for setup-token and spark shadow accounts', () => {
+     const setupTokenWrapper = mountModal(buildOpenAISetupTokenAccount())
+     expect(setupTokenWrapper.find('[data-testid="codex-video-read-bridge-enabled"]').exists()).toBe(false)
+     setupTokenWrapper.unmount()
+ 
+-    const apiKeyAccount = buildAccount()
+-    apiKeyAccount.type = 'apikey'
+-    const apiKeyWrapper = mountModal(apiKeyAccount)
+-    expect(apiKeyWrapper.find('[data-testid="codex-video-read-bridge-enabled"]').exists()).toBe(false)
+-    apiKeyWrapper.unmount()
+-
+     const shadowAccount = buildAccount()
+     shadowAccount.parent_account_id = 99
+     const shadowWrapper = mountModal(shadowAccount)
+diff --git a/frontend/src/i18n/locales/en/admin/accounts.ts b/frontend/src/i18n/locales/en/admin/accounts.ts
+index e4361ba30..7fc188247 100644
+--- a/frontend/src/i18n/locales/en/admin/accounts.ts
++++ b/frontend/src/i18n/locales/en/admin/accounts.ts
+@@ -778,12 +778,16 @@ export default {
+         codexVideoReadBridge: 'Codex video_read bridge',
+         codexVideoReadBridgeDesc:
+           'Controls in-memory MP4 staging (/v1/files) and server-side video_read bridging on non-streaming /v1/responses requests for direct OpenAI OAuth accounts. Account policy takes precedence over channel and global settings.',
++        codexVideoReadBridgeApiKeyDesc:
++          'Controls /v1/files upload and non-streaming /v1/responses video_read relay for OpenAI API key accounts backed by an upstream OAuth / video_read gateway. Off by default and never enabled implicitly by channel or global settings.',
+         codexVideoReadBridgeInherit: 'Follow channel / global',
+         codexVideoReadBridgeInheritDesc: 'No account override; follows the channel or global bridge setting.',
+         codexVideoReadBridgeEnabled: 'Enable video_read bridge',
+         codexVideoReadBridgeEnabledDesc: 'Explicitly enable /v1/files staging and server-side video_read bridging (also enables its group when global default is off).',
++        codexVideoReadBridgeApiKeyEnabledDesc: 'Explicitly enable /v1/files relay upload and /v1/responses video_read forwarding for this API key account (use only when its upstream supports video_read; also enables its group when global default is off).',
+         codexVideoReadBridgeDisabled: 'Disable video_read bridge',
+         codexVideoReadBridgeDisabledDesc: 'Explicitly exclude this account from video_read bridging even when enabled by channel or global settings.',
++        codexVideoReadBridgeApiKeyDisabledDesc: 'Default off; this API key account will not participate in video_read routing.',
+         codexVideoReadBridgeBadgeInherit: 'Channel / global policy',
+         codexVideoReadBridgeBadgeEnabled: 'Video bridge on',
+         codexVideoReadBridgeBadgeDisabled: 'Video bridge off',
+diff --git a/frontend/src/i18n/locales/en/admin/channels.ts b/frontend/src/i18n/locales/en/admin/channels.ts
+index 64e4c971e..224343b94 100644
+--- a/frontend/src/i18n/locales/en/admin/channels.ts
++++ b/frontend/src/i18n/locales/en/admin/channels.ts
+@@ -217,7 +217,7 @@ export default {
+         codexImageGenerationBridge: 'Codex Image Generation Bridge',
+         codexImageGenerationBridgeHint: 'When enabled, only non-Responses Lite Codex /responses text requests in OpenAI groups receive the hosted image_generation tool. The bridge does not inject tools for Responses Lite; local image_gen handling follows the client and account policy. Leave this off unless routed accounts support image generation.',
+         codexVideoReadBridge: 'Codex video_read Bridge',
+-        codexVideoReadBridgeHint: 'Controls /v1/files in-memory MP4 staging and server-side video_read bridging for non-streaming /v1/responses requests in OpenAI groups (direct OpenAI OAuth only; account-level overrides take precedence). "Follow global" leaves no channel override.',
++        codexVideoReadBridgeHint: 'Controls /v1/files in-memory MP4 staging and server-side video_read bridging for non-streaming /v1/responses requests in OpenAI groups (applies to direct OpenAI OAuth by default; API key accounts require explicit per-account opt-in; account-level overrides take precedence). "Follow global" leaves no channel override.',
+         codexVideoReadBridgeInherit: 'Follow global',
+         codexVideoReadBridgeEnabled: 'Enable',
+         codexVideoReadBridgeDisabled: 'Disable',
+diff --git a/frontend/src/i18n/locales/zh/admin/accounts.ts b/frontend/src/i18n/locales/zh/admin/accounts.ts
+index f72afa959..2d66de93f 100644
+--- a/frontend/src/i18n/locales/zh/admin/accounts.ts
++++ b/frontend/src/i18n/locales/zh/admin/accounts.ts
+@@ -897,13 +897,17 @@ export default {
+         codexImageToolBadgeBlock: '客户端图片工具已移除',
+         codexVideoReadBridge: 'Codex 视频读取桥接（video_read）',
+         codexVideoReadBridgeDesc:
+-          '控制直连 OpenAI OAuth 账号的内存 MP4 暂存（/v1/files）与非流式 /v1/responses 服务端 video_read 桥接。账号级设置优先于渠道和全局配置；仅对直连 OAuth 账号生效。',
++          '控制直连 OpenAI OAuth 账号的内存 MP4 暂存（/v1/files）与非流式 /v1/responses 服务端 video_read 桥接。账号级设置优先于渠道和全局配置。',
++        codexVideoReadBridgeApiKeyDesc:
++          '控制 OpenAI API Key 账号的 /v1/files 上游转存与非流式 /v1/responses video_read 中继（仅适用于上游本身为 OAuth 或支持 video_read 的网关）。默认关闭且不会随渠道/全局隐式开启。',
+         codexVideoReadBridgeInherit: '跟随渠道 / 全局',
+         codexVideoReadBridgeInheritDesc: '不写入账号覆盖；由所属渠道配置或全局配置决定。',
+         codexVideoReadBridgeEnabled: '启用视频读取桥接',
+         codexVideoReadBridgeEnabledDesc: '显式开启 /v1/files 内存暂存与服务端 video_read 抽帧桥接（全局关闭时也会放行所属分组）。',
++        codexVideoReadBridgeApiKeyEnabledDesc: '显式开启本 API Key 账号的 /v1/files 转存与 /v1/responses video_read 转发（请确认上游支持 video_read；全局关闭时也会放行所属分组）。',
+         codexVideoReadBridgeDisabled: '禁用视频读取桥接',
+         codexVideoReadBridgeDisabledDesc: '显式禁止本账号参与 video_read 桥接调度，即使渠道或全局已开启。',
++        codexVideoReadBridgeApiKeyDisabledDesc: '默认关闭；本 API Key 账号不参与 video_read 桥接调度。',
+         codexVideoReadBridgeBadgeInherit: '渠道 / 全局策略',
+         codexVideoReadBridgeBadgeEnabled: '视频桥接已开启',
+         codexVideoReadBridgeBadgeDisabled: '视频桥接已关闭',
+diff --git a/frontend/src/i18n/locales/zh/admin/channels.ts b/frontend/src/i18n/locales/zh/admin/channels.ts
+index d67638a73..df94f8552 100644
+--- a/frontend/src/i18n/locales/zh/admin/channels.ts
++++ b/frontend/src/i18n/locales/zh/admin/channels.ts
+@@ -217,7 +217,7 @@ export default {
+         codexImageGenerationBridge: 'Codex 图片生成桥接',
+         codexImageGenerationBridgeHint: '开启后，OpenAI 分组仅会为非 Responses Lite 的 Codex /responses 文本请求自动注入 hosted image_generation 工具。桥接不会为 Responses Lite 注入工具；本地 image_gen 的处理由客户端和账号策略决定。仅在路由账号支持图片生成时开启。',
+         codexVideoReadBridge: 'Codex 视频读取桥接（video_read）',
+-        codexVideoReadBridgeHint: '控制本渠道下 OpenAI 分组的 /v1/files 内存 MP4 暂存与非流式 /v1/responses 服务端 video_read 桥接（仅对直连 OpenAI OAuth 生效；账号级设置优先级更高）。选择「跟随全局」不写入渠道覆盖。',
++        codexVideoReadBridgeHint: '控制本渠道下 OpenAI 分组的 /v1/files 内存 MP4 暂存与非流式 /v1/responses 服务端 video_read 桥接（默认作用于直连 OpenAI OAuth，API Key 账号需在账号级显式开启；账号级设置优先级更高）。选择「跟随全局」不写入渠道覆盖。',
+         codexVideoReadBridgeInherit: '跟随全局',
+         codexVideoReadBridgeEnabled: '启用',
+         codexVideoReadBridgeDisabled: '禁用',

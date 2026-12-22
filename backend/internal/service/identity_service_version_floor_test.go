@@ -137,10 +137,10 @@ func TestCreateFingerprintFromHeadersFloorsOldClientUserAgent(t *testing.T) {
 
 	fp, err := svc.GetOrCreateFingerprint(
 		context.Background(), 1,
-		headersWithUA("claude-cli/2.1.75 (external, claude-desktop-3p)"),
+		headersWithUA("claude-cli/2.1.75 (external, claude-vscode)"),
 	)
 
 	require.NoError(t, err)
-	require.Equal(t, "claude-cli/"+claude.CLIVersion()+" (external, claude-desktop-3p)", fp.UserAgent)
+	require.Equal(t, "claude-cli/"+claude.CLIVersion()+" (external, claude-vscode)", fp.UserAgent)
 	require.Equal(t, 1, cache.setCalls)
 }

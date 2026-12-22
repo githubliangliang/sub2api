@@ -1,0 +1,167 @@
+diff --git a/frontend/src/components/admin/usage/UsageCleanupDialog.vue b/frontend/src/components/admin/usage/UsageCleanupDialog.vue
+index 136510a0a..432389c71 100644
+--- a/frontend/src/components/admin/usage/UsageCleanupDialog.vue
++++ b/frontend/src/components/admin/usage/UsageCleanupDialog.vue
+@@ -5,6 +5,7 @@
+         v-model="localFilters"
+         v-model:startDate="localStartDate"
+         v-model:endDate="localEndDate"
++        mode="cleanup"
+         :exporting="false"
+         :show-actions="false"
+         @change="noop"
+@@ -140,7 +141,7 @@ const emit = defineEmits(['close'])
+ const { t } = useI18n()
+ const appStore = useAppStore()
+ 
+-const localFilters = ref<AdminUsageQueryParams>({})
++const localFilters = ref<Partial<CreateUsageCleanupTaskRequest>>({})
+ const localStartDate = ref('')
+ const localEndDate = ref('')
+ 
+@@ -160,11 +161,20 @@ let taskRequestId = 0
+ const noop = () => {}
+ 
+ const resetFilters = () => {
+-  localFilters.value = { ...props.filters }
+   localStartDate.value = props.startDate
+   localEndDate.value = props.endDate
+-  localFilters.value.start_date = localStartDate.value
+-  localFilters.value.end_date = localEndDate.value
++  localFilters.value = {
++    start_date: props.startDate,
++    end_date: props.endDate,
++    user_id: props.filters.user_id,
++    api_key_id: props.filters.api_key_id,
++    account_id: props.filters.account_id,
++    group_id: props.filters.group_id,
++    model: props.filters.model,
++    request_type: props.filters.request_type,
++    stream: props.filters.stream,
++    billing_type: props.filters.billing_type
++  }
+   tasksPage.value = 1
+   tasksTotal.value = 0
+ }
+diff --git a/frontend/src/components/admin/usage/UsageFilters.vue b/frontend/src/components/admin/usage/UsageFilters.vue
+index b772ee5f9..37035a7a6 100644
+--- a/frontend/src/components/admin/usage/UsageFilters.vue
++++ b/frontend/src/components/admin/usage/UsageFilters.vue
+@@ -128,7 +128,7 @@
+         </div>
+ 
+         <!-- Native compaction is independent of the transport request type. -->
+-        <div v-if="mode !== 'errors'" class="w-full sm:w-auto sm:min-w-[180px]">
++        <div v-if="mode === 'usage' || mode === 'ranking'" class="w-full sm:w-auto sm:min-w-[180px]">
+           <label class="input-label">{{ t('usage.compactionFilter') }}</label>
+           <Select v-model="filters.native_compaction_v2" :options="compactionOptions" @change="emitChange" />
+         </div>
+@@ -218,8 +218,9 @@ interface Props {
+   /**
+    * errors 模式:隐藏用量专属字段/按钮,显示错误类型+状态码(错误请求 tab 用)
+    * ranking 模式:同 usage 但隐藏计费模式筛选与清理/导出按钮(用户排行 tab 用)
++   * cleanup 模式:只显示清理接口支持的筛选项(清理弹窗用)
+    */
+-  mode?: 'usage' | 'errors' | 'ranking'
++  mode?: 'usage' | 'errors' | 'ranking' | 'cleanup'
+   /** 嵌入统一卡片内使用：去掉自身卡片外观 */
+   flat?: boolean
+ }
+diff --git a/frontend/src/components/admin/usage/__tests__/UsageCleanupDialog.spec.ts b/frontend/src/components/admin/usage/__tests__/UsageCleanupDialog.spec.ts
+index 70f526af4..2b043b644 100644
+--- a/frontend/src/components/admin/usage/__tests__/UsageCleanupDialog.spec.ts
++++ b/frontend/src/components/admin/usage/__tests__/UsageCleanupDialog.spec.ts
+@@ -1,28 +1,85 @@
+ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+ import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
++import type { AdminUsageQueryParams } from '@/api/admin/usage'
+ import UsageCleanupDialog from '../UsageCleanupDialog.vue'
++import UsageFilters from '../UsageFilters.vue'
+ import Pagination from '@/components/common/Pagination.vue'
+ 
+-const { listCleanupTasks, showError } = vi.hoisted(() => ({ listCleanupTasks: vi.fn(), showError: vi.fn() }))
+-vi.mock('@/components/admin/usage/UsageFilters.vue', () => ({ default: { template: '<div />' } }))
+-vi.mock('@/api/admin/usage', () => ({ adminUsageAPI: { listCleanupTasks } }))
+-vi.mock('@/stores/app', () => ({ useAppStore: () => ({ showError }) }))
++const { listCleanupTasks, createCleanupTask, showError } = vi.hoisted(() => ({
++  listCleanupTasks: vi.fn(),
++  createCleanupTask: vi.fn(),
++  showError: vi.fn()
++}))
++vi.mock('@/api/admin', () => ({ adminAPI: { groups: { list: async () => ({ items: [] }) } } }))
++vi.mock('@/api/admin/usage', () => ({ adminUsageAPI: { listCleanupTasks, createCleanupTask } }))
++vi.mock('@/stores/app', () => ({ useAppStore: () => ({ showError, showSuccess: vi.fn() }) }))
+ vi.mock('vue-i18n', () => ({ useI18n: () => ({ t: (key: string) => key }) }))
+ enableAutoUnmount(afterEach)
+ beforeEach(() => { vi.clearAllMocks(); vi.spyOn(console, 'error').mockImplementation(() => {}) })
+ afterEach(() => { vi.restoreAllMocks() })
+ const page = (number: number) => ({ items: [{ id: number, status: 'succeeded', deleted_rows: number, filters: {} }], total: 15, page: number, page_size: 5 })
+-async function openDialog() {
+-  listCleanupTasks.mockResolvedValueOnce(page(1))
++async function openDialog(filters: AdminUsageQueryParams = {}) {
++  listCleanupTasks.mockResolvedValue(page(1))
+   const wrapper = mount(UsageCleanupDialog, {
+-    props: { show: false, filters: {}, startDate: '2026-09-01', endDate: '2026-09-02' },
+-    global: { stubs: { BaseDialog: { template: '<div><slot/><slot name="footer"/></div>' }, UsageFilters: true, ConfirmDialog: true, Pagination: true } },
++    props: { show: false, filters, startDate: '2026-09-01', endDate: '2026-09-02' },
++    global: {
++      stubs: {
++        BaseDialog: { props: ['show'], template: '<div v-if="show"><slot/><slot name="footer"/></div>' },
++        Pagination: true
++      }
++    },
+   })
+   await wrapper.setProps({ show: true })
+   await flushPromises()
+   return wrapper
+ }
+ 
++describe('cleanup filters', () => {
++  const listOnly = { native_compaction_v2: true, billing_mode: 'image', upstream_model_mismatch: false }
++
++  it('keeps list-only filters available on the usage list', () => {
++    const wrapper = mount(UsageFilters, {
++      props: { modelValue: { ...listOnly }, startDate: '2026-09-01', endDate: '2026-09-02', exporting: false }
++    })
++    const choices = wrapper.findAll('button[aria-haspopup]').map(button => button.text())
++    expect(choices).toEqual(expect.arrayContaining([
++      'usage.compactionOnly', 'admin.usage.billingModeImage', 'admin.usage.upstreamModelMatchedOnly'
++    ]))
++  })
++
++  it('shows only filters that can constrain cleanup', async () => {
++    const wrapper = await openDialog({ ...listOnly, request_type: 'sync', billing_type: 0 })
++    expect(new Set(wrapper.findAll('label').map(label => label.text()))).toEqual(new Set([
++      'admin.usage.userFilter', 'usage.apiKeyFilter', 'usage.model', 'admin.usage.account',
++      'usage.type', 'admin.usage.billingType', 'admin.usage.group'
++    ]))
++    const choices = wrapper.findAll('button[aria-haspopup]').map(button => button.text())
++    expect(choices).toHaveLength(4)
++    expect(choices).toContain('usage.sync')
++    expect(choices).toContain('admin.usage.billingTypeBalance')
++  })
++
++  it.each([
++    { input: { request_type: 'sync' as const }, expected: { request_type: 'sync', stream: false } },
++    { input: { stream: true }, expected: { stream: true } }
++  ])('submits only supported conditions with $input', async ({ input, expected }) => {
++    const supported = { user_id: 1, api_key_id: 2, account_id: 3, group_id: 4, model: 'example', billing_type: 0 }
++    const wrapper = await openDialog({ ...supported, ...listOnly, ...input })
++    await wrapper.get('button.btn-danger').trigger('click')
++    const confirm = wrapper.findAll('button').find(button => button.text() === 'admin.usage.cleanup.confirmSubmit')
++    await confirm!.trigger('click')
++    await flushPromises()
++    expect(createCleanupTask).toHaveBeenCalledTimes(1)
++    expect(createCleanupTask.mock.calls[0][0]).toStrictEqual({
++      ...supported,
++      ...expected,
++      start_date: '2026-09-01',
++      end_date: '2026-09-02',
++      timezone: expect.any(String)
++    })
++  })
++})
++
+ describe('cleanup task pagination', () => {
+   it.each(['success', 'failure'])('ignores an older page request that completes with %s', async (outcome) => {
+     const wrapper = await openDialog()

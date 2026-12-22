@@ -103,9 +103,7 @@ func (s *GatewayService) buildUpstreamRequest(ctx context.Context, c *gin.Contex
 	}
 
 	// Mimicry may override the cached User-Agent later, even without a fingerprint.
-	if billingUA := effectiveBillingUserAgent(tokenType, mimicClaudeCode, fingerprint); billingUA != "" {
-		body = syncBillingHeaderVersion(body, billingUA)
-	}
+	body = syncOAuthBillingHeader(body, tokenType, mimicClaudeCode, fingerprint, clientHeaders.Get("User-Agent"))
 
 	// === 计算最终 anthropic-beta header（先于 body sanitize 与 CCH 签名）===
 	//
@@ -205,9 +203,12 @@ func (s *GatewayService) buildUpstreamRequest(ctx context.Context, c *gin.Contex
 	}
 
 	// 客户端 User-Agent 直接透传：指纹统一 / OAuth 默认头可能覆盖了入站 UA。
-	// OAuth mimic 路径需要强制 Claude Code 身份，不透传第三方 UA。
+	// OAuth mimic 路径需要强制 Claude Code 身份，不透传第三方 UA；
+	// OAuth 路径也绝不透传 claude-*-3p 等第三方标记（反封号卫生，见 #9573）。
 	if tokenType != "oauth" || !mimicClaudeCode {
-		applyClientUserAgentPassthrough(req.Header, clientHeaders, true)
+		if tokenType != "oauth" || !hasClaudeCLIThirdPartyMarker(clientHeaders.Get("User-Agent")) {
+			applyClientUserAgentPassthrough(req.Header, clientHeaders, true)
+		}
 	}
 
 	// 账号级请求头覆写（仅 anthropic/openai api_key 账号启用时生效；OAuth 路径 no-op）。
@@ -466,6 +467,10 @@ func applyClaudeOAuthHeaderDefaults(req *http.Request) {
 	if req == nil {
 		return
 	}
+	if ua := getHeaderRaw(req.Header, "User-Agent"); hasClaudeCLIThirdPartyMarker(ua) {
+		sanitized, _ := sanitizeClaudeOAuthUserAgentWithFallback(ua, claude.DefaultHeaders["User-Agent"])
+		setHeaderRaw(req.Header, "User-Agent", sanitized)
+	}
 	if getHeaderRaw(req.Header, "Accept") == "" {
 		setHeaderRaw(req.Header, "Accept", "application/json")
 	}
@@ -692,10 +697,14 @@ type betaPolicyResult struct {
 
 // evaluateBetaPolicy loads settings once and evaluates all rules against the given request.
 func (s *GatewayService) evaluateBetaPolicy(ctx context.Context, betaHeader string, account *Account, model string) betaPolicyResult {
-	if s.settingService == nil {
+	return evaluateAnthropicBetaPolicy(ctx, s.settingService, betaHeader, account, model)
+}
+
+func evaluateAnthropicBetaPolicy(ctx context.Context, settingsService *SettingService, betaHeader string, account *Account, model string) betaPolicyResult {
+	if settingsService == nil {
 		return betaPolicyResult{}
 	}
-	settings, err := s.settingService.GetBetaPolicySettings(ctx)
+	settings, err := settingsService.GetBetaPolicySettings(ctx)
 	if err != nil || settings == nil {
 		return betaPolicyResult{}
 	}

@@ -1,0 +1,119 @@
+diff --git a/backend/internal/service/openai_gateway_cc_pipeline.go b/backend/internal/service/openai_gateway_cc_pipeline.go
+index 889d50452..0ad5884d9 100644
+--- a/backend/internal/service/openai_gateway_cc_pipeline.go
++++ b/backend/internal/service/openai_gateway_cc_pipeline.go
+@@ -222,6 +222,9 @@ func (s *OpenAIGatewayService) sendCCUpstreamRequest(
+ 	// 字段，上游 400 "The `reasoning_content` in the thinking mode must be
+ 	// passed back to the API"。在共用出站点补空格占位，真实明文不覆盖。
+ 	body = ensureDeepSeekChatReasoningPlaceholders(account, body)
++	// 百炼对 temperature ≥ 2 回 400 "'temperature' must be Float"（越界，文案
++	// 误导）；DeepSeek 系上游出站前钳进 [0, 1.99]。
++	body = clampDeepSeekChatTemperature(account, body)
+ 	// AI Studio rejects replayed tool calls without a Gemini thought signature.
+ 	body = ensureGeminiChatThoughtSignatures(account, body)
+ 	// Ollama Cloud 请求期定价预检（raw CC 出站）：未定价模型在任何上游 I/O 之前
+diff --git a/backend/internal/service/openai_gateway_deepseek_temperature_test.go b/backend/internal/service/openai_gateway_deepseek_temperature_test.go
+new file mode 100644
+index 000000000..a63bbe934
+--- /dev/null
++++ b/backend/internal/service/openai_gateway_deepseek_temperature_test.go
+@@ -0,0 +1,54 @@
++package service
++
++import (
++	"testing"
++
++	"github.com/stretchr/testify/require"
++	"github.com/tidwall/gjson"
++)
++
++func TestClampDeepSeekChatTemperature(t *testing.T) {
++	// platform=deepseek 直接命中（如 sub2api 账号 DeepSeek-magpie-Bailian）。
++	deepSeekAccount := &Account{Platform: PlatformDeepseek, Type: AccountTypeAPIKey}
++	otherOpenAI := &Account{
++		Platform:    PlatformOpenAI,
++		Type:        AccountTypeAPIKey,
++		Credentials: map[string]any{"api_key": "sk-test", "base_url": "http://upstream.example"},
++	}
++
++	t.Run("clamps_out_of_range", func(t *testing.T) {
++		body := []byte(`{"model":"deepseek-v4.1-flash","temperature":2,"messages":[]}`)
++		clamped := clampDeepSeekChatTemperature(deepSeekAccount, body)
++		require.Equal(t, deepSeekChatTemperatureMax, gjson.GetBytes(clamped, "temperature").Float())
++
++		negative := []byte(`{"model":"deepseek-v4.1-flash","temperature":-0.1,"messages":[]}`)
++		clamped = clampDeepSeekChatTemperature(deepSeekAccount, negative)
++		require.Equal(t, float64(0), gjson.GetBytes(clamped, "temperature").Float())
++	})
++
++	t.Run("keeps_in_range_untouched", func(t *testing.T) {
++		for _, in := range []string{"0", "0.7", "1", "1.99"} {
++			body := []byte(`{"model":"deepseek-v4.1-flash","temperature":` + in + `,"messages":[]}`)
++			require.Equal(t, body, clampDeepSeekChatTemperature(deepSeekAccount, body),
++				"temperature %s should pass through byte-identical", in)
++		}
++	})
++
++	t.Run("absent_or_non_numeric_temperature_untouched", func(t *testing.T) {
++		absent := []byte(`{"model":"deepseek-v4.1-flash","messages":[]}`)
++		require.Equal(t, absent, clampDeepSeekChatTemperature(deepSeekAccount, absent))
++
++		str := []byte(`{"model":"deepseek-v4.1-flash","temperature":"2","messages":[]}`)
++		require.Equal(t, str, clampDeepSeekChatTemperature(deepSeekAccount, str))
++	})
++
++	t.Run("non_deepseek_upstream_untouched", func(t *testing.T) {
++		body := []byte(`{"model":"gpt-6.2-sol","temperature":2,"messages":[]}`)
++		require.Equal(t, body, clampDeepSeekChatTemperature(otherOpenAI, body))
++	})
++
++	t.Run("nil_account_untouched", func(t *testing.T) {
++		body := []byte(`{"model":"deepseek-v4.1-flash","temperature":2,"messages":[]}`)
++		require.Equal(t, body, clampDeepSeekChatTemperature(nil, body))
++	})
++}
+diff --git a/backend/internal/service/openai_gateway_responses_chat_fallback.go b/backend/internal/service/openai_gateway_responses_chat_fallback.go
+index 045adafdc..48b8da807 100644
+--- a/backend/internal/service/openai_gateway_responses_chat_fallback.go
++++ b/backend/internal/service/openai_gateway_responses_chat_fallback.go
+@@ -463,6 +463,40 @@ func (s *OpenAIGatewayService) setReasoningContent(itemID, content string) {
+ // 单个空格。
+ const deepSeekChatReasoningPlaceholderText = " "
+ 
++// deepSeekChatTemperatureMax 是 DeepSeek 系上游 temperature 的出站钳制上限。
++// DeepSeek 官方 API 接受 [0, 2]，但百炼（dashscope）对 ≥ 2 的值回 400
++// "'temperature' must be Float"（文案误导，实为越界而非类型），负值同样被拒。
++// 钳到 1.99：与 2 的采样行为差异可忽略，换来百炼承载账号不再吃 400。
++const deepSeekChatTemperatureMax = 1.99
++
++// clampDeepSeekChatTemperature 把 temperature 钳进 DeepSeek 系上游接受的范围
++// [0, deepSeekChatTemperatureMax]。判定与 requiresDeepSeekChatReasoning 同源
++// （官方 DeepSeek API / platform=deepseek / OpenCode Zen 的 deepseek-* 模型），
++// 不命中的上游原样返回（字节不变）；temperature 缺省或非数字时同样不动。
++func clampDeepSeekChatTemperature(account *Account, body []byte) []byte {
++	if !requiresDeepSeekChatReasoning(account, body) {
++		return body
++	}
++	temperature := gjson.GetBytes(body, "temperature")
++	if temperature.Type != gjson.Number {
++		return body
++	}
++	value := temperature.Float()
++	clamped := value
++	if value < 0 {
++		clamped = 0
++	} else if value >= 2 {
++		clamped = deepSeekChatTemperatureMax
++	}
++	if clamped == value {
++		return body
++	}
++	if updated, err := sjson.SetBytes(body, "temperature", clamped); err == nil {
++		return updated
++	}
++	return body
++}
++
+ // targetsDeepSeekAPIHost 报告该账号实际上游是否是 DeepSeek 官方 API。
+ // platform=deepseek 直接命中；platform=openai 但 base_url 指向
+ // api.deepseek.com 的映射账号同样命中（Codex 把 GPT 模型名映射到 DeepSeek

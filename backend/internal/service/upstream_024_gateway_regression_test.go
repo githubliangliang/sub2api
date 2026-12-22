@@ -61,7 +61,10 @@ func TestUpstream024ClaudeTestSerializedPayload(t *testing.T) {
 		{name: "bedrock sonnet", model: "claude-sonnet-4-6", bedrock: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			account := &Account{ID: 100, Platform: PlatformAnthropic, Type: AccountTypeAPIKey, Credentials: map[string]any{"api_key": "synthetic-test-key"}}
+			account := &Account{ID: 100, Platform: PlatformAnthropic, Type: AccountTypeAPIKey, Credentials: map[string]any{
+				"api_key":  "synthetic-test-key",
+				"base_url": "https://relay.example.com",
+			}}
 			if tc.mapped != "" {
 				account.Credentials["model_mapping"] = map[string]any{tc.model: tc.mapped}
 			}
@@ -121,7 +124,10 @@ func TestUpstream024ClaudeTemperatureActualHTTP(t *testing.T) {
 				defer server.Close()
 				target, err := url.Parse(server.URL)
 				require.NoError(t, err)
-				account := &Account{ID: 100, Platform: PlatformAnthropic, Type: AccountTypeAPIKey, Credentials: map[string]any{"api_key": "synthetic-test-key"}}
+				account := &Account{ID: 100, Platform: PlatformAnthropic, Type: AccountTypeAPIKey, Credentials: map[string]any{
+					"api_key":  "synthetic-test-key",
+					"base_url": "https://relay.example.com",
+				}}
 				if bedrock {
 					account.Type = AccountTypeBedrock
 					account.Credentials["auth_mode"] = "apikey"

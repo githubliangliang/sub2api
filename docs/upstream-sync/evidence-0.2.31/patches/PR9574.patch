@@ -1,0 +1,198 @@
+diff --git a/backend/internal/pkg/apicompat/anthropic_responses_test.go b/backend/internal/pkg/apicompat/anthropic_responses_test.go
+index 6755533b0..8e768dadc 100644
+--- a/backend/internal/pkg/apicompat/anthropic_responses_test.go
++++ b/backend/internal/pkg/apicompat/anthropic_responses_test.go
+@@ -3,6 +3,8 @@ package apicompat
+ import (
+ 	"encoding/base64"
+ 	"encoding/json"
++	"slices"
++	"strings"
+ 	"testing"
+ 
+ 	"github.com/stretchr/testify/assert"
+@@ -1319,6 +1321,51 @@ func TestAnthropicToResponses_OutputConfigWithoutEffort(t *testing.T) {
+ // tool_choice conversion tests
+ // ---------------------------------------------------------------------------
+ 
++func TestAnthropicToResponses_ServerTools(t *testing.T) {
++	for _, typ := range []string{
++		"code_execution_20250522", "code_execution_20250825", "code_execution_20260120", "code_execution_20260521",
++		"web_fetch_20250910", "web_fetch_20260209", "web_fetch_20260309", "web_fetch_20260318",
++		"advisor_20260301", "tool_search_tool_regex_20251119", "tool_search_tool_bm25_20251119",
++	} {
++		server := AnthropicTool{Type: typ, Name: typ[:strings.LastIndexByte(typ, '_')]}
++		choice, err := json.Marshal(map[string]string{"type": "tool", "name": server.Name})
++		require.NoError(t, err)
++		for i := 0; i <= 3; i++ {
++			tools := []AnthropicTool{{Name: "Read"}, {Type: "web_search_20250305", Name: "web_search"}, {Type: "computer_20250124", Name: "computer"}}
++			tools = slices.Insert(tools, i, server)
++			out, err := AnthropicToResponses(&AnthropicRequest{Tools: tools, ToolChoice: choice})
++			require.NoError(t, err)
++			require.Len(t, out.Tools, 3, "%s at %d", typ, i)
++			require.Equal(t, "Read", out.Tools[0].Name)
++			require.Equal(t, ResponsesTool{Type: "web_search"}, out.Tools[1])
++			require.Equal(t, "computer", out.Tools[2].Name)
++			require.Empty(t, out.ToolChoice)
++		}
++	}
++}
++
++func TestAnthropicToResponses_ServerToolChoice(t *testing.T) {
++	advisor := AnthropicTool{Type: "advisor_20260301", Name: "advisor"}
++	for _, tc := range []struct{ choice, want string }{
++		{`{"type":"auto"}`, `"auto"`},
++		{`{"type":"any"}`, `"required"`},
++		{`{"type":"none"}`, `"none"`},
++		{`{"type":"tool","name":"Read"}`, `{"name":"Read","type":"function"}`},
++		{`{"type":"tool","name":"other"}`, `{"name":"other","type":"function"}`},
++		{`{"type":"future"}`, `{"type":"future"}`},
++	} {
++		req := &AnthropicRequest{Tools: []AnthropicTool{advisor}, ToolChoice: json.RawMessage(tc.choice)}
++		out, err := AnthropicToResponses(req)
++		require.NoError(t, err)
++		require.Nil(t, out.Tools)
++		require.Nil(t, out.ToolChoice)
++		req.Tools = append(req.Tools, AnthropicTool{Name: "Read"})
++		out, err = AnthropicToResponses(req)
++		require.NoError(t, err)
++		require.JSONEq(t, tc.want, string(out.ToolChoice))
++	}
++}
++
+ func TestAnthropicToResponses_ToolChoiceAuto(t *testing.T) {
+ 	req := &AnthropicRequest{
+ 		Model:      "gpt-5.2",
+diff --git a/backend/internal/pkg/apicompat/anthropic_to_responses.go b/backend/internal/pkg/apicompat/anthropic_to_responses.go
+index 0e0633836..966235a86 100644
+--- a/backend/internal/pkg/apicompat/anthropic_to_responses.go
++++ b/backend/internal/pkg/apicompat/anthropic_to_responses.go
+@@ -93,8 +93,8 @@ func AnthropicToResponsesWithOptions(req *AnthropicRequest, options AnthropicToR
+ 	}
+ 
+ 	// Convert tool_choice
+-	if len(req.ToolChoice) > 0 {
+-		tc, err := convertAnthropicToolChoiceToResponses(req.ToolChoice)
++	if len(req.ToolChoice) > 0 && (len(req.Tools) == 0 || len(out.Tools) > 0) {
++		tc, err := convertAnthropicToolChoiceToResponses(req.ToolChoice, req.Tools)
+ 		if err != nil {
+ 			return nil, fmt.Errorf("convert tool_choice: %w", err)
+ 		}
+@@ -110,7 +110,7 @@ func AnthropicToResponsesWithOptions(req *AnthropicRequest, options AnthropicToR
+ //	{"type":"any"}             → "required"
+ //	{"type":"none"}            → "none"
+ //	{"type":"tool","name":"X"} → {"type":"function","name":"X"}
+-func convertAnthropicToolChoiceToResponses(raw json.RawMessage) (json.RawMessage, error) {
++func convertAnthropicToolChoiceToResponses(raw json.RawMessage, tools []AnthropicTool) (json.RawMessage, error) {
+ 	var tc struct {
+ 		Type string `json:"type"`
+ 		Name string `json:"name"`
+@@ -127,6 +127,11 @@ func convertAnthropicToolChoiceToResponses(raw json.RawMessage) (json.RawMessage
+ 	case "none":
+ 		return json.Marshal("none")
+ 	case "tool":
++		for _, tool := range tools {
++			if tool.Name == tc.Name && unsupportedAnthropicServerTool(tool.Type) {
++				return nil, nil
++			}
++		}
+ 		return json.Marshal(map[string]any{
+ 			"type": "function",
+ 			"name": tc.Name,
+@@ -500,6 +505,9 @@ func convertAnthropicToolsToResponses(tools []AnthropicTool) []ResponsesTool {
+ 			out = append(out, ResponsesTool{Type: "web_search"})
+ 			continue
+ 		}
++		if unsupportedAnthropicServerTool(t.Type) {
++			continue
++		}
+ 		out = append(out, ResponsesTool{
+ 			Type:        "function",
+ 			Name:        t.Name,
+diff --git a/backend/internal/pkg/apicompat/anthropic_tool_search.go b/backend/internal/pkg/apicompat/anthropic_tool_search.go
+index b21636d0b..0f9ae5bc2 100644
+--- a/backend/internal/pkg/apicompat/anthropic_tool_search.go
++++ b/backend/internal/pkg/apicompat/anthropic_tool_search.go
+@@ -49,14 +49,14 @@ func ApplyNativeToolSearch(req *AnthropicRequest, out *ResponsesRequest) error {
+ 		kept = append(kept, t)
+ 	}
+ 	tools := convertAnthropicToolsToResponses(kept)
+-	for i, t := range kept {
++	for i, t := range tools {
+ 		if t.Name == ToolSearchToolName {
+ 			// Codex declares this tool without a name or strict.
+ 			tools[i] = ResponsesTool{
+ 				Type:        "tool_search",
+ 				Execution:   "client",
+ 				Description: t.Description,
+-				Parameters:  normalizeToolParameters(t.InputSchema),
++				Parameters:  t.Parameters,
+ 			}
+ 		}
+ 	}
+@@ -114,7 +114,7 @@ func ApplyNativeToolSearch(req *AnthropicRequest, out *ResponsesRequest) error {
+ 			loaded := make([]any, 0, len(names))
+ 			for _, name := range names {
+ 				t, ok := schemas[name]
+-				if !ok {
++				if !ok || unsupportedAnthropicServerTool(t.Type) {
+ 					continue
+ 				}
+ 				loaded = append(loaded, map[string]any{
+diff --git a/backend/internal/pkg/apicompat/anthropic_tool_search_test.go b/backend/internal/pkg/apicompat/anthropic_tool_search_test.go
+index 76446588c..99cf8fd6e 100644
+--- a/backend/internal/pkg/apicompat/anthropic_tool_search_test.go
++++ b/backend/internal/pkg/apicompat/anthropic_tool_search_test.go
+@@ -48,6 +48,17 @@ const toolSearchAfterReveal = `{"model":"gpt-6-astra","max_tokens":64,
+   {"role":"assistant","content":[{"type":"tool_use","id":"toolu_search","name":"ToolSearch","input":{"query":"select:WebFetch","max_results":5}}]},
+   {"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_search","content":[{"type":"tool_reference","tool_name":"WebFetch"},{"type":"tool_reference","tool_name":"WebFetch"},{"type":"tool_reference","tool_name":"Unknown"}]}]}]}`
+ 
++func TestApplyNativeToolSearch_SkipsServerTools(t *testing.T) {
++	req := toolSearchTestRequest(t, toolSearchAfterReveal)
++	req.Tools = append([]AnthropicTool{{Name: "advisor", Type: "advisor_20260301"}}, req.Tools...)
++	req.Tools = append(req.Tools, AnthropicTool{Name: "Read"})
++	req.Messages[2].Content = json.RawMessage(`[{"type":"tool_result","tool_use_id":"toolu_search","content":[{"type":"tool_reference","tool_name":"advisor"},{"type":"tool_reference","tool_name":"WebFetch"}]}]`)
++	body := nativeToolSearchJSON(t, req)
++	require.JSONEq(t, `["function","tool_search","function"]`, gjson.GetBytes(body, "tools.#.type").Raw)
++	require.JSONEq(t, `["Bash","Read"]`, gjson.GetBytes(body, "tools.#.name").Raw)
++	require.JSONEq(t, `["WebFetch"]`, gjson.GetBytes(body, `input.#(type=="tool_search_output").tools.#.name`).Raw)
++}
++
+ func TestApplyNativeToolSearch_TopLevelToolsStableAcrossReveal(t *testing.T) {
+ 	before := nativeToolSearchJSON(t, toolSearchTestRequest(t, toolSearchBeforeReveal))
+ 	after := nativeToolSearchJSON(t, toolSearchTestRequest(t, toolSearchAfterReveal))
+diff --git a/backend/internal/pkg/apicompat/chatcompletions_anthropic_bridge.go b/backend/internal/pkg/apicompat/chatcompletions_anthropic_bridge.go
+index 183005308..8186e4682 100644
+--- a/backend/internal/pkg/apicompat/chatcompletions_anthropic_bridge.go
++++ b/backend/internal/pkg/apicompat/chatcompletions_anthropic_bridge.go
+@@ -323,6 +323,17 @@ func anthropicThinkingToReasoningContent(blocks []AnthropicContentBlock, hasTool
+ 	return strings.Join(parts, "\n")
+ }
+ 
++func unsupportedAnthropicServerTool(toolType string) bool {
++	switch toolType {
++	case "code_execution_20250522", "code_execution_20250825", "code_execution_20260120", "code_execution_20260521",
++		"web_fetch_20250910", "web_fetch_20260209", "web_fetch_20260309", "web_fetch_20260318",
++		"advisor_20260301",
++		"tool_search_tool_regex_20251119", "tool_search_tool_bm25_20251119":
++		return true
++	}
++	return false
++}
++
+ // anthropicToolsToChatTools maps Anthropic tool definitions to Chat Completions
+ // function tools. Identify server tools by type: client tools such as
+ // computer use can also omit input_schema.
+@@ -332,11 +343,7 @@ func anthropicToolsToChatTools(tools []AnthropicTool) []ChatTool {
+ 		if strings.HasPrefix(t.Type, "web_search") {
+ 			continue
+ 		}
+-		switch t.Type {
+-		case "code_execution_20250522", "code_execution_20250825", "code_execution_20260120", "code_execution_20260521",
+-			"web_fetch_20250910", "web_fetch_20260209", "web_fetch_20260309", "web_fetch_20260318",
+-			"advisor_20260301",
+-			"tool_search_tool_regex_20251119", "tool_search_tool_bm25_20251119":
++		if unsupportedAnthropicServerTool(t.Type) {
+ 			continue
+ 		}
+ 		out = append(out, ChatTool{

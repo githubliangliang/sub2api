@@ -1,0 +1,160 @@
+diff --git a/backend/internal/service/billing_service.go b/backend/internal/service/billing_service.go
+index f233a6496..94a52503b 100644
+--- a/backend/internal/service/billing_service.go
++++ b/backend/internal/service/billing_service.go
+@@ -812,6 +812,20 @@ func (s *BillingService) initFallbackPricing() {
+ 	// GLM-4.6 与 GLM-4.5 在 z.ai 国际版上定价一致；GLM-4.5 国内按 ¥0.8/¥2，汇率换算后约 $0.112/$0.28，与国际版 $0.6/$2.2 不同，本分支采用国际版 USD 口径与现有 Claude/GPT 一致。
+ 	// GLM-5.3 / GLM-5.2 与 GLM-5.1 在 z.ai 上同价。
+ 	// GLM-5.3-Flash 列表价 $0.15/$0.50（2026-09-09 前五折促销，此处按列表价，与其它模型口径一致）。
++	// GLM-5.4 与 GLM-5.3 在 z.ai 上同价；GLM-5.3-FlashX 列表价 $0.37/$1.25/$0.075
++	// （2026-12-08 核对 https://docs.z.ai/guides/overview/pricing）。
++	s.fallbackPrices["glm-5.4"] = &ModelPricing{
++		InputPricePerToken:     1.4e-6, // $1.40 per MTok
++		OutputPricePerToken:    4.4e-6, // $4.40 per MTok
++		CacheReadPricePerToken: 0.26e-6,
++		SupportsCacheBreakdown: false,
++	}
++	s.fallbackPrices["glm-5.3-flashx"] = &ModelPricing{
++		InputPricePerToken:     0.37e-6,  // $0.37 per MTok
++		OutputPricePerToken:    1.25e-6,  // $1.25 per MTok
++		CacheReadPricePerToken: 0.075e-6, // $0.075 per MTok
++		SupportsCacheBreakdown: false,
++	}
+ 	s.fallbackPrices["glm-5.3-flash"] = &ModelPricing{
+ 		InputPricePerToken:     0.15e-6, // $0.15 per MTok
+ 		OutputPricePerToken:    0.5e-6,  // $0.50 per MTok
+@@ -1360,10 +1374,19 @@ func (s *BillingService) getFallbackPricing(model string) *ModelPricing {
+ 	// 匹配策略：长 key 优先（具体模型 → 系列 / 厂商），未知型号不回退以避免误计价。
+ 	// 与 DeepSeek 一样采用"白名单"语义：未在本表命中的国产模型 alias 一律不返回兜底价。
+ 
+-	// 智谱 GLM（z.ai 公开 SKU：glm-5.3 / glm-5.3-flash / glm-5.2 / glm-5.1 / glm-5 / glm-5-turbo / glm-4.7 / glm-4.6 / glm-4.5 等）
++	// 智谱 GLM（z.ai 公开 SKU：glm-5.4 / glm-5.3-flashx / glm-5.3 / glm-5.3-flash / glm-5.2 / glm-5.1 / glm-5 / glm-5-turbo / glm-4.7 / glm-4.6 / glm-4.5 等）
+ 	// 匹配顺序：先判别最高 tier，再依次降级。
+ 	// 注意：带小数点的型号必须排在裸 "glm-5" 之前，否则会被 strings.Contains 抢走；
+-	// glm-5.3-flash 必须排在 glm-5.3 之前（前者包含后者子串）。
++	// glm-5.3-flash 必须排在 glm-5.3 之前（前者包含后者子串）；
++	// glm-5.4 与 glm-5.3-flashx 必须排在 glm-5.3-flash 与裸 glm-5 之前：
++	// 前者包含 "glm-5"，后者包含 "glm-5.3-flash"。glm-5.4-xxx 这类变体由
++	// Contains("glm-5.4") 自然覆盖，无需单独分支。
++	if strings.Contains(modelLower, "glm-5.4") {
++		return s.fallbackPrices["glm-5.4"]
++	}
++	if strings.Contains(modelLower, "glm-5.3-flashx") || strings.Contains(modelLower, "glm-5.3flashx") {
++		return s.fallbackPrices["glm-5.3-flashx"]
++	}
+ 	if strings.Contains(modelLower, "glm-5.3-flash") || strings.Contains(modelLower, "glm-5.3flash") {
+ 		return s.fallbackPrices["glm-5.3-flash"]
+ 	}
+diff --git a/backend/internal/service/billing_service_test.go b/backend/internal/service/billing_service_test.go
+index 004c9034e..3bb3890ef 100644
+--- a/backend/internal/service/billing_service_test.go
++++ b/backend/internal/service/billing_service_test.go
+@@ -225,6 +225,36 @@ func TestGetModelPricing_GLM52UsesOwnPrice(t *testing.T) {
+ 	require.InDelta(t, 0.26e-6, got.CacheReadPricePerToken, 1e-12)
+ }
+ 
++// 回归:glm-5.4 必须命中自己的兜底价,不能被 strings.Contains("glm-5") 抢成 glm-5 价。
++// 历史 bug:兜底表缺 glm-5.4 条目,使用记录按 $1.00/$3.20 计费,比官方 $1.40/$4.40 少收约 29%/27%。
++func TestGetModelPricing_GLM54UsesOwnPrice(t *testing.T) {
++	svc := newTestBillingService()
++
++	got, err := svc.GetModelPricing("glm-5.4")
++	require.NoError(t, err)
++	require.NotNil(t, got)
++
++	// 官方 z.ai 口径:与 glm-5.1–5.3 同价(见 TestGetFallbackPricing_FamilyMatching)。
++	require.InDelta(t, 1.4e-6, got.InputPricePerToken, 1e-12)
++	require.InDelta(t, 4.4e-6, got.OutputPricePerToken, 1e-12)
++	require.InDelta(t, 0.26e-6, got.CacheReadPricePerToken, 1e-12)
++}
++
++// 回归:glm-5.3-flashx 必须命中自己的兜底价,不能被 strings.Contains("glm-5.3-flash") 抢成 flash 价。
++// 历史 bug:兜底表缺 glm-5.3-flashx 条目,使用记录按 $0.15/$0.50 计费,比官方 $0.37/$1.25 少收约 60%。
++func TestGetModelPricing_GLM53FlashXUsesOwnPrice(t *testing.T) {
++	svc := newTestBillingService()
++
++	got, err := svc.GetModelPricing("glm-5.3-flashx")
++	require.NoError(t, err)
++	require.NotNil(t, got)
++
++	// 官方 z.ai 口径:GLM-5.3-FlashX 列表价(见 TestGetFallbackPricing_FamilyMatching)。
++	require.InDelta(t, 0.37e-6, got.InputPricePerToken, 1e-12)
++	require.InDelta(t, 1.25e-6, got.OutputPricePerToken, 1e-12)
++	require.InDelta(t, 0.075e-6, got.CacheReadPricePerToken, 1e-12)
++}
++
+ func TestGetModelPricing_UnknownClaudeModelFallsBackToSonnet(t *testing.T) {
+ 	svc := newTestBillingService()
+ 
+@@ -598,6 +628,20 @@ func TestGetFallbackPricing_FamilyMatching(t *testing.T) {
+ 		},
+ 
+ 		// ---- 智谱 GLM（z.ai USD 口径）----
++		{
++			name:              "glm 5.4 flagship",
++			model:             "glm-5.4",
++			expectedInput:     1.4e-6,
++			expectedOutput:    floatPtr(4.4e-6),
++			expectedCacheRead: floatPtr(0.26e-6),
++		},
++		{
++			name:              "glm 5.4 uppercase",
++			model:             "GLM-5.4",
++			expectedInput:     1.4e-6,
++			expectedOutput:    floatPtr(4.4e-6),
++			expectedCacheRead: floatPtr(0.26e-6),
++		},
+ 		{
+ 			name:              "glm 5.3 flagship",
+ 			model:             "glm-5.3",
+@@ -605,6 +649,13 @@ func TestGetFallbackPricing_FamilyMatching(t *testing.T) {
+ 			expectedOutput:    floatPtr(4.4e-6),
+ 			expectedCacheRead: floatPtr(0.26e-6),
+ 		},
++		{
++			name:              "glm 5.3 flashx",
++			model:             "glm-5.3-flashx",
++			expectedInput:     0.37e-6,
++			expectedOutput:    floatPtr(1.25e-6),
++			expectedCacheRead: floatPtr(0.075e-6),
++		},
+ 		{
+ 			name:              "glm 5.3 flash",
+ 			model:             "glm-5.3-flash",
+@@ -702,7 +753,14 @@ func TestGetFallbackPricing_FamilyMatching(t *testing.T) {
+ 			expectedInput:  0.1e-6,
+ 			expectedOutput: floatPtr(0.1e-6),
+ 		},
+-		// 关键：5.1 / 5.2 / 5.3 必须先于 5 匹配（避免被 glm-5 抢走）
++		// 关键：5.1 / 5.2 / 5.3 / 5.4 必须先于 5 匹配（避免被 glm-5 抢走）
++		{
++			name:              "glm 5.4 vs glm 5 ordering (verbatim 5.4)",
++			model:             "glm-5.4",
++			expectedInput:     1.4e-6, // = glm-5.4 价格（不是 glm-5 的 1e-6）
++			expectedOutput:    floatPtr(4.4e-6),
++			expectedCacheRead: floatPtr(0.26e-6),
++		},
+ 		{
+ 			name:              "glm 5.3-flash vs glm 5.3 ordering (verbatim 5.3-flash)",
+ 			model:             "glm-5.3-flash",
+@@ -710,6 +768,20 @@ func TestGetFallbackPricing_FamilyMatching(t *testing.T) {
+ 			expectedOutput:    floatPtr(0.5e-6),
+ 			expectedCacheRead: floatPtr(0.03e-6),
+ 		},
++		{
++			name:              "glm 5.3 flashx vs flash ordering",
++			model:             "GLM-5.3-FlashX",
++			expectedInput:     0.37e-6, // = glm-5.3-flashx 价格（不是 glm-5.3-flash 的 0.15e-6，更不是 glm-5 的 1e-6）
++			expectedOutput:    floatPtr(1.25e-6),
++			expectedCacheRead: floatPtr(0.075e-6),
++		},
++		{
++			name:              "glm 5.3 flash no space alias stays flash",
++			model:             "glm-5.3flash",
++			expectedInput:     0.15e-6, // 无空格别名仍解析为 glm-5.3-flash，不得被新分支抢走
++			expectedOutput:    floatPtr(0.5e-6),
++			expectedCacheRead: floatPtr(0.03e-6),
++		},
+ 		{
+ 			name:              "glm 5.3 vs glm 5 ordering (verbatim 5.3)",
+ 			model:             "glm-5.3",

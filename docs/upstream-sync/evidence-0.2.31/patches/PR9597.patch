@@ -1,0 +1,254 @@
+diff --git a/backend/internal/service/gateway_image_token_rate_test.go b/backend/internal/service/gateway_image_token_rate_test.go
+new file mode 100644
+index 000000000..2e2d65885
+--- /dev/null
++++ b/backend/internal/service/gateway_image_token_rate_test.go
+@@ -0,0 +1,125 @@
++//go:build unit
++
++package service
++
++import (
++	"testing"
++	"time"
++
++	"github.com/stretchr/testify/require"
++)
++
++func TestRecordUsageIndependentImageTokenRate(t *testing.T) {
++	const groupID int64 = 32
++	const model = "gpt-image-2"
++	for _, tc := range []struct {
++		name                                 string
++		openAI, independent, peak, multiTurn bool
++		rate                                 float64
++	}{
++		{name: "openai image edit", openAI: true, independent: true, rate: 1},
++		{name: "openai mixed turns", openAI: true, independent: true, multiTurn: true, rate: 1.5},
++		{name: "free image tokens", openAI: true, independent: true, rate: 0},
++		{name: "peak applies to non-image charges", openAI: true, independent: true, peak: true, rate: 0.25},
++		{name: "disabled keeps peak on all tokens", openAI: true, peak: true, rate: 1},
++		{name: "gemini image", independent: true, rate: 1},
++		{name: "gemini disabled", rate: 1},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			platform := PlatformGemini
++			if tc.openAI {
++				platform = PlatformOpenAI
++			}
++			group := &Group{
++				ID: groupID, Platform: platform, Status: StatusActive, Hydrated: true,
++				RateMultiplier:       0.4,
++				ImageRateIndependent: tc.independent,
++				ImageRateMultiplier:  tc.rate,
++			}
++			if tc.peak {
++				group.SubscriptionType = SubscriptionTypeSubscription
++				group.PeakRateEnabled = true
++				group.PeakStart, group.PeakEnd = "00:00", "23:59"
++				group.PeakRateMultiplier = 2
++			}
++			key := &APIKey{ID: 10, GroupID: &group.ID, Group: group}
++			account := &Account{ID: 11, Platform: platform, Type: AccountTypeAPIKey}
++			user := &User{ID: 12}
++			pricingAt := time.Date(2026, time.January, 12, 12, 0, 0, 0, time.UTC)
++			resolver := newOpenAITokenImageChannelPricingResolverForTest(t, groupID, model)
++			cache := resolver.channelService.cache.Load().(*channelCache)
++			cache.pricingByGroupModel[channelModelKey{groupID: groupID, model: model}] = &ChannelModelPricing{
++				Models: []string{model}, BillingMode: BillingModeToken,
++				InputPrice: f64p(5e-6), OutputPrice: f64p(12e-6), CacheReadPrice: f64p(2e-6),
++				ImageInputPrice: f64p(8e-6), ImageOutputPrice: f64p(30e-6),
++			}
++			logs := &openAIRecordUsageLogRepoStub{inserted: true}
++			users := &openAIRecordUsageUserRepoStub{}
++			subs := &openAIRecordUsageSubRepoStub{}
++			var imageInput float64
++			if tc.openAI {
++				svc := newOpenAIRecordUsageServiceForTest(logs, users, subs, nil)
++				svc.resolver = resolver
++				result := &OpenAIForwardResult{
++					RequestID: "image-rate", Model: model, ImageCount: 1, ImageEndpoint: !tc.multiTurn,
++					Usage: OpenAIUsage{InputTokens: 160, ImageInputTokens: 100, CacheReadInputTokens: 10, OutputTokens: 520, ImageOutputTokens: 500},
++				}
++				if tc.multiTurn {
++					result.TurnUsages = []OpenAIUsage{
++						{InputTokens: 60, CacheReadInputTokens: 10, OutputTokens: 20},
++						{InputTokens: 100, ImageInputTokens: 100, OutputTokens: 500, ImageOutputTokens: 500},
++					}
++				}
++				require.NoError(t, svc.RecordUsage(t.Context(), &OpenAIRecordUsageInput{
++					Result: result, APIKey: key, User: user, Account: account, PricingAt: pricingAt,
++				}))
++				imageInput = 100 * 8e-6
++			} else {
++				svc := newGatewayRecordUsageServiceForTest(logs, users, subs)
++				svc.resolver = resolver
++				require.NoError(t, svc.RecordUsage(t.Context(), &RecordUsageInput{
++					Result: &ForwardResult{
++						RequestID: "gemini-image-rate", Model: model, ImageCount: 1, ImageEndpoint: true,
++						Usage: ClaudeUsage{InputTokens: 50, CacheReadInputTokens: 10, OutputTokens: 520, ImageOutputTokens: 500},
++					},
++					APIKey: key, User: user, Account: account, PricingAt: pricingAt,
++				}))
++			}
++
++			textCost := 50*5e-6 + 20*12e-6 + 10*2e-6
++			imageCost := imageInput + 500*30e-6
++			textRate := 0.4
++			if tc.peak {
++				textRate *= 2
++			}
++			imageRate := textRate
++			if tc.independent {
++				imageRate = tc.rate
++			}
++			want := textCost*textRate + imageCost*imageRate
++			require.NotNil(t, logs.lastLog)
++			require.InDelta(t, imageInput, logs.lastLog.ImageInputCost, 1e-12)
++			require.InDelta(t, 500*30e-6, logs.lastLog.ImageOutputCost, 1e-12)
++			require.InDelta(t, textCost+imageCost, logs.lastLog.TotalCost, 1e-12)
++			require.InDelta(t, want, logs.lastLog.ActualCost, 1e-12)
++			require.InDelta(t, want, users.lastAmount, 1e-12)
++			require.InDelta(t, imageRate, logs.lastLog.RateMultiplier, 1e-12)
++		})
++	}
++}
++
++func TestImageTokenRateKeepsTextOnlyBillsAndIndependentZeroes(t *testing.T) {
++	key := &APIKey{Group: &Group{ImageRateIndependent: true, ImageRateMultiplier: 1.5}}
++	textOnly := &CostBreakdown{BillingMode: string(BillingModeToken), InputCost: 10, TotalCost: 10, ActualCost: 4}
++	applyIndependentImageTokenRate(key, textOnly, 0.4, 1.5)
++	require.Equal(t, 4.0, textOnly.ActualCost)
++	require.Equal(t, 0.4, imageUsageRateMultiplier(key, textOnly, 0.4, 1.5))
++
++	mixed := &CostBreakdown{
++		BillingMode: string(BillingModeToken), InputCost: 2, CacheCreationCost: 3, CacheReadCost: 4,
++		ImageInputCost: 1, ImageOutputCost: 3, TotalCost: 13,
++	}
++	applyIndependentImageTokenRate(key, mixed, 0, 1.5)
++	require.Equal(t, 6.0, mixed.ActualCost)
++	require.Equal(t, 13.0, mixed.TotalCost)
++}
+diff --git a/backend/internal/service/gateway_usage_billing.go b/backend/internal/service/gateway_usage_billing.go
+index 887883298..0e8c73fd3 100644
+--- a/backend/internal/service/gateway_usage_billing.go
++++ b/backend/internal/service/gateway_usage_billing.go
+@@ -1182,7 +1182,9 @@ func (s *GatewayService) calculateRecordUsageCost(
+ 		if !imageCountBillingApplies(apiKey, result.ImageEndpoint) {
+ 			if resolved := s.resolveChannelPricing(ctx, billingModel, apiKey); resolved != nil && resolved.Mode == BillingModeToken {
+ 				// resolved 来自分组价或渠道价，是管理员配置的最终价，不叠加上游端点价格倍数。
+-				return s.calculateTokenCost(ctx, result, apiKey, billingModel, multiplier, pricingAt)
++				cost := s.calculateTokenCost(ctx, result, apiKey, billingModel, multiplier, pricingAt)
++				applyIndependentImageTokenRate(apiKey, cost, multiplier, imageMultiplier)
++				return cost
+ 			}
+ 		}
+ 		return s.calculateImageCost(ctx, result, apiKey, billingModel, imageMultiplier)
+@@ -1619,8 +1621,8 @@ func (s *GatewayService) buildRecordUsageLog(
+ 		SubscriptionID:           optionalSubscriptionID(subscription),
+ 		CreatedAt:                time.Now(),
+ 	}
+-	if result.ImageCount > 0 && (cost == nil || cost.BillingMode != string(BillingModeToken)) {
+-		usageLog.RateMultiplier = imageMultiplier
++	if result.ImageCount > 0 {
++		usageLog.RateMultiplier = imageUsageRateMultiplier(apiKey, cost, multiplier, imageMultiplier)
+ 	}
+ 	if input.CyberBlocked {
+ 		usageLog.RequestType = RequestTypeCyberBlocked
+diff --git a/backend/internal/service/group.go b/backend/internal/service/group.go
+index 2b3e87db5..d4ef938a5 100644
+--- a/backend/internal/service/group.go
++++ b/backend/internal/service/group.go
+@@ -393,9 +393,9 @@ func NormalizePeakRateConfig(subscriptionType string, enabled bool, start, end s
+ }
+ 
+ // computePeakAwareMultipliers 把"基础 token 倍率 base"（已含系统/分组/用户级倍率，但不含高峰）
+-// 拆分为最终 token 倍率与图片按次倍率：图片按次倍率基于 base 现算、不受高峰影响；token 倍率在 base 上叠加高峰因子。
++// 拆分为最终 token 倍率与图片倍率。按张计费和开启独立倍率的生图 token 不叠加高峰因子。
+ // gateway_service.recordUsageCore 与 openai_gateway_service.RecordUsage 共用此函数，
+-// 锁死"高峰因子只乘入 token 倍率、图片按次倍率不受影响"这一叠加顺序——任何调换都会被 group_peak_rate_test 覆盖。
++// 未开启独立倍率的图片 token 沿用含高峰因子的 token 倍率。
+ func computePeakAwareMultipliers(apiKey *APIKey, base float64, now time.Time) (text, image float64) {
+ 	image = resolveImageRateMultiplier(apiKey, base)
+ 	peak := 1.0
+diff --git a/backend/internal/service/image_billing_multiplier.go b/backend/internal/service/image_billing_multiplier.go
+index 6b7172c2a..eaec20d1a 100644
+--- a/backend/internal/service/image_billing_multiplier.go
++++ b/backend/internal/service/image_billing_multiplier.go
+@@ -1,5 +1,7 @@
+ package service
+ 
++import "math"
++
+ func resolveImageRateMultiplier(apiKey *APIKey, effectiveGroupMultiplier float64) float64 {
+ 	if apiKey != nil && apiKey.Group != nil && apiKey.Group.ImageRateIndependent {
+ 		if apiKey.Group.ImageRateMultiplier < 0 {
+@@ -10,6 +12,34 @@ func resolveImageRateMultiplier(apiKey *APIKey, effectiveGroupMultiplier float64
+ 	return effectiveGroupMultiplier
+ }
+ 
++// Only split generated-image requests with priced image tokens. An image model
++// name alone must not switch a text-only bill to the independent multiplier.
++func independentImageTokenRateApplies(apiKey *APIKey, cost *CostBreakdown) bool {
++	return apiKey != nil && apiKey.Group != nil && apiKey.Group.ImageRateIndependent &&
++		cost != nil && cost.BillingMode == string(BillingModeToken) &&
++		(cost.ImageInputCost > 0 || cost.ImageOutputCost > 0)
++}
++
++// Apply the split after tier, time and reasoning prices have been resolved and
++// before adding search surcharges. TotalCost remains the unscaled upstream cost.
++func applyIndependentImageTokenRate(apiKey *APIKey, cost *CostBreakdown, tokenRate, imageRate float64) {
++	if !independentImageTokenRateApplies(apiKey, cost) {
++		return
++	}
++	nonImage := cost.InputCost + cost.OutputCost + cost.CacheCreationCost + cost.CacheReadCost
++	images := cost.ImageInputCost + cost.ImageOutputCost
++	cost.ActualCost = nonImage*math.Max(tokenRate, 0) + images*math.Max(imageRate, 0)
++}
++
++// Image-generation rows snapshot the active image rate. For mixed token bills
++// ActualCost includes the separately rated text and cache components.
++func imageUsageRateMultiplier(apiKey *APIKey, cost *CostBreakdown, tokenRate, imageRate float64) float64 {
++	if cost == nil || cost.BillingMode != string(BillingModeToken) || independentImageTokenRateApplies(apiKey, cost) {
++		return imageRate
++	}
++	return tokenRate
++}
++
+ func resolveVideoRateMultiplier(apiKey *APIKey, effectiveGroupMultiplier float64) float64 {
+ 	if apiKey != nil && apiKey.Group != nil && apiKey.Group.VideoRateIndependent {
+ 		if apiKey.Group.VideoRateMultiplier < 0 {
+diff --git a/backend/internal/service/openai_gateway_usage.go b/backend/internal/service/openai_gateway_usage.go
+index 214a2db26..f2c30bfdf 100644
+--- a/backend/internal/service/openai_gateway_usage.go
++++ b/backend/internal/service/openai_gateway_usage.go
+@@ -312,7 +312,7 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
+ 	if apiKey.GroupID != nil && apiKey.Group != nil {
+ 		multiplier = s.ResolveUserGroupRateMultiplier(ctx, user.ID, *apiKey.GroupID, apiKey.Group.RateMultiplier)
+ 	}
+-	// token 倍率叠加高峰因子（token 计费含图片 token，图片按次倍率不受影响）。
++	// token 倍率叠加高峰因子；独立生图倍率和图片按次倍率不受影响。
+ 	// 高峰因子按请求级 PricingAt 现算（与利润门 D 同源同刻，跨峰谷请求不中途
+ 	// 变价）；未装配 PricingAt 的路径回退记录时刻，保持既有行为。不并入上面的
+ 	// Resolve，以免污染 user:group 倍率缓存。
+@@ -563,8 +563,8 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
+ 	}
+ 	if isVideoUsage && (cost == nil || cost.BillingMode != string(BillingModeToken)) {
+ 		usageLog.RateMultiplier = videoMultiplier
+-	} else if result.ImageCount > 0 && (cost == nil || cost.BillingMode != string(BillingModeToken)) {
+-		usageLog.RateMultiplier = imageMultiplier
++	} else if result.ImageCount > 0 {
++		usageLog.RateMultiplier = imageUsageRateMultiplier(apiKey, cost, multiplier, imageMultiplier)
+ 	} else {
+ 		usageLog.RateMultiplier = multiplier
+ 	}
+@@ -782,6 +782,9 @@ func (s *OpenAIGatewayService) calculateOpenAIRecordUsageCost(
+ 			lastErr = err
+ 		}
+ 	}
++	if result != nil && result.ImageCount > 0 {
++		applyIndependentImageTokenRate(apiKey, tokenCost, multiplier, imageMultiplier)
++	}
+ 	// Search surcharge is additive. Never let a zero/default search cost mask a
+ 	// real token-pricing failure for requests that attempted token billing.
+ 	searchCost := (*CostBreakdown)(nil)

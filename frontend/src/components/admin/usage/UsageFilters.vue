@@ -84,11 +84,11 @@
                 </div>
               </div>
 
-              <div v-if="mode === 'ranking'" data-test="advanced-filter-request-type" class="min-w-0">
+              <div v-if="mode === 'ranking' || mode === 'cleanup'" data-test="advanced-filter-request-type" class="min-w-0">
                 <label class="input-label">{{ t('usage.type') }}</label>
                 <Select v-model="filters.request_type" :options="requestTypeOptions" @change="emitChange" />
               </div>
-              <div v-if="mode === 'ranking'" class="min-w-0">
+              <div v-if="mode === 'ranking' || mode === 'cleanup'" class="min-w-0">
                 <label class="input-label">{{ t('admin.usage.billingType') }}</label>
                 <Select v-model="filters.billing_type" :options="billingTypeOptions" @change="emitChange" />
               </div>
@@ -165,8 +165,9 @@ interface Props {
    * usage 模式:用量明细。隐藏类型/计费类型/计费模式/上游模型审计
    * errors 模式:显示错误类型+状态码(错误请求 tab 用)
    * ranking 模式:显示类型/计费类型,隐藏清理/导出按钮(用户排行 tab 用)
+   * cleanup 模式:只显示清理接口支持的筛选项(清理弹窗用)
    */
-  mode?: 'usage' | 'errors' | 'ranking'
+  mode?: 'usage' | 'errors' | 'ranking' | 'cleanup'
   /** 嵌入统一卡片内使用：去掉自身卡片外观 */
   flat?: boolean
 }
@@ -265,7 +266,7 @@ const advancedFilterCount = computed(() => {
   if (filters.value.user_id) count++
   if (filters.value.api_key_id) count++
   if (filters.value.account_id) count++
-  if (props.mode === 'ranking') {
+  if (props.mode === 'ranking' || props.mode === 'cleanup') {
     if (filters.value.request_type != null) count++
     if (filters.value.billing_type != null) count++
   }

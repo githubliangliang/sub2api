@@ -1,0 +1,221 @@
+diff --git a/backend/internal/handler/admin/openai_oauth_handler.go b/backend/internal/handler/admin/openai_oauth_handler.go
+index 6812feeba..a38c408c9 100644
+--- a/backend/internal/handler/admin/openai_oauth_handler.go
++++ b/backend/internal/handler/admin/openai_oauth_handler.go
+@@ -515,7 +515,6 @@ func (h *OpenAIOAuthHandler) QueryQuota(c *gin.Context) {
+ 		response.ErrorFrom(c, err)
+ 		return
+ 	}
+-	service.NotifyOpenAIAutoResetCredit(accountID)
+ 	response.Success(c, usage)
+ }
+ 
+@@ -550,8 +549,6 @@ func (h *OpenAIOAuthHandler) RefreshQuota(c *gin.Context) {
+ 		response.Error(c, http.StatusInternalServerError, "openai quota query returned an empty result")
+ 		return
+ 	}
+-	service.NotifyOpenAIAutoResetCredit(accountID)
+-
+ 	refreshResponse := openAIQuotaRefreshResponse{OpenAIQuotaUsage: *usage}
+ 	if err := h.quotaService.CacheCreditsSnapshot(c.Request.Context(), accountID, usage); err != nil {
+ 		slog.Warn("openai_quota_credits_cache_persist_failed", "account_id", accountID, "error", err)
+diff --git a/backend/internal/handler/admin/openai_oauth_handler_reset_quota_test.go b/backend/internal/handler/admin/openai_oauth_handler_reset_quota_test.go
+index 90304b72d..48740bad8 100644
+--- a/backend/internal/handler/admin/openai_oauth_handler_reset_quota_test.go
++++ b/backend/internal/handler/admin/openai_oauth_handler_reset_quota_test.go
+@@ -8,7 +8,9 @@ import (
+ 	"errors"
+ 	"net/http"
+ 	"net/http/httptest"
++	"sync/atomic"
+ 	"testing"
++	"testing/synctest"
+ 
+ 	"github.com/gin-gonic/gin"
+ 	"github.com/stretchr/testify/require"
+@@ -385,6 +387,53 @@ func TestOpenAIResetQuota_PostProcessingSurvivesClientCancellation(t *testing.T)
+ 	require.Equal(t, 1, adminService.calls)
+ }
+ 
++type quotaReadAutoResetRepo struct {
++	service.AccountRepository
++	evaluations atomic.Int32
++}
++
++func (r *quotaReadAutoResetRepo) GetByID(context.Context, int64) (*service.Account, error) {
++	r.evaluations.Add(1)
++	return nil, nil
++}
++
++func TestQuotaReadsDoNotScheduleAutoRedemption(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++	for _, method := range []string{http.MethodGet, http.MethodPost} {
++		t.Run(method, func(t *testing.T) {
++			synctest.Test(t, func(t *testing.T) {
++				repo := &quotaReadAutoResetRepo{}
++				worker := service.NewOpenAIQuotaAutoResetService(repo, &service.OpenAIQuotaService{}, nil, &service.IdempotencyCoordinator{}, nil, nil, nil)
++				worker.Start()
++				defer worker.Stop()
++				quota := successfulOpenAIQuotaWorkflowStub()
++				handler := &OpenAIOAuthHandler{quotaService: quota}
++				if method == http.MethodPost {
++					status, envelope := performOpenAIQuotaRefreshRequest(t, handler)
++					require.Equal(t, http.StatusOK, status)
++					require.True(t, envelope.Data.CachePersisted)
++					require.Equal(t, 1, quota.creditsCacheCalls)
++				} else {
++					rec := httptest.NewRecorder()
++					c, _ := gin.CreateTestContext(rec)
++					c.Request = httptest.NewRequest(http.MethodGet, "/admin/openai/accounts/42/quota", nil)
++					c.Params = gin.Params{{Key: "id", Value: "42"}}
++					handler.QueryQuota(c)
++					require.Equal(t, http.StatusOK, rec.Code)
++					require.Zero(t, quota.cacheCalls)
++				}
++				synctest.Wait()
++				require.Equal(t, 1, quota.queryCalls)
++				require.Zero(t, quota.resetCalls)
++				require.Zero(t, repo.evaluations.Load(), "a quota read must not enqueue an automatic reset")
++				worker.Notify(42)
++				synctest.Wait()
++				require.EqualValues(t, 1, repo.evaluations.Load(), "the background worker is still active")
++			})
++		})
++	}
++}
++
+ func TestOpenAIRefreshQuota_PersistsSnapshot(t *testing.T) {
+ 	quota := successfulOpenAIQuotaWorkflowStub()
+ 	handler := &OpenAIOAuthHandler{
+diff --git a/backend/internal/service/openai_quota_auto_reset.go b/backend/internal/service/openai_quota_auto_reset.go
+index 0b9993f42..483259f53 100644
+--- a/backend/internal/service/openai_quota_auto_reset.go
++++ b/backend/internal/service/openai_quota_auto_reset.go
+@@ -864,11 +864,6 @@ func notifyOpenAIAutoReset(accountID int64) {
+ 	}
+ }
+ 
+-// NotifyOpenAIAutoResetCredit 供额度查询入口发送轻量信号；不执行同步上游请求。
+-func NotifyOpenAIAutoResetCredit(accountID int64) {
+-	notifyOpenAIAutoReset(accountID)
+-}
+-
+ // openAIAutoResetSchedulerNotifiedAt 记录调度热路径最近一次为某账号发出通知的时间。
+ var openAIAutoResetSchedulerNotifiedAt sync.Map // accountID(int64) -> time.Time
+ 
+diff --git a/backend/internal/service/openai_quota_auto_reset_config.go b/backend/internal/service/openai_quota_auto_reset_config.go
+index 28d9b48b9..a69633d71 100644
+--- a/backend/internal/service/openai_quota_auto_reset_config.go
++++ b/backend/internal/service/openai_quota_auto_reset_config.go
+@@ -42,7 +42,8 @@ func ResolveOpenAIAutoResetCreditConfig(account *Account) OpenAIAutoResetCreditC
+ 	if !isOpenAIAutoResetCreditAccount(account) || account.Extra == nil {
+ 		return config
+ 	}
+-	config.Enabled = resolveAccountExtraBool(account.Extra, OpenAIAutoResetCreditEnabledExtraKey)
++	// 和管理端开关及写入校验保持一致，旧数据中的字符串或数字不能授权自动消费。
++	config.Enabled, _ = account.Extra[OpenAIAutoResetCreditEnabledExtraKey].(bool)
+ 	config.Disabled5h = resolveAccountExtraBool(account.Extra, OpenAIAutoResetCredit5hDisabledExtraKey)
+ 	config.Disabled7d = resolveAccountExtraBool(account.Extra, OpenAIAutoResetCredit7dDisabledExtraKey)
+ 	if value, ok := resolveAccountExtraNumber(account.Extra, OpenAIAutoResetCredit5hThresholdExtraKey); ok && isValidOpenAIAutoResetThreshold(value) {
+diff --git a/backend/internal/service/openai_quota_auto_reset_test.go b/backend/internal/service/openai_quota_auto_reset_test.go
+index 176b95209..49b98aabb 100644
+--- a/backend/internal/service/openai_quota_auto_reset_test.go
++++ b/backend/internal/service/openai_quota_auto_reset_test.go
+@@ -565,6 +565,20 @@ func (r *autoResetTestAccountRepo) stateForTest() *OpenAIAutoResetCreditState {
+ 	return openAIAutoResetStateFromExtra(r.account.Extra)
+ }
+ 
++func TestAutoResetCreditRequiresExplicitBooleanOptIn(t *testing.T) {
++	for _, enabled := range []any{nil, false, "true", "1", 1, float64(1), json.Number("1"), true} {
++		svc, repo, quota := newResetThresholdTestFixture(t, nil, 1)
++		quota.usage.autoResetCandidates = []openAIAutoResetCreditCandidate{{ID: "credit", ExpiresAt: time.Now().Add(time.Hour).Format(time.RFC3339)}}
++		repo.setExtraForTest(OpenAIAutoResetCreditEnabledExtraKey, enabled)
++		require.NoError(t, svc.evaluateAccount(t.Context(), 501))
++		if enabled == true {
++			require.EqualValues(t, 1, quota.resetCalls.Load())
++		} else {
++			require.Zero(t, quota.resetCalls.Load(), "UI shows auto-reset off for %T(%v)", enabled, enabled)
++		}
++	}
++}
++
+ func TestOpenAIQuotaAutoResetService_ResetThresholdSkipsRequeryWhileNoCreditIsFresh(t *testing.T) {
+ 	now := time.Now().UTC()
+ 	service, repo, quota := newResetThresholdTestFixture(t, &OpenAIAutoResetCreditState{
+diff --git a/backend/internal/service/openai_quota_service.go b/backend/internal/service/openai_quota_service.go
+index 5aa820265..69dbe0b78 100644
+--- a/backend/internal/service/openai_quota_service.go
++++ b/backend/internal/service/openai_quota_service.go
+@@ -482,6 +482,17 @@ func (s *OpenAIQuotaService) resetCredit(ctx context.Context, accountID int64, c
+ 		if creditID != "" {
+ 			body["credit_id"] = creditID
+ 		}
++		if targeted {
++			// Credentials and agent tasks may take time to prepare. Recheck the
++			// parent's opt-in before every automatic attempt, including retries.
++			account, err := s.accountRepo.GetByID(callCtx, accountID)
++			if err != nil {
++				return nil, fmt.Errorf("recheck automatic reset configuration: %w", err)
++			}
++			if !ResolveOpenAIAutoResetCreditConfig(account).Enabled || !account.IsActive() || !account.Schedulable {
++				return nil, infraerrors.Conflict("OPENAI_AUTO_RESET_DISABLED", "automatic credit reset is no longer enabled for this account")
++			}
++		}
+ 		resp, err := client.R().
+ 			SetContext(callCtx).
+ 			SetHeaders(headers).
+diff --git a/backend/internal/service/openai_quota_spark_window_test.go b/backend/internal/service/openai_quota_spark_window_test.go
+index 59d5287fc..d5c5b400a 100644
+--- a/backend/internal/service/openai_quota_spark_window_test.go
++++ b/backend/internal/service/openai_quota_spark_window_test.go
+@@ -13,6 +13,7 @@ import (
+ 	"net/http/httptest"
+ 	"net/url"
+ 	"strings"
++	"sync/atomic"
+ 	"testing"
+ 	"time"
+ 
+@@ -191,9 +192,41 @@ func TestResetCreditShadowRejected(t *testing.T) {
+ 		"shadow ResetCredit 应映射为 409 Conflict 而非 500")
+ }
+ 
++func TestAutoResetRechecksOptInBeforeConsumption(t *testing.T) {
++	account := &Account{
++		ID: 203, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusActive, Schedulable: true,
++		Credentials: map[string]any{"chatgpt_account_id": "account-targeted"},
++		Extra:       map[string]any{OpenAIAutoResetCreditEnabledExtraKey: true},
++	}
++	repo := &stubQuotaAccountRepo{accounts: map[int64]*Account{account.ID: account}}
++	tokens := &stubQuotaTokenCache{tokens: map[string]string{OpenAITokenCacheKey(account): "fake-token"}}
++	var posts atomic.Int32
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		w.Header().Set("content-type", "application/json")
++		if r.Method == http.MethodPost {
++			posts.Add(1)
++		}
++		_, _ = w.Write([]byte(`{"code":"ok","windows_reset":1}`))
++	}))
++	defer srv.Close()
++	factory := func(proxy string) (*req.Client, error) {
++		// The administrator disables automatic use while the client is being prepared.
++		account.Extra[OpenAIAutoResetCreditEnabledExtraKey] = false
++		return newQuotaRedirectingFactory(srv)(proxy)
++	}
++	svc := NewOpenAIQuotaService(repo, nil, NewOpenAITokenProvider(repo, tokens, nil), factory, nil)
++	_, err := svc.ResetCreditTargeted(withOpenAIAutoResetContext(t.Context()), account.ID, "credit-123", "redeem-456")
++	require.Zero(t, posts.Load())
++	require.Error(t, err)
++	_, err = svc.ResetCredit(t.Context(), account.ID)
++	require.NoError(t, err)
++	require.EqualValues(t, 1, posts.Load(), "explicit manual redemption remains available")
++}
++
+ func TestResetCreditTargetedSendsStableCreditAndRedeemIDs(t *testing.T) {
+ 	account := &Account{
+-		ID: 203, Platform: PlatformOpenAI, Type: AccountTypeOAuth,
++		ID: 203, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusActive, Schedulable: true,
++		Extra:       map[string]any{OpenAIAutoResetCreditEnabledExtraKey: true},
+ 		Credentials: map[string]any{"chatgpt_account_id": "account-targeted"},
+ 	}
+ 	repo := &stubQuotaAccountRepo{accounts: map[int64]*Account{account.ID: account}}

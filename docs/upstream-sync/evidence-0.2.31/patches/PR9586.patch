@@ -1,0 +1,186 @@
+diff --git a/backend/internal/pkg/antigravity/client.go b/backend/internal/pkg/antigravity/client.go
+index b147e5b24..e42cfe7e3 100644
+--- a/backend/internal/pkg/antigravity/client.go
++++ b/backend/internal/pkg/antigravity/client.go
+@@ -231,6 +231,8 @@ func TierIDToPlanType(tierID string) string {
+ 	switch strings.ToLower(strings.TrimSpace(tierID)) {
+ 	case "free-tier":
+ 		return "Free"
++	case "g1-plus-tier":
++		return "Plus"
+ 	case "g1-pro-tier":
+ 		return "Pro"
+ 	case "g1-ultra-tier":
+@@ -239,7 +241,7 @@ func TierIDToPlanType(tierID string) string {
+ 		if tierID == "" {
+ 			return "Free"
+ 		}
+-		// Google 新增的细分档位（如 g1-ultra-lite-tier、g1-pro-plus-tier）仍归入 Ultra / Pro。
++		// Google 新增的细分档位（如 g1-ultra-lite-tier、g1-pro-plus-tier、g1-plus-*-tier）仍归入 Ultra / Pro / Plus。
+ 		if plan := paidPlanFromTierID(tierID); plan != "" {
+ 			return plan
+ 		}
+@@ -247,7 +249,7 @@ func TierIDToPlanType(tierID string) string {
+ 	}
+ }
+ 
+-// paidPlanFromTierID 识别 g1-ultra-*-tier / g1-pro-*-tier 形式的付费档位 ID，未知时返回空串。
++// paidPlanFromTierID 识别 g1-ultra-*-tier / g1-pro-*-tier / g1-plus-*-tier 形式的付费档位 ID，未知时返回空串。
+ func paidPlanFromTierID(tierID string) string {
+ 	id := strings.ToLower(strings.TrimSpace(tierID))
+ 	if !strings.HasSuffix(id, "-tier") {
+@@ -258,6 +260,8 @@ func paidPlanFromTierID(tierID string) string {
+ 		return "Ultra"
+ 	case strings.HasPrefix(id, "g1-pro-"):
+ 		return "Pro"
++	case strings.HasPrefix(id, "g1-plus-"):
++		return "Plus"
+ 	default:
+ 		return ""
+ 	}
+@@ -266,7 +270,7 @@ func paidPlanFromTierID(tierID string) string {
+ // IsPaidPlanType 判断账号记录的 plan_type 是否为付费套餐，兼容旧记录里直接保存的档位 ID。
+ func IsPaidPlanType(planType string) bool {
+ 	switch strings.ToLower(strings.TrimSpace(planType)) {
+-	case "pro", "ultra":
++	case "plus", "pro", "ultra":
+ 		return true
+ 	}
+ 	return paidPlanFromTierID(planType) != ""
+diff --git a/backend/internal/pkg/antigravity/client_test.go b/backend/internal/pkg/antigravity/client_test.go
+index b6a342788..2f2af2490 100644
+--- a/backend/internal/pkg/antigravity/client_test.go
++++ b/backend/internal/pkg/antigravity/client_test.go
+@@ -259,6 +259,9 @@ func TestTierIDToPlanType(t *testing.T) {
+ 		want   string
+ 	}{
+ 		{"free-tier", "Free"},
++		{"g1-plus-tier", "Plus"},
++		{"g1-plus-lite-tier", "Plus"},
++		{"G1-Plus-Tier", "Plus"},
+ 		{"g1-pro-tier", "Pro"},
+ 		{"g1-ultra-tier", "Ultra"},
+ 		{"g1-ultra-lite-tier", "Ultra"},
+@@ -276,6 +279,35 @@ func TestTierIDToPlanType(t *testing.T) {
+ 	}
+ }
+ 
++func TestIsPaidPlanType(t *testing.T) {
++	tests := []struct {
++		planType string
++		want     bool
++	}{
++		{"Plus", true},
++		{" plus ", true},
++		{"Pro", true},
++		{"Ultra", true},
++		{"g1-plus-tier", true},
++		{"g1-plus-lite-tier", true},
++		{"g1-pro-tier", true},
++		{"g1-pro-plus-tier", true},
++		{"g1-ultra-tier", true},
++		{"g1-ultra-lite-tier", true},
++		{"Free", false},
++		{"free-tier", false},
++		{"Abnormal", false},
++		{"", false},
++	}
++	for _, tt := range tests {
++		t.Run(tt.planType, func(t *testing.T) {
++			if got := IsPaidPlanType(tt.planType); got != tt.want {
++				t.Errorf("IsPaidPlanType(%q) = %v, want %v", tt.planType, got, tt.want)
++			}
++		})
++	}
++}
++
+ // ---------------------------------------------------------------------------
+ // NewClient
+ // ---------------------------------------------------------------------------
+diff --git a/backend/internal/service/antigravity_quota_fetcher.go b/backend/internal/service/antigravity_quota_fetcher.go
+index 2b7216a7e..3b3b2e9fc 100644
+--- a/backend/internal/service/antigravity_quota_fetcher.go
++++ b/backend/internal/service/antigravity_quota_fetcher.go
+@@ -125,7 +125,7 @@ func (f *AntigravityQuotaFetcher) fetchSubscriptionTier(ctx context.Context, cli
+ 	return raw, normalized, loadResp
+ }
+ 
+-// normalizeTier 将原始 tier 字符串归一化为 FREE/PRO/ULTRA/UNKNOWN
++// normalizeTier 将原始 tier 字符串归一化为 FREE/PLUS/PRO/ULTRA/UNKNOWN
+ func normalizeTier(raw string) string {
+ 	if raw == "" {
+ 		return ""
+@@ -136,6 +136,8 @@ func normalizeTier(raw string) string {
+ 		return "ULTRA"
+ 	case strings.Contains(lower, "pro"):
+ 		return "PRO"
++	case strings.Contains(lower, "plus"):
++		return "PLUS"
+ 	case strings.Contains(lower, "free"):
+ 		return "FREE"
+ 	default:
+diff --git a/backend/internal/service/antigravity_quota_fetcher_test.go b/backend/internal/service/antigravity_quota_fetcher_test.go
+index 2244777fd..ebdc381e6 100644
+--- a/backend/internal/service/antigravity_quota_fetcher_test.go
++++ b/backend/internal/service/antigravity_quota_fetcher_test.go
+@@ -29,9 +29,12 @@ func TestNormalizeTier(t *testing.T) {
+ 	}{
+ 		{name: "empty string", raw: "", expected: ""},
+ 		{name: "free-tier", raw: "free-tier", expected: "FREE"},
++		{name: "g1-plus-tier", raw: "g1-plus-tier", expected: "PLUS"},
+ 		{name: "g1-pro-tier", raw: "g1-pro-tier", expected: "PRO"},
++		{name: "g1-pro-plus-tier stays PRO", raw: "g1-pro-plus-tier", expected: "PRO"},
+ 		{name: "g1-ultra-tier", raw: "g1-ultra-tier", expected: "ULTRA"},
+ 		{name: "unknown-something", raw: "unknown-something", expected: "UNKNOWN"},
++		{name: "Google AI Plus contains plus keyword", raw: "Google AI Plus", expected: "PLUS"},
+ 		{name: "Google AI Pro contains pro keyword", raw: "Google AI Pro", expected: "PRO"},
+ 		{name: "case insensitive FREE", raw: "FREE-TIER", expected: "FREE"},
+ 		{name: "case insensitive Ultra", raw: "Ultra Plan", expected: "ULTRA"},
+diff --git a/backend/internal/service/antigravity_rate_limit_test.go b/backend/internal/service/antigravity_rate_limit_test.go
+index d81219a1d..8363db938 100644
+--- a/backend/internal/service/antigravity_rate_limit_test.go
++++ b/backend/internal/service/antigravity_rate_limit_test.go
+@@ -1085,6 +1085,10 @@ func TestResolveAntigravityForwardBaseURL(t *testing.T) {
+ 		account *Account
+ 		want    string
+ 	}{
++		{
++			name: "plus defaults to daily", account: &Account{Credentials: map[string]any{"plan_type": " Plus "}},
++			want: dailyURL,
++		},
+ 		{
+ 			name: "pro defaults to daily", account: &Account{Credentials: map[string]any{"plan_type": " Pro "}},
+ 			want: dailyURL,
+@@ -1093,6 +1097,10 @@ func TestResolveAntigravityForwardBaseURL(t *testing.T) {
+ 			name: "ultra defaults to daily", account: &Account{Credentials: map[string]any{"plan_type": "ULTRA"}},
+ 			want: dailyURL,
+ 		},
++		{
++			name: "stored plus tier id defaults to daily", account: &Account{Credentials: map[string]any{"plan_type": "g1-plus-tier"}},
++			want: dailyURL,
++		},
+ 		{
+ 			name: "stored ultra tier id defaults to daily", account: &Account{Credentials: map[string]any{"plan_type": "g1-ultra-lite-tier"}},
+ 			want: dailyURL,
+diff --git a/backend/internal/service/antigravity_subscription_test.go b/backend/internal/service/antigravity_subscription_test.go
+index 5e8c32a35..40752f7d3 100644
+--- a/backend/internal/service/antigravity_subscription_test.go
++++ b/backend/internal/service/antigravity_subscription_test.go
+@@ -47,6 +47,17 @@ func TestNormalizeAntigravitySubscription_NoIneligible(t *testing.T) {
+ 	assert.Empty(t, result.SubscriptionStatus)
+ }
+ 
++func TestNormalizeAntigravitySubscription_PlusTier(t *testing.T) {
++	resp := &antigravity.LoadCodeAssistResponse{
++		PaidTier: &antigravity.PaidTierInfo{ID: "g1-plus-tier"},
++	}
++
++	result := NormalizeAntigravitySubscription(resp)
++
++	assert.Equal(t, "Plus", result.PlanType)
++	assert.Empty(t, result.SubscriptionStatus)
++}
++
+ func TestNormalizeAntigravitySubscription_NilResponse(t *testing.T) {
+ 	result := NormalizeAntigravitySubscription(nil)
+ 	assert.Equal(t, "Free", result.PlanType)

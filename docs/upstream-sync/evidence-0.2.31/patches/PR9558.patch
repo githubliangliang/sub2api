@@ -1,0 +1,3655 @@
+diff --git a/backend/internal/pkg/anthropicfp/dateline.go b/backend/internal/pkg/anthropicfp/dateline.go
+index ab0776558..d3e96154f 100644
+--- a/backend/internal/pkg/anthropicfp/dateline.go
++++ b/backend/internal/pkg/anthropicfp/dateline.go
+@@ -10,13 +10,17 @@
+ package anthropicfp
+ 
+ import (
++	"bytes"
++	"cmp"
++	"encoding/json"
+ 	"fmt"
+ 	"regexp"
++	"slices"
+ 	"sort"
+ 	"strings"
++	"unsafe"
+ 
+ 	"github.com/tidwall/gjson"
+-	"github.com/tidwall/sjson"
+ )
+ 
+ // datelineRegexes matches the fingerprinted sentence with any of the four
+@@ -191,54 +195,121 @@ func normalizeSystemReminderScopedText(text string) (string, []DatelineHit) {
+ // The function is a pure transform: it never modifies the input slice, and if
+ // no rewrite is needed it returns the original slice (identity), a nil hit
+ // slice, and changed=false.
++type datelineSpanEdit struct {
++	start       int
++	end         int
++	originalRaw string
++	replacement []byte
++}
++
++func encodeDatelineJSONString(s string) []byte {
++	for i := 0; i < len(s); i++ {
++		if s[i] < ' ' || s[i] > 0x7f || s[i] == '"' || s[i] == '\\' {
++			encoded, _ := json.Marshal(s)
++			return encoded
++		}
++	}
++	buf := make([]byte, 0, len(s)+2)
++	buf = append(buf, '"')
++	buf = append(buf, s...)
++	return append(buf, '"')
++}
++
++func applyDatelineSpanEdits(body []byte, edits []datelineSpanEdit) ([]byte, bool) {
++	if len(edits) == 0 {
++		return body, false
++	}
++	cmpStart := func(a, b datelineSpanEdit) int { return cmp.Compare(a.start, b.start) }
++	if !slices.IsSortedFunc(edits, cmpStart) {
++		slices.SortFunc(edits, cmpStart)
++	}
++	newLen := len(body)
++	last := 0
++	for _, edit := range edits {
++		spanLen := edit.end - edit.start
++		if edit.start <= 0 || edit.start < last || edit.end > len(body) ||
++			spanLen != len(edit.originalRaw) || string(body[edit.start:edit.end]) != edit.originalRaw {
++			return body, false
++		}
++		newLen += len(edit.replacement) - spanLen
++		last = edit.end
++	}
++	out := make([]byte, 0, newLen)
++	last = 0
++	for _, edit := range edits {
++		out = append(out, body[last:edit.start]...)
++		out = append(out, edit.replacement...)
++		last = edit.end
++	}
++	out = append(out, body[last:]...)
++	return out, true
++}
++
++var (
++	datelineLiteralGateBytes = []byte("date is ")
++	datelineUnicodeEscLower  = []byte(`\u`)
++	datelineUnicodeEscUpper  = []byte(`\U`)
++)
++
++func parseDatelineJSONView(body []byte) gjson.Result {
++	if len(body) == 0 {
++		return gjson.Result{}
++	}
++	return gjson.Parse(unsafe.String(unsafe.SliceData(body), len(body)))
++}
++
+ func NormalizeDateline(body []byte) ([]byte, []DatelineHit, bool) {
+ 	if len(body) == 0 {
+ 		return body, nil, false
+ 	}
+-	out := body
++	if !bytes.Contains(body, datelineLiteralGateBytes) &&
++		!bytes.Contains(body, datelineUnicodeEscLower) &&
++		!bytes.Contains(body, datelineUnicodeEscUpper) {
++		return body, nil, false
++	}
++	root := parseDatelineJSONView(body)
+ 	var hits []DatelineHit
+-	changed := false
++	var edits []datelineSpanEdit
++	recordEdit := func(target gjson.Result, normalized string, textHits []DatelineHit) {
++		if target.Index <= 0 || len(target.Raw) == 0 {
++			return
++		}
++		edits = append(edits, datelineSpanEdit{
++			start:       target.Index,
++			end:         target.Index + len(target.Raw),
++			originalRaw: target.Raw,
++			replacement: encodeDatelineJSONString(normalized),
++		})
++		hits = append(hits, textHits...)
++	}
+ 
+-	sys := gjson.GetBytes(out, "system")
++	sys := root.Get("system")
+ 	if sys.Exists() {
+ 		switch {
+ 		case sys.Type == gjson.String:
+ 			normalized, sysHits := NormalizeText(sys.String())
+ 			if normalized != sys.String() {
+-				if next, err := sjson.SetBytes(out, "system", normalized); err == nil {
+-					out = next
+-					changed = true
+-					hits = append(hits, sysHits...)
+-				}
++				recordEdit(sys, normalized, sysHits)
+ 			}
+ 		case sys.IsArray():
+-			idx := 0
+ 			sys.ForEach(func(_, item gjson.Result) bool {
+ 				if item.Get("type").String() == "text" {
+ 					t := item.Get("text")
+ 					if t.Exists() && t.Type == gjson.String {
+ 						normalized, textHits := NormalizeText(t.String())
+ 						if normalized != t.String() {
+-							path := fmt.Sprintf("system.%d.text", idx)
+-							if next, err := sjson.SetBytes(out, path, normalized); err == nil {
+-								out = next
+-								changed = true
+-								hits = append(hits, textHits...)
+-							}
++							recordEdit(t, normalized, textHits)
+ 						}
+ 					}
+ 				}
+-				idx++
+ 				return true
+ 			})
+ 		}
+ 	}
+ 
+-	messages := gjson.GetBytes(out, "messages")
++	messages := root.Get("messages")
+ 	if messages.IsArray() {
+-		msgIdx := -1
+ 		messages.ForEach(func(_, msg gjson.Result) bool {
+-			msgIdx++
+ 			content := msg.Get("content")
+ 			if !content.Exists() {
+ 				return true
+@@ -247,17 +318,10 @@ func NormalizeDateline(body []byte) ([]byte, []DatelineHit, bool) {
+ 			case content.Type == gjson.String:
+ 				normalized, contentHits := normalizeSystemReminderScopedText(content.String())
+ 				if normalized != content.String() {
+-					path := fmt.Sprintf("messages.%d.content", msgIdx)
+-					if next, err := sjson.SetBytes(out, path, normalized); err == nil {
+-						out = next
+-						changed = true
+-						hits = append(hits, contentHits...)
+-					}
++					recordEdit(content, normalized, contentHits)
+ 				}
+ 			case content.IsArray():
+-				contentIdx := -1
+ 				content.ForEach(func(_, block gjson.Result) bool {
+-					contentIdx++
+ 					if block.Get("type").String() != "text" {
+ 						return true
+ 					}
+@@ -267,12 +331,7 @@ func NormalizeDateline(body []byte) ([]byte, []DatelineHit, bool) {
+ 					}
+ 					normalized, textHits := normalizeSystemReminderScopedText(t.String())
+ 					if normalized != t.String() {
+-						path := fmt.Sprintf("messages.%d.content.%d.text", msgIdx, contentIdx)
+-						if next, err := sjson.SetBytes(out, path, normalized); err == nil {
+-							out = next
+-							changed = true
+-							hits = append(hits, textHits...)
+-						}
++						recordEdit(t, normalized, textHits)
+ 					}
+ 					return true
+ 				})
+@@ -281,7 +340,11 @@ func NormalizeDateline(body []byte) ([]byte, []DatelineHit, bool) {
+ 		})
+ 	}
+ 
+-	if !changed {
++	if len(edits) == 0 {
++		return body, nil, false
++	}
++	out, ok := applyDatelineSpanEdits(body, edits)
++	if !ok {
+ 		return body, nil, false
+ 	}
+ 	return out, hits, true
+diff --git a/backend/internal/pkg/anthropicfp/dateline_test.go b/backend/internal/pkg/anthropicfp/dateline_test.go
+index 0c1abcd5c..daa83a87d 100644
+--- a/backend/internal/pkg/anthropicfp/dateline_test.go
++++ b/backend/internal/pkg/anthropicfp/dateline_test.go
+@@ -2,8 +2,13 @@ package anthropicfp
+ 
+ import (
+ 	"bytes"
++	"fmt"
++	"runtime"
+ 	"strings"
+ 	"testing"
++
++	"github.com/tidwall/gjson"
++	"github.com/tidwall/sjson"
+ )
+ 
+ func TestNormalizeText_ASCIIHyphenIsIdentity(t *testing.T) {
+@@ -246,3 +251,183 @@ func TestNormalizeDateline_MultipleSystemReminderBlocksInSameText(t *testing.T)
+ 		t.Fatalf("slash separator must be gone: %s", string(out))
+ 	}
+ }
++
++func legacyNormalizeDateline(body []byte) ([]byte, []DatelineHit, bool) {
++	if len(body) == 0 {
++		return body, nil, false
++	}
++	out := body
++	var hits []DatelineHit
++	changed := false
++
++	sys := gjson.GetBytes(out, "system")
++	if sys.Exists() {
++		switch {
++		case sys.Type == gjson.String:
++			normalized, sysHits := NormalizeText(sys.String())
++			if normalized != sys.String() {
++				if next, err := sjson.SetBytes(out, "system", normalized); err == nil {
++					out = next
++					changed = true
++					hits = append(hits, sysHits...)
++				}
++			}
++		case sys.IsArray():
++			idx := 0
++			sys.ForEach(func(_, item gjson.Result) bool {
++				if item.Get("type").String() == "text" {
++					txt := item.Get("text")
++					if txt.Exists() && txt.Type == gjson.String {
++						normalized, textHits := NormalizeText(txt.String())
++						if normalized != txt.String() {
++							path := fmt.Sprintf("system.%d.text", idx)
++							if next, err := sjson.SetBytes(out, path, normalized); err == nil {
++								out = next
++								changed = true
++								hits = append(hits, textHits...)
++							}
++						}
++					}
++				}
++				idx++
++				return true
++			})
++		}
++	}
++
++	messages := gjson.GetBytes(out, "messages")
++	if messages.IsArray() {
++		msgIdx := -1
++		messages.ForEach(func(_, msg gjson.Result) bool {
++			msgIdx++
++			content := msg.Get("content")
++			if !content.Exists() {
++				return true
++			}
++			switch {
++			case content.Type == gjson.String:
++				normalized, contentHits := normalizeSystemReminderScopedText(content.String())
++				if normalized != content.String() {
++					path := fmt.Sprintf("messages.%d.content", msgIdx)
++					if next, err := sjson.SetBytes(out, path, normalized); err == nil {
++						out = next
++						changed = true
++						hits = append(hits, contentHits...)
++					}
++				}
++			case content.IsArray():
++				contentIdx := -1
++				content.ForEach(func(_, block gjson.Result) bool {
++					contentIdx++
++					if block.Get("type").String() != "text" {
++						return true
++					}
++					txt := block.Get("text")
++					if !txt.Exists() || txt.Type != gjson.String {
++						return true
++					}
++					normalized, textHits := normalizeSystemReminderScopedText(txt.String())
++					if normalized != txt.String() {
++						path := fmt.Sprintf("messages.%d.content.%d.text", msgIdx, contentIdx)
++						if next, err := sjson.SetBytes(out, path, normalized); err == nil {
++							out = next
++							changed = true
++							hits = append(hits, textHits...)
++						}
++					}
++					return true
++				})
++			}
++			return true
++		})
++	}
++
++	if !changed {
++		return body, nil, false
++	}
++	return out, hits, true
++}
++
++func TestNormalizeDateline_MatchesLegacySJSON(t *testing.T) {
++	cases := []string{
++		`{"messages":[{"role":"user","content":"<system-reminder>Today’s date is 2026/07/01.</system-reminder>"}],"system":[{"type":"text","text":"Todayʼs date is 2026/07/02."},{"type":"text","text":"plain"}]}`,
++		`{"messages":[{"role":"user","content":[{"type":"text","text":"<system-reminder>你好 \"quote\" A & B Today’s date is 2026/07/01.</system-reminder>"}]}],"system":"Todayʹs date is 2026-07-03."}`,
++		`{"system":"Today\u2019s date\u0020is 2026/07/04.","messages":[{"role":"user","content":"hello"}]}`,
++		`  {"system":[{"type":"text","text":"Today's date is 2026/07/05."}],"messages":[]}`,
++	}
++	for i, raw := range cases {
++		body := []byte(raw)
++		before := append([]byte(nil), body...)
++		wantOut, wantHits, wantChanged := legacyNormalizeDateline(append([]byte(nil), body...))
++		gotOut, gotHits, gotChanged := NormalizeDateline(body)
++		if string(before) != string(body) {
++			t.Fatalf("case %d mutated input slice", i)
++		}
++		if wantChanged != gotChanged || string(wantOut) != string(gotOut) || len(wantHits) != len(gotHits) {
++			t.Fatalf("case %d mismatch:\nwant (%v, %v): %s\ngot  (%v, %v): %s", i, wantChanged, wantHits, wantOut, gotChanged, gotHits, gotOut)
++		}
++	}
++}
++
++func TestNormalizeDateline_FastGateZeroAllocWhenAbsent(t *testing.T) {
++	body := []byte(`{"system":[{"type":"text","text":"You are Claude Code."}],"messages":[{"role":"user","content":"` + strings.Repeat("a", 64<<10) + `"}]}`)
++	allocs := testing.AllocsPerRun(20, func() {
++		out, hits, changed := NormalizeDateline(body)
++		if changed || len(hits) != 0 || &out[0] != &body[0] {
++			t.Fatalf("expected identity no-op")
++		}
++	})
++	if allocs != 0 {
++		t.Fatalf("expected 0 allocs on dateline-free body, got %v", allocs)
++	}
++}
++
++func TestNormalizeDateline_LargePayloadAllocation(t *testing.T) {
++	const itemCount = 1500
++	buildBody := func(padBytes int) []byte {
++		var b bytes.Buffer
++		_, _ = b.WriteString(`{"system":[`)
++		for i := 0; i < itemCount/2; i++ {
++			if i > 0 {
++				_ = b.WriteByte(',')
++			}
++			_, _ = b.WriteString(`{"type":"text","text":"Today’s date is 2026/07/01."}`)
++		}
++		_, _ = b.WriteString(`],"messages":[{"role":"user","content":[`)
++		for i := 0; i < itemCount/2; i++ {
++			if i > 0 {
++				_ = b.WriteByte(',')
++			}
++			_, _ = b.WriteString(`{"type":"text","text":"<system-reminder>Todayʼs date is 2026/07/01.</system-reminder>"}`)
++		}
++		_, _ = b.WriteString(`]}],"padding":"`)
++		_, _ = b.WriteString(strings.Repeat("p", padBytes))
++		_, _ = b.WriteString(`"}`)
++		return b.Bytes()
++	}
++
++	measure := func(body []byte) ([]byte, []DatelineHit, bool, uint64) {
++		var before, after runtime.MemStats
++		runtime.ReadMemStats(&before)
++		out, hits, changed := NormalizeDateline(body)
++		runtime.ReadMemStats(&after)
++		return out, hits, changed, after.TotalAlloc - before.TotalAlloc
++	}
++
++	smallBody := buildBody(16 << 10)
++	largeBody := buildBody(2 << 20)
++	_, smallHits, smallChanged, smallAlloc := measure(smallBody)
++	largeOut, largeHits, largeChanged, largeAlloc := measure(largeBody)
++
++	if !smallChanged || !largeChanged || len(smallHits) != itemCount || len(largeHits) != itemCount {
++		t.Fatalf("unexpected dateline normalization result")
++	}
++	if !gjson.ValidBytes(largeOut) {
++		t.Fatalf("output must be valid JSON")
++	}
++	// Single-pass splicing grows proportionally to the payload size delta.
++	deltaBytes := uint64(len(largeBody) - len(smallBody))
++	if largeAlloc > smallAlloc && largeAlloc-smallAlloc > 8*deltaBytes {
++		t.Fatalf("unexpected allocation growth: small=%d large=%d deltaBytes=%d", smallAlloc, largeAlloc, deltaBytes)
++	}
++}
+diff --git a/backend/internal/service/antigravity_gateway_compat.go b/backend/internal/service/antigravity_gateway_compat.go
+index 012ebcff2..c37ab5a68 100644
+--- a/backend/internal/service/antigravity_gateway_compat.go
++++ b/backend/internal/service/antigravity_gateway_compat.go
+@@ -14,7 +14,6 @@ import (
+ 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
+ 	"github.com/gin-gonic/gin"
+ 	"github.com/tidwall/gjson"
+-	"github.com/tidwall/sjson"
+ )
+ 
+ type antigravityCompatProtocol uint8
+@@ -155,41 +154,46 @@ func (s *AntigravityGatewayService) validateAntigravityCompatAccount(c *gin.Cont
+ 
+ func convertAntigravityCompatResponsesToAnthropic(request *apicompat.ResponsesRequest) (*apicompat.AnthropicRequest, error) {
+ 	request.Instructions = antigravity.NeutralizeSystemIdentity(request.Instructions)
+-	neutralizeText := func(path string, text gjson.Result) error {
++	var edits []jsonSpanEdit
++	collectNeutralized := func(text gjson.Result) {
+ 		if text.Type != gjson.String {
+-			return nil
++			return
+ 		}
+ 		neutral := antigravity.NeutralizeSystemIdentity(text.String())
+ 		if neutral == text.String() {
+-			return nil
++			return
+ 		}
+-		var err error
+-		request.Input, err = sjson.SetBytes(request.Input, path, neutral)
+-		return err
+-	}
+-	for itemIndex, item := range gjson.ParseBytes(request.Input).Array() {
+-		role := item.Get("role").String()
+-		if role != "system" && role != "developer" {
+-			continue
++		if edit, ok := newJSONSpanEdit(text, string(appendSJSONString(nil, neutral))); ok {
++			edits = append(edits, edit)
+ 		}
+-		content := item.Get("content")
+-		path := fmt.Sprintf("%d.content", itemIndex)
+-		if content.Type == gjson.String {
+-			if err := neutralizeText(path, content); err != nil {
+-				return nil, err
++	}
++	if root := parseRawJSONView(request.Input); root.IsArray() {
++		root.ForEach(func(_, item gjson.Result) bool {
++			role := item.Get("role").String()
++			if role != "system" && role != "developer" {
++				return true
+ 			}
+-			continue
+-		}
+-		if !content.IsArray() {
+-			continue
+-		}
+-		for partIndex, part := range content.Array() {
+-			switch part.Get("type").String() {
+-			case "text", "input_text", "output_text":
+-				if err := neutralizeText(fmt.Sprintf("%s.%d.text", path, partIndex), part.Get("text")); err != nil {
+-					return nil, err
+-				}
++			content := item.Get("content")
++			if content.Type == gjson.String {
++				collectNeutralized(content)
++				return true
+ 			}
++			if !content.IsArray() {
++				return true
++			}
++			content.ForEach(func(_, part gjson.Result) bool {
++				switch part.Get("type").String() {
++				case "text", "input_text", "output_text":
++					collectNeutralized(part.Get("text"))
++				}
++				return true
++			})
++			return true
++		})
++	}
++	if len(edits) > 0 {
++		if rewritten, ok := applyJSONSpanEdits(request.Input, edits); ok {
++			request.Input = rewritten
+ 		}
+ 	}
+ 	return apicompat.ResponsesToAnthropicRequest(request)
+diff --git a/backend/internal/service/bedrock_request.go b/backend/internal/service/bedrock_request.go
+index 0c103f8f5..65580264f 100644
+--- a/backend/internal/service/bedrock_request.go
++++ b/backend/internal/service/bedrock_request.go
+@@ -1,6 +1,7 @@
+ package service
+ 
+ import (
++	"bytes"
+ 	"encoding/json"
+ 	"fmt"
+ 	"net/url"
+@@ -303,6 +304,10 @@ func deleteJSONPathIfPresent(body []byte, path string) ([]byte, error) {
+ // Bedrock Invoke 不支持 output_format 参数，litellm 的做法是将 schema 追加到用户消息中
+ // 参考: litellm AmazonAnthropicClaudeMessagesConfig._convert_output_format_to_inline_schema()
+ func convertOutputFormatToInlineSchema(body []byte) []byte {
++	view := parseRawJSONView(body)
++	if !view.Get("output_config.format").IsObject() && !view.Get("output_format").IsObject() {
++		return body
++	}
+ 	outputFormat := gjson.GetBytes(body, "output_config.format")
+ 	if !outputFormat.Exists() {
+ 		outputFormat = gjson.GetBytes(body, "output_format")
+@@ -363,19 +368,37 @@ func convertOutputFormatToInlineSchema(body []byte) []byte {
+ 	return body
+ }
+ 
+-// removeCustomFieldFromTools 移除 tools 数组中每个工具定义的 custom 字段
++var bedrockToolCustomKeyBytes = []byte(`"custom"`)
++
++// removeCustomFieldFromTools 移除 tools 数组中每个工具定义的 custom 字段。
++// 采用零拷贝扫描 + 逐元素局部删除 + 单次区间拼接，减少多工具请求体改写时的重复缓冲复制。
+ func removeCustomFieldFromTools(body []byte) []byte {
+-	tools := gjson.GetBytes(body, "tools")
+-	if !tools.Exists() || !tools.IsArray() {
++	if len(body) == 0 {
+ 		return body
+ 	}
+-	var err error
+-	for i := range tools.Array() {
+-		body, err = sjson.DeleteBytes(body, fmt.Sprintf("tools.%d.custom", i))
+-		if err != nil {
+-			// 删除失败不影响整体流程，跳过
+-			continue
++	if !bytes.Contains(body, bedrockToolCustomKeyBytes) && !JSONMayEscapePlainASCII(body) {
++		return body
++	}
++	tools := parseRawJSONView(body).Get("tools")
++	if !tools.IsArray() {
++		return body
++	}
++	var edits []jsonSpanEdit
++	tools.ForEach(func(_, tool gjson.Result) bool {
++		if !tool.IsObject() || !tool.Get("custom").Exists() {
++			return true
++		}
++		cleaned, err := sjson.Delete(tool.Raw, "custom")
++		if err != nil || cleaned == tool.Raw {
++			return true
+ 		}
++		if edit, ok := newJSONSpanEdit(tool, cleaned); ok {
++			edits = append(edits, edit)
++		}
++		return true
++	})
++	if out, ok := applyJSONSpanEdits(body, edits); ok {
++		return out
+ 	}
+ 	return body
+ }
+@@ -410,73 +433,89 @@ func isBedrockClaude45OrNewer(modelID string) bool {
+ //   - scope：Bedrock 不支持（如 "global" 跨请求缓存）
+ //   - ttl：仅 Claude 4.5+ 支持 "5m" 和 "1h"，旧模型需要移除
+ func sanitizeBedrockCacheControl(body []byte, modelID string) []byte {
++	if len(body) == 0 {
++		return body
++	}
++	if !bytes.Contains(body, cacheControlKeyBytes) && !JSONMayEscapePlainASCII(body) {
++		return body
++	}
+ 	isClaude45 := isBedrockClaude45OrNewer(modelID)
++	root := parseRawJSONView(body)
++	var edits []jsonSpanEdit
+ 
+-	// 两段扫描都读零拷贝视图：sjson 每次删除都写入新 buffer，视图所指的旧 body
+-	// 不会被修改；删除只发生在 cache_control 内部，数组下标保持不变。
++	collect := func(cc gjson.Result) {
++		if rewritten, changed := rewriteBedrockCacheControl(cc, isClaude45); changed {
++			if edit, ok := newJSONSpanEdit(cc, rewritten); ok {
++				edits = append(edits, edit)
++			}
++		}
++	}
+ 
+ 	// 清理 system 数组中的 cache_control
+-	systemArr := parseRawJSONView(body).Get("system")
++	systemArr := root.Get("system")
+ 	if systemArr.IsArray() {
+-		i := -1
+ 		systemArr.ForEach(func(_, item gjson.Result) bool {
+-			i++
+ 			if cc := item.Get("cache_control"); item.IsObject() && cc.IsObject() {
+-				body = deleteCacheControlUnsupportedFields(body, fmt.Sprintf("system.%d.cache_control", i), cc, isClaude45)
++				collect(cc)
+ 			}
+ 			return true
+ 		})
+ 	}
+ 
+ 	// 清理 messages 中的 cache_control
+-	messages := parseRawJSONView(body).Get("messages")
+-	if !messages.IsArray() {
+-		return body
+-	}
+-	mi := -1
+-	messages.ForEach(func(_, msg gjson.Result) bool {
+-		mi++
+-		content := msg.Get("content")
+-		if !msg.IsObject() || !content.IsArray() {
+-			return true
+-		}
+-		ci := -1
+-		content.ForEach(func(_, block gjson.Result) bool {
+-			ci++
+-			if cc := block.Get("cache_control"); block.IsObject() && cc.IsObject() {
+-				body = deleteCacheControlUnsupportedFields(body, fmt.Sprintf("messages.%d.content.%d.cache_control", mi, ci), cc, isClaude45)
++	messages := root.Get("messages")
++	if messages.IsArray() {
++		messages.ForEach(func(_, msg gjson.Result) bool {
++			content := msg.Get("content")
++			if !msg.IsObject() || !content.IsArray() {
++				return true
+ 			}
++			content.ForEach(func(_, block gjson.Result) bool {
++				if cc := block.Get("cache_control"); block.IsObject() && cc.IsObject() {
++					collect(cc)
++				}
++				return true
++			})
+ 			return true
+ 		})
+-		return true
+-	})
++	}
+ 
++	if out, ok := applyJSONSpanEdits(body, edits); ok {
++		return out
++	}
+ 	return body
+ }
+ 
+-// deleteCacheControlUnsupportedFields 删除给定 cache_control 路径下 Bedrock 不支持的字段
+-func deleteCacheControlUnsupportedFields(body []byte, basePath string, cc gjson.Result, isClaude45 bool) []byte {
+-	// Bedrock 不支持 scope（如 "global"）
+-	if cc.Get("scope").Exists() {
+-		body, _ = sjson.DeleteBytes(body, basePath+".scope")
+-	}
+-
+-	// ttl：仅 Claude 4.5+ 支持 "5m" 和 "1h"，其余情况移除
+-	ttl := cc.Get("ttl")
+-	if ttl.Exists() {
+-		shouldRemove := true
++// rewriteBedrockCacheControl 在单个 cache_control 对象局部移除 Bedrock 不支持的字段。
++func rewriteBedrockCacheControl(cc gjson.Result, isClaude45 bool) (string, bool) {
++	removeScope := cc.Get("scope").Exists()
++	removeTTL := false
++	if ttl := cc.Get("ttl"); ttl.Exists() {
++		removeTTL = true
+ 		if isClaude45 {
+-			v := ttl.String()
+-			if v == "5m" || v == "1h" {
+-				shouldRemove = false
++			if v := ttl.String(); v == "5m" || v == "1h" {
++				removeTTL = false
+ 			}
+ 		}
+-		if shouldRemove {
+-			body, _ = sjson.DeleteBytes(body, basePath+".ttl")
++	}
++	if !removeScope && !removeTTL {
++		return "", false
++	}
++	updated := cc.Raw
++	if removeScope {
++		if next, err := sjson.Delete(updated, "scope"); err == nil {
++			updated = next
+ 		}
+ 	}
+-
+-	return body
++	if removeTTL {
++		if next, err := sjson.Delete(updated, "ttl"); err == nil {
++			updated = next
++		}
++	}
++	if updated == cc.Raw {
++		return "", false
++	}
++	return updated, true
+ }
+ 
+ // parseAnthropicBetaHeader 解析 anthropic-beta 头的逗号分隔字符串为 token 列表
+@@ -555,12 +594,12 @@ func autoInjectBedrockBetaTokens(tokens []string, body []byte, modelID string) [
+ 
+ 	// 检测 computer_use 工具
+ 	// tools 中有 type="computer_20xxxxxx" 的工具 → 需要 computer-use beta
+-	tools := gjson.GetBytes(body, "tools")
+-	if tools.Exists() && tools.IsArray() {
++	tools := parseRawJSONView(body).Get("tools")
++	if tools.IsArray() {
+ 		toolSearchUsed := false
+ 		programmaticToolCallingUsed := false
+ 		inputExamplesUsed := false
+-		for _, tool := range tools.Array() {
++		tools.ForEach(func(_, tool gjson.Result) bool {
+ 			toolType := tool.Get("type").String()
+ 			if strings.HasPrefix(toolType, "computer_20") {
+ 				inject("computer-use-2025-11-24")
+@@ -574,7 +613,8 @@ func autoInjectBedrockBetaTokens(tokens []string, body []byte, modelID string) [
+ 			if hasInputExamples(tool) {
+ 				inputExamplesUsed = true
+ 			}
+-		}
++			return true
++		})
+ 		if programmaticToolCallingUsed || inputExamplesUsed {
+ 			// programmatic tool calling 和 input examples 需要 advanced-tool-use，
+ 			// 后续 filterBedrockBetaTokens 会将其转换为 Bedrock 特定的 tool-search-tool
+@@ -607,23 +647,37 @@ func hasCodeExecutionAllowedCallers(tool gjson.Result) bool {
+ }
+ 
+ func hasInputExamples(tool gjson.Result) bool {
+-	if arr := tool.Get("input_examples"); arr.Exists() && arr.IsArray() && len(arr.Array()) > 0 {
++	if jsonArrayHasElements(tool.Get("input_examples")) {
+ 		return true
+ 	}
+-	arr := tool.Get("function.input_examples")
+-	return arr.Exists() && arr.IsArray() && len(arr.Array()) > 0
++	return jsonArrayHasElements(tool.Get("function.input_examples"))
++}
++
++func jsonArrayHasElements(result gjson.Result) bool {
++	if !result.IsArray() {
++		return false
++	}
++	nonEmpty := false
++	result.ForEach(func(_, _ gjson.Result) bool {
++		nonEmpty = true
++		return false
++	})
++	return nonEmpty
+ }
+ 
+ func containsStringInJSONArray(result gjson.Result, target string) bool {
+-	if !result.Exists() || !result.IsArray() {
++	if !result.IsArray() {
+ 		return false
+ 	}
+-	for _, item := range result.Array() {
++	found := false
++	result.ForEach(func(_, item gjson.Result) bool {
+ 		if item.String() == target {
+-			return true
++			found = true
++			return false
+ 		}
+-	}
+-	return false
++		return true
++	})
++	return found
+ }
+ 
+ // bedrockModelSupportsToolSearch 判断 Bedrock 模型是否支持 tool search
+@@ -681,15 +735,14 @@ func filterBedrockBetaTokens(tokens []string) []string {
+ // （会被 filterBedrockBetaTokens 过滤掉），因此条件 strip 实际总会剥除——这是预期：
+ // Bedrock Invoke 不支持这些 beta 字段。
+ func sanitizeBedrockFieldsForBetaTokens(body []byte, betaTokens []string) []byte {
+-	if !containsBedrockBetaToken(betaTokens, bedrockContextManagementBetaToken) && gjson.GetBytes(body, "context_management").Exists() {
+-		body, _ = sjson.DeleteBytes(body, "context_management")
++	if !containsBedrockBetaToken(betaTokens, bedrockContextManagementBetaToken) {
++		body, _ = deleteJSONPathIfPresent(body, "context_management")
+ 	}
+-	if !containsBedrockBetaToken(betaTokens, claude.BetaServerSideFallback) && gjson.GetBytes(body, "fallbacks").Exists() {
+-		body, _ = sjson.DeleteBytes(body, "fallbacks")
++	if !containsBedrockBetaToken(betaTokens, claude.BetaServerSideFallback) {
++		body, _ = deleteJSONPathIfPresent(body, "fallbacks")
+ 	}
+-	if !containsAnyBedrockBetaToken(betaTokens, claude.BetaServerSideFallback, claude.BetaFallbackCredit, claude.BetaFallbackCreditLegacy) &&
+-		gjson.GetBytes(body, "fallback_credit_token").Exists() {
+-		body, _ = sjson.DeleteBytes(body, "fallback_credit_token")
++	if !containsAnyBedrockBetaToken(betaTokens, claude.BetaServerSideFallback, claude.BetaFallbackCredit, claude.BetaFallbackCreditLegacy) {
++		body, _ = deleteJSONPathIfPresent(body, "fallback_credit_token")
+ 	}
+ 	return body
+ }
+@@ -713,9 +766,6 @@ func containsAnyBedrockBetaToken(tokens []string, targets ...string) bool {
+ 	return false
+ }
+ 
+-// bedrockToolUseIDRe 匹配 Bedrock 允许的 tool_use ID 字符（字母、数字、下划线、连字符）
+-var bedrockToolUseIDRe = regexp.MustCompile(`[^a-zA-Z0-9_-]`)
+-
+ // isBedrockOpus47OrNewer 判断 Bedrock 模型 ID 是否为 Claude Opus 4.7 或更新版本
+ // Opus 4.7 仅支持 thinking.type: "adaptive"，不支持 "enabled"
+ func isBedrockOpus47OrNewer(modelID string) bool {
+@@ -744,8 +794,8 @@ const defaultThinkingBudgetTokens = 10000
+ //   - Opus 4.7+: 仅支持 "adaptive"，将 "enabled" 转换为 "adaptive" 并移除 budget_tokens
+ //   - 其他模型: "enabled" 必须带 budget_tokens，缺失时补充默认值
+ func sanitizeBedrockThinking(body []byte, modelID string) []byte {
+-	thinking := gjson.GetBytes(body, "thinking")
+-	if !thinking.Exists() || !thinking.IsObject() {
++	thinking := parseRawJSONView(body).Get("thinking")
++	if !thinking.IsObject() {
+ 		return body
+ 	}
+ 
+@@ -785,37 +835,80 @@ func sanitizeBedrockThinking(body []byte, modelID string) []byte {
+ 
+ // sanitizeBedrockToolUseIDs 清理 messages 中 tool_use.id 和 tool_result.tool_use_id
+ // 的非法字符。Bedrock 要求 ID 匹配 '^[a-zA-Z0-9_-]+$'。
++// 采用零拷贝扫描 + 单次线性区间拼接，避免在嵌套数组循环中对整份 body 反复调用 sjson.SetBytes。
+ func sanitizeBedrockToolUseIDs(body []byte) []byte {
+-	messages := gjson.GetBytes(body, "messages")
+-	if !messages.Exists() || !messages.IsArray() {
++	if len(body) == 0 {
++		return body
++	}
++	messages := parseRawJSONView(body).Get("messages")
++	if !messages.IsArray() {
+ 		return body
+ 	}
+-	for mi, msg := range messages.Array() {
++	var edits []jsonSpanEdit
++	messages.ForEach(func(_, msg gjson.Result) bool {
+ 		content := msg.Get("content")
+-		if !content.Exists() || !content.IsArray() {
+-			continue
++		if !content.IsArray() {
++			return true
+ 		}
+-		for ci, block := range content.Array() {
++		content.ForEach(func(_, block gjson.Result) bool {
++			var field string
+ 			switch block.Get("type").String() {
+ 			case "tool_use":
+-				body = sanitizeIDField(body, block.Get("id").String(), fmt.Sprintf("messages.%d.content.%d.id", mi, ci))
++				field = "id"
+ 			case "tool_result":
+-				body = sanitizeIDField(body, block.Get("tool_use_id").String(), fmt.Sprintf("messages.%d.content.%d.tool_use_id", mi, ci))
++				field = "tool_use_id"
++			default:
++				return true
+ 			}
+-		}
++			idVal := block.Get(field)
++			id := idVal.String()
++			if id == "" || isCleanBedrockToolUseID(id) {
++				return true
++			}
++			sanitized := sanitizeBedrockToolUseID(id)
++			if sanitized == id {
++				return true
++			}
++			if edit, ok := newJSONSpanEdit(idVal, `"`+sanitized+`"`); ok {
++				edits = append(edits, edit)
++			}
++			return true
++		})
++		return true
++	})
++	if out, ok := applyJSONSpanEdits(body, edits); ok {
++		return out
+ 	}
+ 	return body
+ }
+ 
+-func sanitizeIDField(body []byte, id, path string) []byte {
+-	if id == "" {
+-		return body
++func isCleanBedrockToolUseID(id string) bool {
++	for i := 0; i < len(id); i++ {
++		if !isBedrockToolUseIDASCIIByte(id[i]) {
++			return false
++		}
+ 	}
+-	sanitized := bedrockToolUseIDRe.ReplaceAllString(id, "_")
+-	if sanitized != id {
+-		body, _ = sjson.SetBytes(body, path, sanitized)
++	return true
++}
++
++func isBedrockToolUseIDASCIIByte(c byte) bool {
++	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
++		(c >= '0' && c <= '9') || c == '_' || c == '-'
++}
++
++// sanitizeBedrockToolUseID 按 UTF-8 rune 将非 [a-zA-Z0-9_-] 字符替换为 '_'，
++// 与 regexp.MustCompile(`[^a-zA-Z0-9_-]`).ReplaceAllString(id, "_") 语义完全一致，
++// 同时避免大量非法 ID 触发正则引擎逐次分配状态机。
++func sanitizeBedrockToolUseID(id string) string {
++	out := make([]byte, 0, len(id))
++	for _, r := range id {
++		if r < 0x80 && isBedrockToolUseIDASCIIByte(byte(r)) {
++			out = append(out, byte(r))
++		} else {
++			out = append(out, '_')
++		}
+ 	}
+-	return body
++	return string(out)
+ }
+ 
+ const defaultCCMaxTokens = 81920
+@@ -829,25 +922,15 @@ const defaultCCMaxTokens = 81920
+ //   - 注入 max_tokens 默认值 81920（CC 可能省略，Bedrock 要求必须提供）
+ //   - 注入 anthropic_version（CC 通过 HTTP 头发送，Bedrock 需要放在请求体中）
+ func sanitizeBedrockCCFields(body []byte) []byte {
+-	if gjson.GetBytes(body, "service_tier").Exists() {
+-		body, _ = sjson.DeleteBytes(body, "service_tier")
+-	}
+-	if gjson.GetBytes(body, "interface_geo").Exists() {
+-		body, _ = sjson.DeleteBytes(body, "interface_geo")
+-	}
+-	if gjson.GetBytes(body, "context_management").Exists() {
+-		body, _ = sjson.DeleteBytes(body, "context_management")
+-	}
+-	if gjson.GetBytes(body, "fallbacks").Exists() {
+-		body, _ = sjson.DeleteBytes(body, "fallbacks")
+-	}
+-	if gjson.GetBytes(body, "fallback_credit_token").Exists() {
+-		body, _ = sjson.DeleteBytes(body, "fallback_credit_token")
+-	}
+-	if !gjson.GetBytes(body, "max_tokens").Exists() {
++	body, _ = deleteJSONPathIfPresent(body, "service_tier")
++	body, _ = deleteJSONPathIfPresent(body, "interface_geo")
++	body, _ = deleteJSONPathIfPresent(body, "context_management")
++	body, _ = deleteJSONPathIfPresent(body, "fallbacks")
++	body, _ = deleteJSONPathIfPresent(body, "fallback_credit_token")
++	if !parseRawJSONView(body).Get("max_tokens").Exists() {
+ 		body, _ = sjson.SetBytes(body, "max_tokens", defaultCCMaxTokens)
+ 	}
+-	if !gjson.GetBytes(body, "anthropic_version").Exists() {
++	if !parseRawJSONView(body).Get("anthropic_version").Exists() {
+ 		body, _ = sjson.SetBytes(body, "anthropic_version", "bedrock-2023-05-31")
+ 	}
+ 	return body
+@@ -856,18 +939,19 @@ func sanitizeBedrockCCFields(body []byte) []byte {
+ // sanitizeBedrockCCBetaTokens 清理请求体中的 anthropic_beta 字段，只保留 Bedrock 支持的 beta token
+ // CC 可能在请求体中注入了 Bedrock 不支持的 beta token（如 prompt-caching 等），导致 ValidationException
+ func sanitizeBedrockCCBetaTokens(body []byte, modelID string) []byte {
+-	betaField := gjson.GetBytes(body, "anthropic_beta")
++	betaField := parseRawJSONView(body).Get("anthropic_beta")
+ 	if !betaField.Exists() {
+ 		return body
+ 	}
+ 
+ 	var tokens []string
+ 	if betaField.IsArray() {
+-		for _, t := range betaField.Array() {
++		betaField.ForEach(func(_, t gjson.Result) bool {
+ 			if t.Type == gjson.String {
+-				tokens = append(tokens, t.String())
++				tokens = append(tokens, strings.Clone(t.String()))
+ 			}
+-		}
++			return true
++		})
+ 	}
+ 
+ 	originalTokens := append([]string(nil), tokens...) // 保存原始 tokens 用于日志
+diff --git a/backend/internal/service/bedrock_request_equivalence_test.go b/backend/internal/service/bedrock_request_equivalence_test.go
+new file mode 100644
+index 000000000..c6d6a1136
+--- /dev/null
++++ b/backend/internal/service/bedrock_request_equivalence_test.go
+@@ -0,0 +1,619 @@
++package service
++
++import (
++	"bytes"
++	"fmt"
++	"math/rand"
++	"regexp"
++	"runtime"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/stretchr/testify/require"
++	"github.com/tidwall/gjson"
++	"github.com/tidwall/sjson"
++)
++
++var legacyBedrockToolUseIDRe = regexp.MustCompile(`[^a-zA-Z0-9_-]`)
++
++// Reference implementations kept as test oracles to verify byte-for-byte
++// equivalence and benchmark allocations.
++
++func legacyRemoveCustomFieldFromTools(body []byte) []byte {
++	tools := gjson.GetBytes(body, "tools")
++	if !tools.Exists() || !tools.IsArray() {
++		return body
++	}
++	var err error
++	for i := range tools.Array() {
++		body, err = sjson.DeleteBytes(body, fmt.Sprintf("tools.%d.custom", i))
++		if err != nil {
++			continue
++		}
++	}
++	return body
++}
++
++func legacySanitizeBedrockToolUseIDs(body []byte) []byte {
++	messages := gjson.GetBytes(body, "messages")
++	if !messages.Exists() || !messages.IsArray() {
++		return body
++	}
++	for mi, msg := range messages.Array() {
++		content := msg.Get("content")
++		if !content.Exists() || !content.IsArray() {
++			continue
++		}
++		for ci, block := range content.Array() {
++			switch block.Get("type").String() {
++			case "tool_use":
++				body = legacySanitizeIDField(body, block.Get("id").String(), fmt.Sprintf("messages.%d.content.%d.id", mi, ci))
++			case "tool_result":
++				body = legacySanitizeIDField(body, block.Get("tool_use_id").String(), fmt.Sprintf("messages.%d.content.%d.tool_use_id", mi, ci))
++			}
++		}
++	}
++	return body
++}
++
++func legacySanitizeIDField(body []byte, id, path string) []byte {
++	if id == "" {
++		return body
++	}
++	sanitized := legacyBedrockToolUseIDRe.ReplaceAllString(id, "_")
++	if sanitized != id {
++		body, _ = sjson.SetBytes(body, path, sanitized)
++	}
++	return body
++}
++
++func legacySanitizeBedrockCacheControl(body []byte, modelID string) []byte {
++	isClaude45 := isBedrockClaude45OrNewer(modelID)
++	systemArr := gjson.GetBytes(body, "system")
++	if systemArr.Exists() && systemArr.IsArray() {
++		for i, item := range systemArr.Array() {
++			if !item.IsObject() {
++				continue
++			}
++			cc := item.Get("cache_control")
++			if !cc.Exists() || !cc.IsObject() {
++				continue
++			}
++			body = legacyDeleteCacheControlUnsupportedFields(body, fmt.Sprintf("system.%d.cache_control", i), cc, isClaude45)
++		}
++	}
++	messages := gjson.GetBytes(body, "messages")
++	if !messages.Exists() || !messages.IsArray() {
++		return body
++	}
++	for mi, msg := range messages.Array() {
++		if !msg.IsObject() {
++			continue
++		}
++		content := msg.Get("content")
++		if !content.Exists() || !content.IsArray() {
++			continue
++		}
++		for ci, block := range content.Array() {
++			if !block.IsObject() {
++				continue
++			}
++			cc := block.Get("cache_control")
++			if !cc.Exists() || !cc.IsObject() {
++				continue
++			}
++			body = legacyDeleteCacheControlUnsupportedFields(body, fmt.Sprintf("messages.%d.content.%d.cache_control", mi, ci), cc, isClaude45)
++		}
++	}
++	return body
++}
++
++func legacyDeleteCacheControlUnsupportedFields(body []byte, basePath string, cc gjson.Result, isClaude45 bool) []byte {
++	if cc.Get("scope").Exists() {
++		body, _ = sjson.DeleteBytes(body, basePath+".scope")
++	}
++	ttl := cc.Get("ttl")
++	if ttl.Exists() {
++		shouldRemove := true
++		if isClaude45 {
++			v := ttl.String()
++			if v == "5m" || v == "1h" {
++				shouldRemove = false
++			}
++		}
++		if shouldRemove {
++			body, _ = sjson.DeleteBytes(body, basePath+".ttl")
++		}
++	}
++	return body
++}
++
++func TestSanitizeBedrockToolUseIDMatchesLegacyRegex(t *testing.T) {
++	rng := rand.New(rand.NewSource(99))
++	fixed := []string{
++		"",
++		"toolu_01AbCd-99",
++		"toolu.01:ab@cd/ef\ngh\tij",
++		"toolu_你好🙂_end",
++		string([]byte{'a', 0xff, 0xfe, 'b', 0xe2, 0x28, 0xa1, 0xf0, 0x9f, 0x98, '-'}),
++	}
++	for _, s := range fixed {
++		want := legacyBedrockToolUseIDRe.ReplaceAllString(s, "_")
++		got := sanitizeBedrockToolUseID(s)
++		require.Equal(t, want, got)
++	}
++	for i := 0; i < 1000; i++ {
++		buf := make([]byte, rng.Intn(40))
++		for j := range buf {
++			buf[j] = byte(rng.Intn(256))
++		}
++		s := string(buf)
++		want := legacyBedrockToolUseIDRe.ReplaceAllString(s, "_")
++		got := sanitizeBedrockToolUseID(s)
++		require.Equal(t, want, got, "case %d bytes=%x", i, buf)
++	}
++}
++
++func bedrockEquivalenceEdgeCases() map[string]string {
++	return map[string]string{
++		"empty":                  ``,
++		"empty_object":           `{}`,
++		"leading_whitespace":     " \n\t {\"tools\":[{\"name\":\"t\",\"custom\":{\"defer_loading\":true}}],\"system\":[{\"type\":\"text\",\"text\":\"s\",\"cache_control\":{\"type\":\"ephemeral\",\"scope\":\"global\"}}],\"messages\":[{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"a.b\",\"name\":\"t\",\"input\":{}}]}]} \n ",
++		"tools_empty_array":      `{"tools":[]}`,
++		"tools_non_array":        `{"tools":{"custom":1}}`,
++		"tools_null":             `{"tools":null}`,
++		"tools_primitives":       `{"tools":[null,123,"str",[],true,{}]}`,
++		"tool_sole_custom":       `{"tools":[{"custom":{"defer_loading":true}}]}`,
++		"tool_first_middle_last": `{"tools":[{"custom":1,"name":"a"},{"name":"b","custom":null,"description":"d"},{"name":"c","custom":[1,{"custom":2}]}]}`,
++		"tool_whitespace_commas": "{\n  \"tools\" : [\n    { \"custom\" : { \"a\" : 1 } , \"name\" : \"x\" } ,\n    { \"name\" : \"y\" , \"custom\" : false }\n  ]\n}",
++		"tool_escaped_custom":    `{"tools":[{"name":"a","c\u0075stom":{"defer_loading":true}}]}`,
++		"tool_duplicate_custom":  `{"tools":[{"name":"a","custom":1,"custom":2}]}`,
++		"custom_only_in_message": `{"tools":[{"name":"a"},{"name":"b"}],"messages":[{"role":"user","content":"mention \"custom\" here"}]}`,
++		"messages_before_system": `{"messages":[{"role":"user","content":[{"type":"text","text":"hi","cache_control":{"type":"ephemeral","scope":"global","ttl":"10m"}}]}],"system":[{"type":"text","text":"sys","cache_control":{"type":"ephemeral","scope":"global","ttl":"5m"}}]}`,
++		"cc_sole_fields":         `{"system":[{"type":"text","cache_control":{"scope":"global"}},{"type":"text","cache_control":{"scope":"global","ttl":"5m"}}]}`,
++		"cc_escaped_keys":        `{"system":[{"type":"text","cache\u005fcontrol":{"type":"ephemeral","\u0073cope":"global","\u0074tl":"10m"}}],"messages":[{"role":"user","content":[{"type":"text","cache_control":{"type":"ephemeral","ttl":"5\u006d"}}]}]}`,
++		"cc_non_string_ttl":      `{"system":[{"type":"text","cache_control":{"type":"ephemeral","ttl":5}},{"type":"text","cache_control":{"type":"ephemeral","ttl":null}}]}`,
++		"ids_clean_and_dirty":    `{"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"clean_01-AZ","name":"a","input":{}},{"type":"tool_use","id":"dirty.01:ab@cd/ef gh","name":"b","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"dirty.01:ab@cd/ef gh","content":"ok"},{"type":"text","id":"must.not.change","text":"hi"}]}]}`,
++		"ids_utf8_multibyte":     `{"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"toolu_你好🙂.end","name":"a","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_你好🙂.end","content":"ok"}]}]}`,
++		"ids_escaped_values":     `{"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"toolu\u005fclean","name":"a","input":{}},{"type":"tool_use","id":"toolu\u002edirty","name":"b","input":{}},{"type":"tool_use","\u0069d":"escaped.key","name":"c","input":{}}]}]}`,
++		"ids_non_string_types":   `{"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"","name":"a"},{"type":"tool_use","id":null,"name":"b"},{"type":"tool_use","id":123,"name":"c"},{"type":"tool_use","id":1.5,"name":"d"},{"type":"tool_use","id":{"nested":"a.b"},"name":"e"}]}]}`,
++		"ids_duplicate_key":      `{"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"first.dirty","id":"second.dirty","name":"a"}]}]}`,
++		"invalid_truncated_tool": `{"tools":[{"name":"a","custom":{"x":1}`,
++		"invalid_truncated_msg":  `{"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"a.b"`,
++		"invalid_open_array":     `{"messages":[`,
++	}
++}
++
++func TestBedrockArrayRewritesMatchLegacyEdgeCases(t *testing.T) {
++	models := []string{
++		"us.anthropic.claude-opus-4-6-v1",
++		"anthropic.claude-3-5-sonnet-20241022-v2:0",
++	}
++	for name, raw := range bedrockEquivalenceEdgeCases() {
++		t.Run(name, func(t *testing.T) {
++			body := []byte(raw)
++			before := append([]byte(nil), body...)
++
++			wantTools := legacyRemoveCustomFieldFromTools(append([]byte(nil), body...))
++			gotTools := removeCustomFieldFromTools(body)
++			require.Equal(t, string(wantTools), string(gotTools), "removeCustomFieldFromTools")
++			require.Equal(t, string(before), string(body), "removeCustomFieldFromTools mutated input")
++
++			wantIDs := legacySanitizeBedrockToolUseIDs(append([]byte(nil), body...))
++			gotIDs := sanitizeBedrockToolUseIDs(body)
++			require.Equal(t, string(wantIDs), string(gotIDs), "sanitizeBedrockToolUseIDs")
++			require.Equal(t, string(before), string(body), "sanitizeBedrockToolUseIDs mutated input")
++
++			for _, model := range models {
++				wantCC := legacySanitizeBedrockCacheControl(append([]byte(nil), body...), model)
++				gotCC := sanitizeBedrockCacheControl(body, model)
++				require.Equal(t, string(wantCC), string(gotCC), "sanitizeBedrockCacheControl model=%s", model)
++				require.Equal(t, string(before), string(body), "sanitizeBedrockCacheControl mutated input")
++			}
++		})
++	}
++}
++
++func randomBedrockBody(rng *rand.Rand) []byte {
++	ws := func() string {
++		switch rng.Intn(4) {
++		case 0:
++			return ""
++		case 1:
++			return " "
++		case 2:
++			return "\n  "
++		default:
++			return "\t"
++		}
++	}
++	randomCC := func() string {
++		switch rng.Intn(8) {
++		case 0:
++			return `,"cache_control":{"type":"ephemeral"}`
++		case 1:
++			return `,"cache_control":{"type":"ephemeral","scope":"global"}`
++		case 2:
++			return `,"cache_control":{"type":"ephemeral","ttl":"5m"}`
++		case 3:
++			return `,"cache_control":{"type":"ephemeral","ttl":"1h","scope":"global"}`
++		case 4:
++			return `,"cache_control":{"scope":"global","ttl":"10m","type":"ephemeral"}`
++		case 5:
++			return `,"cache\u005fcontrol":{"\u0073cope":"global","\u0074tl":"30m"}`
++		case 6:
++			return `,"cache_control":"not-an-object"`
++		default:
++			return ""
++		}
++	}
++	randomTool := func(i int) string {
++		switch rng.Intn(6) {
++		case 0:
++			return fmt.Sprintf(`{%s"name":"t%d","custom":{"defer_loading":true}%s}`, ws(), i, ws())
++		case 1:
++			return fmt.Sprintf(`{%s"custom":1,"name":"t%d","input_examples":[{"x":1}]%s}`, ws(), i, ws())
++		case 2:
++			return fmt.Sprintf(`{"c\u0075stom":{"nested":[1,2]},"name":"t%d"}`, i)
++		case 3:
++			return `{"custom":true}`
++		case 4:
++			return `"primitive_tool"`
++		default:
++			return fmt.Sprintf(`{"name":"t%d","allowed_callers":["code_execution_20250825"]}`, i)
++		}
++	}
++	randomID := func() string {
++		switch rng.Intn(7) {
++		case 0:
++			return `"toolu_01Clean-ID"`
++		case 1:
++			return `"toolu.01:dirty@id"`
++		case 2:
++			return `"id_中文_🙂.1"`
++		case 3:
++			return `"toolu\u002eescaped"`
++		case 4:
++			return `""`
++		case 5:
++			return `1.5`
++		default:
++			return `null`
++		}
++	}
++
++	buildTools := func() string {
++		n := rng.Intn(6)
++		parts := make([]string, 0, n)
++		for i := 0; i < n; i++ {
++			parts = append(parts, randomTool(i))
++		}
++		return `"tools":[` + strings.Join(parts, ","+ws()) + `]`
++	}
++	buildSystem := func() string {
++		if rng.Intn(4) == 0 {
++			return `"system":"plain system"`
++		}
++		n := rng.Intn(5)
++		parts := make([]string, 0, n)
++		for i := 0; i < n; i++ {
++			if rng.Intn(5) == 0 {
++				parts = append(parts, `123`)
++				continue
++			}
++			parts = append(parts, fmt.Sprintf(`{"type":"text","text":"sys_%d"%s}`, i, randomCC()))
++		}
++		return `"system":[` + strings.Join(parts, ",") + `]`
++	}
++	buildMessages := func() string {
++		m := rng.Intn(5)
++		msgs := make([]string, 0, m)
++		for i := 0; i < m; i++ {
++			if rng.Intn(5) == 0 {
++				msgs = append(msgs, `{"role":"user","content":"plain"}`)
++				continue
++			}
++			c := rng.Intn(4) + 1
++			blocks := make([]string, 0, c)
++			for j := 0; j < c; j++ {
++				switch rng.Intn(4) {
++				case 0:
++					blocks = append(blocks, fmt.Sprintf(`{"type":"tool_use","id":%s,"name":"fn","input":{}}%s`, randomID(), ws()))
++				case 1:
++					blocks = append(blocks, fmt.Sprintf(`{"type":"tool_result","tool_use_id":%s,"content":"ok"}`, randomID()))
++				default:
++					blocks = append(blocks, fmt.Sprintf(`{"type":"text","text":"m%d_%d"%s}`, i, j, randomCC()))
++				}
++			}
++			msgs = append(msgs, `{"role":"assistant","content":[`+strings.Join(blocks, ",")+`]}`)
++		}
++		return `"messages":[` + strings.Join(msgs, ",") + `]`
++	}
++
++	sections := []string{`"model":"claude-opus-4-6"`, `"max_tokens":1024`, buildTools(), buildSystem(), buildMessages()}
++	rng.Shuffle(len(sections), func(i, j int) {
++		sections[i], sections[j] = sections[j], sections[i]
++	})
++	return []byte(ws() + "{" + ws() + strings.Join(sections, ","+ws()) + ws() + "}" + ws())
++}
++
++func TestBedrockArrayRewritesMatchLegacyRandomized(t *testing.T) {
++	rng := rand.New(rand.NewSource(20261218))
++	models := []string{
++		"us.anthropic.claude-opus-4-6-v1",
++		"anthropic.claude-3-5-sonnet-20241022-v2:0",
++	}
++	for i := 0; i < 3000; i++ {
++		body := randomBedrockBody(rng)
++		before := append([]byte(nil), body...)
++
++		wantTools := legacyRemoveCustomFieldFromTools(append([]byte(nil), body...))
++		gotTools := removeCustomFieldFromTools(body)
++		require.Equal(t, string(wantTools), string(gotTools), "case %d removeCustomFieldFromTools body=%s", i, body)
++		require.Equal(t, string(before), string(body), "case %d input mutated", i)
++
++		wantIDs := legacySanitizeBedrockToolUseIDs(append([]byte(nil), body...))
++		gotIDs := sanitizeBedrockToolUseIDs(body)
++		require.Equal(t, string(wantIDs), string(gotIDs), "case %d sanitizeBedrockToolUseIDs body=%s", i, body)
++		require.Equal(t, string(before), string(body), "case %d input mutated", i)
++
++		model := models[i%len(models)]
++		wantCC := legacySanitizeBedrockCacheControl(append([]byte(nil), body...), model)
++		gotCC := sanitizeBedrockCacheControl(body, model)
++		require.Equal(t, string(wantCC), string(gotCC), "case %d sanitizeBedrockCacheControl body=%s", i, body)
++		require.Equal(t, string(before), string(body), "case %d input mutated", i)
++	}
++}
++
++func measureTotalAllocBytes(fn func()) uint64 {
++	var before, after runtime.MemStats
++	runtime.ReadMemStats(&before)
++	fn()
++	runtime.ReadMemStats(&after)
++	if after.TotalAlloc < before.TotalAlloc {
++		return 0
++	}
++	return after.TotalAlloc - before.TotalAlloc
++}
++
++// Large payloads with many array items should scale linearly with body size.
++func TestBedrockArrayRewritesLargePayloadAllocation(t *testing.T) {
++	const itemCount = 4000
++	padding := strings.Repeat("p", 1<<20) // 1 MiB padding
++
++	t.Run("removeCustomFieldFromTools_empty_tools_zero_copy", func(t *testing.T) {
++		var b bytes.Buffer
++		_, _ = b.WriteString(`{"tools":[`)
++		for i := 0; i < itemCount; i++ {
++			if i > 0 {
++				_ = b.WriteByte(',')
++			}
++			_, _ = b.WriteString(`{}`)
++		}
++		_, _ = b.WriteString(`],"padding":"`)
++		_, _ = b.WriteString(padding)
++		_, _ = b.WriteString(`"}`)
++		body := b.Bytes()
++
++		var out []byte
++		start := time.Now()
++		allocated := measureTotalAllocBytes(func() {
++			out = removeCustomFieldFromTools(body)
++		})
++		elapsed := time.Since(start)
++
++		require.Equal(t, len(body), len(out))
++		require.Less(t, allocated, uint64(64<<10), "no-op tools scan must not copy the 1 MiB body")
++		require.Less(t, elapsed, 250*time.Millisecond)
++	})
++
++	t.Run("removeCustomFieldFromTools_all_tools_with_custom", func(t *testing.T) {
++		var b bytes.Buffer
++		_, _ = b.WriteString(`{"tools":[`)
++		for i := 0; i < itemCount; i++ {
++			if i > 0 {
++				_ = b.WriteByte(',')
++			}
++			_, _ = fmt.Fprintf(&b, `{"name":"t%d","custom":{"defer_loading":true}}`, i)
++		}
++		_, _ = b.WriteString(`],"padding":"`)
++		_, _ = b.WriteString(padding)
++		_, _ = b.WriteString(`"}`)
++		body := b.Bytes()
++
++		var out []byte
++		start := time.Now()
++		allocated := measureTotalAllocBytes(func() {
++			out = removeCustomFieldFromTools(body)
++		})
++		elapsed := time.Since(start)
++
++		require.True(t, gjson.ValidBytes(out))
++		require.False(t, gjson.GetBytes(out, "tools.0.custom").Exists())
++		require.False(t, gjson.GetBytes(out, fmt.Sprintf("tools.%d.custom", itemCount-1)).Exists())
++		// Legacy allocated > itemCount * len(body) (~4.8 GiB). Single-pass stays O(N) (< 16 MiB).
++		require.Less(t, allocated, uint64(16*len(body)), "expected linear O(N) allocation, got %d bytes for %d-byte body", allocated, len(body))
++		require.Less(t, elapsed, time.Second)
++	})
++
++	t.Run("sanitizeBedrockCacheControl_many_blocks", func(t *testing.T) {
++		var b bytes.Buffer
++		_, _ = b.WriteString(`{"system":[`)
++		for i := 0; i < itemCount/2; i++ {
++			if i > 0 {
++				_ = b.WriteByte(',')
++			}
++			_, _ = b.WriteString(`{"type":"text","text":"s","cache_control":{"type":"ephemeral","scope":"global","ttl":"10m"}}`)
++		}
++		_, _ = b.WriteString(`],"messages":[{"role":"user","content":[`)
++		for i := 0; i < itemCount/2; i++ {
++			if i > 0 {
++				_ = b.WriteByte(',')
++			}
++			_, _ = b.WriteString(`{"type":"text","text":"m","cache_control":{"type":"ephemeral","scope":"global","ttl":"10m"}}`)
++		}
++		_, _ = b.WriteString(`]}],"padding":"`)
++		_, _ = b.WriteString(padding)
++		_, _ = b.WriteString(`"}`)
++		body := b.Bytes()
++
++		var out []byte
++		start := time.Now()
++		allocated := measureTotalAllocBytes(func() {
++			out = sanitizeBedrockCacheControl(body, "us.anthropic.claude-opus-4-6-v1")
++		})
++		elapsed := time.Since(start)
++
++		require.True(t, gjson.ValidBytes(out))
++		require.False(t, bytes.Contains(out, []byte(`"scope"`)))
++		require.False(t, bytes.Contains(out, []byte(`"10m"`)))
++		// Legacy did 2 * itemCount = 8000 whole-body copies (~12 GiB). Single-pass stays O(N).
++		require.Less(t, allocated, uint64(16*len(body)), "expected linear O(N) allocation, got %d bytes for %d-byte body", allocated, len(body))
++		require.Less(t, elapsed, time.Second)
++	})
++
++	t.Run("sanitizeBedrockToolUseIDs_many_dirty_ids", func(t *testing.T) {
++		var b bytes.Buffer
++		_, _ = b.WriteString(`{"messages":[{"role":"assistant","content":[`)
++		for i := 0; i < itemCount; i++ {
++			if i > 0 {
++				_ = b.WriteByte(',')
++			}
++			_, _ = fmt.Fprintf(&b, `{"type":"tool_use","id":"call.%d:dirty","name":"fn","input":{}}`, i)
++		}
++		_, _ = b.WriteString(`]}],"padding":"`)
++		_, _ = b.WriteString(padding)
++		_, _ = b.WriteString(`"}`)
++		body := b.Bytes()
++
++		var out []byte
++		start := time.Now()
++		allocated := measureTotalAllocBytes(func() {
++			out = sanitizeBedrockToolUseIDs(body)
++		})
++		elapsed := time.Since(start)
++
++		require.True(t, gjson.ValidBytes(out))
++		require.Equal(t, "call_0_dirty", gjson.GetBytes(out, "messages.0.content.0.id").String())
++		require.Equal(t, fmt.Sprintf("call_%d_dirty", itemCount-1), gjson.GetBytes(out, fmt.Sprintf("messages.0.content.%d.id", itemCount-1)).String())
++		// Legacy allocated > itemCount * len(body) (~4.8 GiB). Single-pass stays O(N).
++		require.Less(t, allocated, uint64(16*len(body)), "expected linear O(N) allocation, got %d bytes for %d-byte body", allocated, len(body))
++		require.Less(t, elapsed, time.Second)
++	})
++
++	t.Run("PrepareBedrockRequestBodyWithTokens_combined_large_payload", func(t *testing.T) {
++		var b bytes.Buffer
++		_, _ = b.WriteString(`{"model":"claude-opus-4-6","stream":true,"max_tokens":1024,"tools":[`)
++		for i := 0; i < 1500; i++ {
++			if i > 0 {
++				_ = b.WriteByte(',')
++			}
++			_, _ = fmt.Fprintf(&b, `{"name":"t%d","custom":{"defer_loading":true}}`, i)
++		}
++		_, _ = b.WriteString(`],"system":[`)
++		for i := 0; i < 1500; i++ {
++			if i > 0 {
++				_ = b.WriteByte(',')
++			}
++			_, _ = b.WriteString(`{"type":"text","text":"s","cache_control":{"type":"ephemeral","scope":"global","ttl":"10m"}}`)
++		}
++		_, _ = b.WriteString(`],"messages":[{"role":"assistant","content":[`)
++		for i := 0; i < 1500; i++ {
++			if i > 0 {
++				_ = b.WriteByte(',')
++			}
++			_, _ = fmt.Fprintf(&b, `{"type":"tool_use","id":"id.%d@bad","name":"t0","input":{}}`, i)
++		}
++		_, _ = b.WriteString(`]}],"padding":"`)
++		_, _ = b.WriteString(padding)
++		_, _ = b.WriteString(`"}`)
++		body := b.Bytes()
++
++		var out []byte
++		var err error
++		start := time.Now()
++		allocated := measureTotalAllocBytes(func() {
++			out, err = PrepareBedrockRequestBodyWithTokens(body, "us.anthropic.claude-opus-4-6-v1", []string{"context-1m-2025-08-07"}, true)
++		})
++		elapsed := time.Since(start)
++
++		require.NoError(t, err)
++		require.True(t, gjson.ValidBytes(out))
++		require.False(t, gjson.GetBytes(out, "tools.0.custom").Exists())
++		require.False(t, gjson.GetBytes(out, "system.0.cache_control.scope").Exists())
++		require.Equal(t, "id_1499_bad", gjson.GetBytes(out, "messages.0.content.1499.id").String())
++		require.Less(t, allocated, uint64(24*len(body)), "expected linear O(N) total allocation across full Bedrock pipeline, got %d bytes for %d-byte body", allocated, len(body))
++		require.Less(t, elapsed, time.Second)
++	})
++}
++
++func BenchmarkBedrockArrayRewrites(b *testing.B) {
++	const count = 500
++	padding := strings.Repeat("x", 128<<10)
++
++	var buf bytes.Buffer
++	_, _ = buf.WriteString(`{"tools":[`)
++	for i := 0; i < count; i++ {
++		if i > 0 {
++			_ = buf.WriteByte(',')
++		}
++		_, _ = fmt.Fprintf(&buf, `{"name":"t%d","custom":{"defer_loading":true}}`, i)
++	}
++	_, _ = buf.WriteString(`],"system":[`)
++	for i := 0; i < count; i++ {
++		if i > 0 {
++			_ = buf.WriteByte(',')
++		}
++		_, _ = buf.WriteString(`{"type":"text","text":"s","cache_control":{"type":"ephemeral","scope":"global","ttl":"10m"}}`)
++	}
++	_, _ = buf.WriteString(`],"messages":[{"role":"assistant","content":[`)
++	for i := 0; i < count; i++ {
++		if i > 0 {
++			_ = buf.WriteByte(',')
++		}
++		_, _ = fmt.Fprintf(&buf, `{"type":"tool_use","id":"id.%d:bad","name":"t0","input":{}}`, i)
++	}
++	_, _ = buf.WriteString(`]}],"padding":"`)
++	_, _ = buf.WriteString(padding)
++	_, _ = buf.WriteString(`"}`)
++	body := buf.Bytes()
++	model := "us.anthropic.claude-opus-4-6-v1"
++
++	b.Run("removeCustomFieldFromTools/legacy", func(b *testing.B) {
++		b.ReportAllocs()
++		for i := 0; i < b.N; i++ {
++			_ = legacyRemoveCustomFieldFromTools(body)
++		}
++	})
++	b.Run("removeCustomFieldFromTools/optimized", func(b *testing.B) {
++		b.ReportAllocs()
++		for i := 0; i < b.N; i++ {
++			_ = removeCustomFieldFromTools(body)
++		}
++	})
++	b.Run("sanitizeBedrockCacheControl/legacy", func(b *testing.B) {
++		b.ReportAllocs()
++		for i := 0; i < b.N; i++ {
++			_ = legacySanitizeBedrockCacheControl(body, model)
++		}
++	})
++	b.Run("sanitizeBedrockCacheControl/optimized", func(b *testing.B) {
++		b.ReportAllocs()
++		for i := 0; i < b.N; i++ {
++			_ = sanitizeBedrockCacheControl(body, model)
++		}
++	})
++	b.Run("sanitizeBedrockToolUseIDs/legacy", func(b *testing.B) {
++		b.ReportAllocs()
++		for i := 0; i < b.N; i++ {
++			_ = legacySanitizeBedrockToolUseIDs(body)
++		}
++	})
++	b.Run("sanitizeBedrockToolUseIDs/optimized", func(b *testing.B) {
++		b.ReportAllocs()
++		for i := 0; i < b.N; i++ {
++			_ = sanitizeBedrockToolUseIDs(body)
++		}
++	})
++}
+diff --git a/backend/internal/service/gateway_billing_header.go b/backend/internal/service/gateway_billing_header.go
+index fff59bacc..5d368f050 100644
+--- a/backend/internal/service/gateway_billing_header.go
++++ b/backend/internal/service/gateway_billing_header.go
+@@ -1,12 +1,10 @@
+ package service
+ 
+ import (
+-	"fmt"
+ 	"regexp"
+ 	"strings"
+ 
+ 	"github.com/tidwall/gjson"
+-	"github.com/tidwall/sjson"
+ )
+ 
+ // ccVersionInBillingRe matches the semver part of cc_version (X.Y.Z).
+@@ -34,12 +32,12 @@ func effectiveBillingUserAgent(mimicUserAgent, tokenType string, mimicClaudeCode
+ // Only touches system array blocks whose text starts with "x-anthropic-billing-header".
+ func syncBillingHeaderVersion(body []byte, userAgent string) []byte {
+ 	version := ExtractCLIVersion(userAgent)
+-	if version == "" {
++	if version == "" || len(body) == 0 {
+ 		return body
+ 	}
+ 
+-	systemResult := gjson.GetBytes(body, "system")
+-	if !systemResult.Exists() || !systemResult.IsArray() {
++	systemResult := parseRawJSONView(body).Get("system")
++	if !systemResult.IsArray() {
+ 		return body
+ 	}
+ 
+@@ -47,7 +45,7 @@ func syncBillingHeaderVersion(body []byte, userAgent string) []byte {
+ 	// The fingerprint depends only on the original messages and version, so it
+ 	// is the same for every billing block. Compute it lazily, at most once.
+ 	fingerprintedReplacement := ""
+-	idx := 0
++	var edits []jsonSpanEdit
+ 	systemResult.ForEach(func(_, item gjson.Result) bool {
+ 		text := item.Get("text")
+ 		if text.Exists() && text.Type == gjson.String &&
+@@ -58,14 +56,15 @@ func syncBillingHeaderVersion(body []byte, userAgent string) []byte {
+ 			newText := ccVersionWithFingerprintInBillingRe.ReplaceAllString(text.String(), fingerprintedReplacement)
+ 			newText = ccVersionInBillingRe.ReplaceAllString(newText, replacement)
+ 			if newText != text.String() {
+-				if updated, err := sjson.SetBytes(body, fmt.Sprintf("system.%d.text", idx), newText); err == nil {
+-					body = updated
++				if edit, ok := newJSONSpanEdit(text, string(appendSJSONString(nil, newText))); ok {
++					edits = append(edits, edit)
+ 				}
+ 			}
+ 		}
+-		idx++
+ 		return true
+ 	})
+-
++	if out, ok := applyJSONSpanEdits(body, edits); ok {
++		return out
++	}
+ 	return body
+ }
+diff --git a/backend/internal/service/gateway_claude_oauth_body.go b/backend/internal/service/gateway_claude_oauth_body.go
+index 5d58d262d..d9c3f9c7f 100644
+--- a/backend/internal/service/gateway_claude_oauth_body.go
++++ b/backend/internal/service/gateway_claude_oauth_body.go
+@@ -148,25 +148,24 @@ func deleteJSONPathBytes(body []byte, path string) ([]byte, bool) {
+ // 注入关闭时它是客户端的缓存意图，两种情形都没有删它的理由。
+ // 4 块上限属于上游硬约束，由 enforceCacheControlLimit 在各条出口兜底。
+ func normalizeClaudeOAuthSystemBody(body []byte) ([]byte, bool) {
+-	sys := gjson.GetBytes(body, "system")
++	if len(body) == 0 {
++		return body, false
++	}
++	sys := parseRawJSONView(body).Get("system")
+ 	if !sys.Exists() {
+ 		return body, false
+ 	}
+ 
+-	out := body
+-	modified := false
+-
+ 	switch {
+ 	case sys.Type == gjson.String:
+ 		sanitized := sanitizeSystemText(sys.String())
+ 		if sanitized != sys.String() {
+-			if next, ok := setJSONValueBytes(out, "system", sanitized); ok {
+-				out = next
+-				modified = true
++			if next, ok := setJSONValueBytes(body, "system", sanitized); ok {
++				return next, true
+ 			}
+ 		}
+ 	case sys.IsArray():
+-		index := 0
++		var edits []jsonSpanEdit
+ 		sys.ForEach(func(_, item gjson.Result) bool {
+ 			if item.Get("type").String() == "text" {
+ 				textResult := item.Get("text")
+@@ -174,20 +173,22 @@ func normalizeClaudeOAuthSystemBody(body []byte) ([]byte, bool) {
+ 					text := textResult.String()
+ 					sanitized := sanitizeSystemText(text)
+ 					if sanitized != text {
+-						if next, ok := setJSONValueBytes(out, fmt.Sprintf("system.%d.text", index), sanitized); ok {
+-							out = next
+-							modified = true
++						if edit, ok := newJSONSpanEdit(textResult, string(appendSJSONString(nil, sanitized))); ok {
++							edits = append(edits, edit)
+ 						}
+ 					}
+ 				}
+ 			}
+-
+-			index++
+ 			return true
+ 		})
++		if len(edits) > 0 {
++			if next, ok := applyJSONSpanEdits(body, edits); ok {
++				return next, true
++			}
++		}
+ 	}
+ 
+-	return out, modified
++	return body, false
+ }
+ 
+ func ensureClaudeOAuthMetadataUserID(body []byte, userID string) ([]byte, bool) {
+@@ -1102,6 +1103,72 @@ func enforceCacheControlLimit(body []byte) []byte {
+ 	return normalizeCacheControlTTLOrder(out)
+ }
+ 
++type cacheControlTarget struct {
++	parent gjson.Result
++	cc     gjson.Result
++	log    string
++}
++
++func collectCacheControlTargets(root gjson.Result) (invalidThinking, messageTargets, toolTargets, systemTargets []cacheControlTarget) {
++	system := root.Get("system")
++	if system.IsArray() {
++		system.ForEach(func(_, item gjson.Result) bool {
++			if cc := item.Get("cache_control"); cc.Exists() {
++				if item.Get("type").String() == "thinking" {
++					invalidThinking = append(invalidThinking, cacheControlTarget{
++						parent: item,
++						cc:     cc,
++						log:    "[Warning] Removed illegal cache_control from thinking block in system",
++					})
++				} else {
++					systemTargets = append(systemTargets, cacheControlTarget{parent: item, cc: cc})
++				}
++			}
++			return true
++		})
++	}
++
++	messages := root.Get("messages")
++	if messages.IsArray() {
++		msgIndex := 0
++		messages.ForEach(func(_, msg gjson.Result) bool {
++			content := msg.Get("content")
++			if content.IsArray() {
++				contentIndex := 0
++				content.ForEach(func(_, item gjson.Result) bool {
++					if cc := item.Get("cache_control"); cc.Exists() {
++						if item.Get("type").String() == "thinking" {
++							invalidThinking = append(invalidThinking, cacheControlTarget{
++								parent: item,
++								cc:     cc,
++								log:    fmt.Sprintf("[Warning] Removed illegal cache_control from thinking block in messages[%d].content[%d]", msgIndex, contentIndex),
++							})
++						} else {
++							messageTargets = append(messageTargets, cacheControlTarget{parent: item, cc: cc})
++						}
++					}
++					contentIndex++
++					return true
++				})
++			}
++			msgIndex++
++			return true
++		})
++	}
++
++	tools := root.Get("tools")
++	if tools.IsArray() {
++		tools.ForEach(func(_, tool gjson.Result) bool {
++			if cc := tool.Get("cache_control"); cc.Exists() {
++				toolTargets = append(toolTargets, cacheControlTarget{parent: tool, cc: cc})
++			}
++			return true
++		})
++	}
++
++	return invalidThinking, messageTargets, toolTargets, systemTargets
++}
++
+ // enforceCacheControlBlockLimit 强制执行 cache_control 块数量限制（最多 4 个）。
+ // 顶层 cache_control 对象计入该上限且始终保留；超限时优先移除工具断点，
+ // 再移除 messages 断点，最后才移除 system 断点。
+@@ -1110,84 +1177,66 @@ func enforceCacheControlBlockLimit(body []byte) []byte {
+ 		return body
+ 	}
+ 
+-	invalidThinking, messagePaths, toolPaths, systemPaths := collectCacheControlPaths(body)
+-	out := body
+-	modified := false
++	root := parseRawJSONView(body)
++	invalidThinking, messageTargets, toolTargets, systemTargets := collectCacheControlTargets(root)
++	var edits []jsonSpanEdit
+ 
+-	// 先清理 thinking 块中的非法 cache_control（thinking 块不支持该字段）
+-	for _, item := range invalidThinking {
+-		if !gjson.GetBytes(out, item.path).Exists() {
+-			continue
++	deleteParentCacheControl := func(parent gjson.Result) bool {
++		if !parent.IsObject() {
++			return false
++		}
++		cleaned, err := sjson.Delete(parent.Raw, "cache_control")
++		if err != nil || cleaned == parent.Raw {
++			return false
+ 		}
+-		next, ok := deleteJSONPathBytes(out, item.path)
++		edit, ok := newJSONSpanEdit(parent, cleaned)
+ 		if !ok {
+-			continue
++			return false
+ 		}
+-		out = next
+-		modified = true
+-		logger.LegacyPrintf("service.gateway", "%s", item.log)
+-	}
+-
+-	topLevelCount := 0
+-	if gjson.GetBytes(out, "cache_control").IsObject() {
+-		topLevelCount = 1
++		edits = append(edits, edit)
++		return true
+ 	}
+ 
+-	count := len(messagePaths) + len(toolPaths) + len(systemPaths) + topLevelCount
+-	if count <= maxCacheControlBlocks {
+-		if modified {
+-			return out
++	// 先清理 thinking 块中的非法 cache_control（thinking 块不支持该字段）
++	for _, item := range invalidThinking {
++		if deleteParentCacheControl(item.parent) {
++			logger.LegacyPrintf("service.gateway", "%s", item.log)
+ 		}
+-		return body
+ 	}
+ 
+-	// 超限：优先从 tools 中移除，再从 messages 中移除，最后才从 system 中移除。
+-	remaining := count - maxCacheControlBlocks
+-	for i := len(toolPaths) - 1; i >= 0 && remaining > 0; i-- {
+-		path := toolPaths[i]
+-		if !gjson.GetBytes(out, path).Exists() {
+-			continue
+-		}
+-		next, ok := deleteJSONPathBytes(out, path)
+-		if !ok {
+-			continue
+-		}
+-		out = next
+-		modified = true
+-		remaining--
++	topLevelCount := 0
++	if root.Get("cache_control").IsObject() {
++		topLevelCount = 1
+ 	}
+ 
+-	for _, path := range messagePaths {
+-		if remaining <= 0 {
+-			break
++	count := len(messageTargets) + len(toolTargets) + len(systemTargets) + topLevelCount
++	if count > maxCacheControlBlocks {
++		// 超限：优先从 tools 中移除，再从 messages 中移除，最后才从 system 中移除。
++		remaining := count - maxCacheControlBlocks
++		for i := len(toolTargets) - 1; i >= 0 && remaining > 0; i-- {
++			if deleteParentCacheControl(toolTargets[i].parent) {
++				remaining--
++			}
+ 		}
+-		if !gjson.GetBytes(out, path).Exists() {
+-			continue
++		for _, item := range messageTargets {
++			if remaining <= 0 {
++				break
++			}
++			if deleteParentCacheControl(item.parent) {
++				remaining--
++			}
+ 		}
+-		next, ok := deleteJSONPathBytes(out, path)
+-		if !ok {
+-			continue
++		for i := len(systemTargets) - 1; i >= 0 && remaining > 0; i-- {
++			if deleteParentCacheControl(systemTargets[i].parent) {
++				remaining--
++			}
+ 		}
+-		out = next
+-		modified = true
+-		remaining--
+ 	}
+ 
+-	for i := len(systemPaths) - 1; i >= 0 && remaining > 0; i-- {
+-		path := systemPaths[i]
+-		if !gjson.GetBytes(out, path).Exists() {
+-			continue
+-		}
+-		next, ok := deleteJSONPathBytes(out, path)
+-		if !ok {
+-			continue
+-		}
+-		out = next
+-		modified = true
+-		remaining--
++	if len(edits) == 0 {
++		return body
+ 	}
+-
+-	if modified {
++	if out, ok := applyJSONSpanEdits(body, edits); ok {
+ 		return out
+ 	}
+ 	return body
+@@ -1203,34 +1252,56 @@ func enforceCacheControlBlockLimit(body []byte) []byte {
+ // written at the 1h rate, so the earlier breakpoints add no cache write cost.
+ // Requests with a valid order are returned unchanged.
+ func normalizeCacheControlTTLOrder(body []byte) []byte {
+-	_, messagePaths, toolPaths, systemPaths := collectCacheControlPaths(body)
+-	paths := make([]string, 0, len(toolPaths)+len(systemPaths)+len(messagePaths)+1)
+-	paths = append(paths, toolPaths...)
+-	paths = append(paths, systemPaths...)
+-	paths = append(paths, messagePaths...)
++	if len(body) == 0 {
++		return body
++	}
++	root := parseRawJSONView(body)
++	_, messageTargets, toolTargets, systemTargets := collectCacheControlTargets(root)
++	type ttlOrderTarget struct {
++		parent gjson.Result
++		cc     gjson.Result
++	}
++	targets := make([]ttlOrderTarget, 0, len(toolTargets)+len(systemTargets)+len(messageTargets)+1)
++	for _, t := range toolTargets {
++		targets = append(targets, ttlOrderTarget{parent: t.parent, cc: t.cc})
++	}
++	for _, t := range systemTargets {
++		targets = append(targets, ttlOrderTarget{parent: t.parent, cc: t.cc})
++	}
++	for _, t := range messageTargets {
++		targets = append(targets, ttlOrderTarget{parent: t.parent, cc: t.cc})
++	}
+ 	// A top-level cache_control applies to the last cacheable block.
+-	if gjson.GetBytes(body, "cache_control").Exists() {
+-		paths = append(paths, "cache_control")
++	if topCC := root.Get("cache_control"); topCC.Exists() {
++		targets = append(targets, ttlOrderTarget{parent: root, cc: topCC})
+ 	}
+ 
+ 	last1h := -1
+-	for i, path := range paths {
+-		if gjson.GetBytes(body, path+".ttl").String() == cacheTTLTarget1h {
++	for i, target := range targets {
++		if target.parent.Get("cache_control.ttl").String() == cacheTTLTarget1h {
+ 			last1h = i
+ 		}
+ 	}
++	if last1h < 0 {
++		return body
++	}
+ 
+-	out := body
+-	for _, path := range paths[:last1h+1] {
+-		cc := gjson.GetBytes(out, path)
++	var edits []jsonSpanEdit
++	for _, target := range targets[:last1h+1] {
++		cc := target.cc
+ 		if cc.Get("type").String() != "ephemeral" || cc.Get("ttl").String() == cacheTTLTarget1h {
+ 			continue
+ 		}
+-		if next, err := sjson.SetBytes(out, path+".ttl", cacheTTLTarget1h); err == nil {
+-			out = next
++		if rewritten, err := sjson.Set(cc.Raw, "ttl", cacheTTLTarget1h); err == nil && rewritten != cc.Raw {
++			if edit, ok := newJSONSpanEdit(cc, rewritten); ok {
++				edits = append(edits, edit)
++			}
+ 		}
+ 	}
+-	return out
++	if out, ok := applyJSONSpanEdits(body, edits); ok {
++		return out
++	}
++	return body
+ }
+ 
+ // injectAnthropicCacheControlTTL1h 将已有 ephemeral cache_control 块的 ttl 强制写为 1h。
+@@ -1293,68 +1364,53 @@ func forceEphemeralCacheControlTTL(body []byte, ttl string) []byte {
+ 	if len(body) == 0 || ttl == "" {
+ 		return body
+ 	}
+-	out := body
+-	var paths []string
+-	addPath := func(path string, value gjson.Result) {
+-		cc := value.Get("cache_control")
+-		if !cc.Exists() || cc.Get("type").String() != "ephemeral" {
++	root := parseRawJSONView(body)
++	var edits []jsonSpanEdit
++	collectCC := func(cc gjson.Result) {
++		if !cc.Exists() || cc.Get("type").String() != "ephemeral" || cc.Get("ttl").String() == ttl {
+ 			return
+ 		}
+-		if cc.Get("ttl").String() == ttl {
+-			return
++		if rewritten, err := sjson.Set(cc.Raw, "ttl", ttl); err == nil && rewritten != cc.Raw {
++			if edit, ok := newJSONSpanEdit(cc, rewritten); ok {
++				edits = append(edits, edit)
++			}
+ 		}
+-		paths = append(paths, path+".cache_control.ttl")
+ 	}
+ 
+-	if topCC := gjson.GetBytes(body, "cache_control"); topCC.Exists() && topCC.Get("type").String() == "ephemeral" && topCC.Get("ttl").String() != ttl {
+-		paths = append(paths, "cache_control.ttl")
+-	}
++	collectCC(root.Get("cache_control"))
+ 
+-	system := gjson.GetBytes(body, "system")
+-	if system.IsArray() {
+-		idx := -1
++	if system := root.Get("system"); system.IsArray() {
+ 		system.ForEach(func(_, block gjson.Result) bool {
+-			idx++
+-			addPath(fmt.Sprintf("system.%d", idx), block)
++			collectCC(block.Get("cache_control"))
+ 			return true
+ 		})
+ 	}
+ 
+-	messages := gjson.GetBytes(body, "messages")
+-	if messages.IsArray() {
+-		msgIdx := -1
++	if messages := root.Get("messages"); messages.IsArray() {
+ 		messages.ForEach(func(_, msg gjson.Result) bool {
+-			msgIdx++
+ 			content := msg.Get("content")
+ 			if !content.IsArray() {
+ 				return true
+ 			}
+-			contentIdx := -1
+ 			content.ForEach(func(_, block gjson.Result) bool {
+-				contentIdx++
+-				addPath(fmt.Sprintf("messages.%d.content.%d", msgIdx, contentIdx), block)
++				collectCC(block.Get("cache_control"))
+ 				return true
+ 			})
+ 			return true
+ 		})
+ 	}
+ 
+-	tools := gjson.GetBytes(body, "tools")
+-	if tools.IsArray() {
+-		idx := -1
++	if tools := root.Get("tools"); tools.IsArray() {
+ 		tools.ForEach(func(_, tool gjson.Result) bool {
+-			idx++
+-			addPath(fmt.Sprintf("tools.%d", idx), tool)
++			collectCC(tool.Get("cache_control"))
+ 			return true
+ 		})
+ 	}
+ 
+-	for _, path := range paths {
+-		if next, err := sjson.SetBytes(out, path, ttl); err == nil {
+-			out = next
+-		}
++	if out, ok := applyJSONSpanEdits(body, edits); ok {
++		return out
+ 	}
+-	return out
++	return body
+ }
+ 
+ func (s *GatewayService) shouldInjectAnthropicCacheTTL1h(ctx context.Context, account *Account) bool {
+diff --git a/backend/internal/service/gateway_messages_cache.go b/backend/internal/service/gateway_messages_cache.go
+index 646f8b217..1909b0d25 100644
+--- a/backend/internal/service/gateway_messages_cache.go
++++ b/backend/internal/service/gateway_messages_cache.go
+@@ -18,31 +18,35 @@ import (
+ // 变成中间某条，cache_control 还挂着就导致"前缀签名变化"，破坏缓存命中。
+ // 统一由代理重新打断点（addMessageCacheBreakpoints）才能在多轮间稳定。
+ func stripMessageCacheControl(body []byte) []byte {
+-	messages := gjson.GetBytes(body, "messages")
++	if len(body) == 0 {
++		return body
++	}
++	messages := parseRawJSONView(body).Get("messages")
+ 	if !messages.IsArray() {
+ 		return body
+ 	}
+-	msgIdx := -1
++	var edits []jsonSpanEdit
+ 	messages.ForEach(func(_, msg gjson.Result) bool {
+-		msgIdx++
+ 		content := msg.Get("content")
+ 		if !content.IsArray() {
+ 			return true
+ 		}
+-		blockIdx := -1
+ 		content.ForEach(func(_, block gjson.Result) bool {
+-			blockIdx++
+-			if !block.Get("cache_control").Exists() {
++			if !block.IsObject() || !block.Get("cache_control").Exists() {
+ 				return true
+ 			}
+-			path := fmt.Sprintf("messages.%d.content.%d.cache_control", msgIdx, blockIdx)
+-			if next, err := sjson.DeleteBytes(body, path); err == nil {
+-				body = next
++			if cleaned, err := sjson.Delete(block.Raw, "cache_control"); err == nil && cleaned != block.Raw {
++				if edit, ok := newJSONSpanEdit(block, cleaned); ok {
++					edits = append(edits, edit)
++				}
+ 			}
+ 			return true
+ 		})
+ 		return true
+ 	})
++	if out, ok := applyJSONSpanEdits(body, edits); ok {
++		return out
++	}
+ 	return body
+ }
+ 
+diff --git a/backend/internal/service/gateway_request_span_edit_test.go b/backend/internal/service/gateway_request_span_edit_test.go
+new file mode 100644
+index 000000000..895e95519
+--- /dev/null
++++ b/backend/internal/service/gateway_request_span_edit_test.go
+@@ -0,0 +1,439 @@
++package service
++
++import (
++	"bytes"
++	"encoding/json"
++	"fmt"
++	"strings"
++	"testing"
++
++	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
++	"github.com/stretchr/testify/require"
++	"github.com/tidwall/gjson"
++)
++
++func TestGatewayRequestArrayRewritesLargePayloadAllocation(t *testing.T) {
++	const itemCount = 3000
++	padding := strings.Repeat("p", 1<<20)
++
++	t.Run("enforceCacheControlLimit_many_overflow_blocks", func(t *testing.T) {
++		var b bytes.Buffer
++		_, _ = b.WriteString(`{"messages":[{"role":"user","content":[`)
++		for i := 0; i < itemCount; i++ {
++			if i > 0 {
++				_ = b.WriteByte(',')
++			}
++			_, _ = b.WriteString(`{"type":"text","text":"m","cache_control":{"type":"ephemeral"}}`)
++		}
++		_, _ = b.WriteString(`]}],"padding":"`)
++		_, _ = b.WriteString(padding)
++		_, _ = b.WriteString(`"}`)
++		body := b.Bytes()
++
++		var out []byte
++		allocated := measureTotalAllocBytes(func() {
++			out = enforceCacheControlLimit(body)
++		})
++		require.True(t, gjson.ValidBytes(out))
++		require.Equal(t, maxCacheControlBlocks, bytes.Count(out, cacheControlKeyBytes))
++		require.Less(t, allocated, uint64(16*len(body)))
++	})
++
++	t.Run("forceEphemeralCacheControlTTL_many_blocks", func(t *testing.T) {
++		var b bytes.Buffer
++		_, _ = b.WriteString(`{"messages":[{"role":"user","content":[`)
++		for i := 0; i < itemCount; i++ {
++			if i > 0 {
++				_ = b.WriteByte(',')
++			}
++			_, _ = b.WriteString(`{"type":"text","text":"m","cache_control":{"type":"ephemeral","ttl":"5m"}}`)
++		}
++		_, _ = b.WriteString(`]}],"padding":"`)
++		_, _ = b.WriteString(padding)
++		_, _ = b.WriteString(`"}`)
++		body := b.Bytes()
++
++		var out []byte
++		allocated := measureTotalAllocBytes(func() {
++			out = forceEphemeralCacheControlTTL(body, cacheTTLTarget1h)
++		})
++		require.True(t, gjson.ValidBytes(out))
++		require.Equal(t, itemCount, bytes.Count(out, []byte(`"1h"`)))
++		require.Less(t, allocated, uint64(16*len(body)))
++	})
++
++	t.Run("stripDeferredToolCacheControl_many_tools", func(t *testing.T) {
++		var b bytes.Buffer
++		_, _ = b.WriteString(`{"tools":[`)
++		for i := 0; i < itemCount; i++ {
++			if i > 0 {
++				_ = b.WriteByte(',')
++			}
++			_, _ = fmt.Fprintf(&b, `{"name":"t%d","defer_loading":true,"cache_control":{"type":"ephemeral"}}`, i)
++		}
++		_, _ = b.WriteString(`],"padding":"`)
++		_, _ = b.WriteString(padding)
++		_, _ = b.WriteString(`"}`)
++		body := b.Bytes()
++
++		var out []byte
++		allocated := measureTotalAllocBytes(func() {
++			out = stripDeferredToolCacheControl(body)
++		})
++		require.True(t, gjson.ValidBytes(out))
++		require.Zero(t, bytes.Count(out, cacheControlKeyBytes))
++		require.Less(t, allocated, uint64(16*len(body)))
++	})
++
++	t.Run("stripMessageCacheControl_many_blocks", func(t *testing.T) {
++		var b bytes.Buffer
++		_, _ = b.WriteString(`{"messages":[{"role":"user","content":[`)
++		for i := 0; i < itemCount; i++ {
++			if i > 0 {
++				_ = b.WriteByte(',')
++			}
++			_, _ = b.WriteString(`{"type":"text","text":"m","cache_control":{"type":"ephemeral"}}`)
++		}
++		_, _ = b.WriteString(`]}],"padding":"`)
++		_, _ = b.WriteString(padding)
++		_, _ = b.WriteString(`"}`)
++		body := b.Bytes()
++
++		var out []byte
++		allocated := measureTotalAllocBytes(func() {
++			out = stripMessageCacheControl(body)
++		})
++		require.True(t, gjson.ValidBytes(out))
++		require.Zero(t, bytes.Count(out, cacheControlKeyBytes))
++		require.Less(t, allocated, uint64(16*len(body)))
++	})
++
++	t.Run("syncBillingHeaderVersion_many_system_blocks", func(t *testing.T) {
++		buildBody := func(pad string) []byte {
++			var b bytes.Buffer
++			_, _ = b.WriteString(`{"system":[`)
++			for i := 0; i < 1500; i++ {
++				if i > 0 {
++					_ = b.WriteByte(',')
++				}
++				_, _ = b.WriteString(`{"type":"text","text":"x-anthropic-billing-header: cc_version=1.0.0; cc_entrypoint=cli"}`)
++			}
++			_, _ = b.WriteString(`],"messages":[{"role":"user","content":"`)
++			_, _ = b.WriteString(pad)
++			_, _ = b.WriteString(`"}]}`)
++			return b.Bytes()
++		}
++		smallBody := buildBody(strings.Repeat("p", 16<<10))
++		largeBody := buildBody(strings.Repeat("p", 2<<20))
++
++		smallAlloc := measureTotalAllocBytes(func() {
++			_ = syncBillingHeaderVersion(smallBody, "claude-cli/2.1.200 (external, cli)")
++		})
++		var out []byte
++		largeAlloc := measureTotalAllocBytes(func() {
++			out = syncBillingHeaderVersion(largeBody, "claude-cli/2.1.200 (external, cli)")
++		})
++		require.True(t, gjson.ValidBytes(out))
++		require.Equal(t, 1500, bytes.Count(out, []byte("cc_version=2.1.200")))
++		deltaBytes := uint64(len(largeBody) - len(smallBody))
++		if largeAlloc > smallAlloc {
++			require.Less(t, largeAlloc-smallAlloc, 8*deltaBytes)
++		}
++	})
++
++	t.Run("normalizeClaudeOAuthSystemBody_many_system_blocks", func(t *testing.T) {
++		var b bytes.Buffer
++		_, _ = b.WriteString(`{"system":[`)
++		for i := 0; i < itemCount; i++ {
++			if i > 0 {
++				_ = b.WriteByte(',')
++			}
++			_, _ = b.WriteString(`{"type":"text","text":"You are OpenCode, the best coding agent on the planet."}`)
++		}
++		_, _ = b.WriteString(`],"padding":"`)
++		_, _ = b.WriteString(padding)
++		_, _ = b.WriteString(`"}`)
++		body := b.Bytes()
++
++		var out []byte
++		var modified bool
++		allocated := measureTotalAllocBytes(func() {
++			out, modified = normalizeClaudeOAuthSystemBody(body)
++		})
++		require.True(t, modified)
++		require.True(t, gjson.ValidBytes(out))
++		require.Zero(t, bytes.Count(out, []byte("OpenCode")))
++		require.Less(t, allocated, uint64(16*len(body)))
++	})
++
++	t.Run("convertAntigravityCompatResponsesToAnthropic_root_input_array", func(t *testing.T) {
++		const sysCount = 1500
++		buildRawInput := func(pad string) json.RawMessage {
++			var b bytes.Buffer
++			_ = b.WriteByte('[')
++			for i := 0; i < sysCount; i++ {
++				if i > 0 {
++					_ = b.WriteByte(',')
++				}
++				_, _ = b.WriteString(`{"role":"system","content":"You are Claude Code, Anthropic's official CLI for Claude. Follow user rules."}`)
++			}
++			_, _ = b.WriteString(`,{"role":"user","content":"`)
++			_, _ = b.WriteString(pad)
++			_, _ = b.WriteString(`"}]`)
++			return json.RawMessage(append([]byte(nil), b.Bytes()...))
++		}
++		smallInput := buildRawInput(strings.Repeat("p", 16<<10))
++		largeInput := buildRawInput(strings.Repeat("p", 2<<20))
++
++		smallReq := &apicompat.ResponsesRequest{Model: "claude-sonnet-4-6", Input: smallInput}
++		smallAlloc := measureTotalAllocBytes(func() {
++			_, err := convertAntigravityCompatResponsesToAnthropic(smallReq)
++			require.NoError(t, err)
++		})
++
++		largeReq := &apicompat.ResponsesRequest{Model: "claude-sonnet-4-6", Input: largeInput}
++		var anthropicReq *apicompat.AnthropicRequest
++		var err error
++		largeAlloc := measureTotalAllocBytes(func() {
++			anthropicReq, err = convertAntigravityCompatResponsesToAnthropic(largeReq)
++		})
++		require.NoError(t, err)
++		require.NotNil(t, anthropicReq)
++		require.Zero(t, bytes.Count(largeReq.Input, []byte("Claude Code")))
++		require.Equal(t, sysCount, bytes.Count(largeReq.Input, []byte("You are an AI agent.")))
++		deltaBytes := uint64(len(largeInput) - len(smallInput))
++		if largeAlloc > smallAlloc {
++			require.Less(t, largeAlloc-smallAlloc, 16*deltaBytes)
++		}
++	})
++
++	t.Run("normalizeGPT6ResponsesSampling_many_includes", func(t *testing.T) {
++		var b bytes.Buffer
++		_, _ = b.WriteString(`{"model":"gpt-6-sol","include":["reasoning.encrypted_content"`)
++		for i := 0; i < itemCount; i++ {
++			_, _ = b.WriteString(`,"message.output_text.logprobs"`)
++		}
++		_, _ = b.WriteString(`],"input":"`)
++		_, _ = b.WriteString(padding)
++		_, _ = b.WriteString(`"}`)
++		body := b.Bytes()
++
++		var out []byte
++		var changed bool
++		var err error
++		allocated := measureTotalAllocBytes(func() {
++			out, changed, err = normalizeGPT6ResponsesSampling(body, "gpt-6-sol")
++		})
++		require.NoError(t, err)
++		require.True(t, changed)
++		require.Equal(t, `["reasoning.encrypted_content"]`, gjson.GetBytes(out, "include").Raw)
++		require.Less(t, allocated, uint64(16*len(body)))
++	})
++
++	t.Run("ensureDeepSeekAnthropicThinkingBlocks_many_messages", func(t *testing.T) {
++		var b bytes.Buffer
++		_, _ = b.WriteString(`{"messages":[`)
++		for i := 0; i < itemCount; i++ {
++			if i > 0 {
++				_ = b.WriteByte(',')
++			}
++			_, _ = fmt.Fprintf(&b, `{"role":"assistant","content":[{"type":"tool_use","id":"c%d","name":"fn","input":{}}]}`, i)
++		}
++		_, _ = b.WriteString(`],"padding":"`)
++		_, _ = b.WriteString(padding)
++		_, _ = b.WriteString(`"}`)
++		body := b.Bytes()
++
++		var out []byte
++		allocated := measureTotalAllocBytes(func() {
++			out = ensureDeepSeekAnthropicThinkingBlocks(body)
++		})
++		require.True(t, gjson.ValidBytes(out))
++		require.Equal(t, "thinking", gjson.GetBytes(out, "messages.0.content.0.type").String())
++		require.Less(t, allocated, uint64(16*len(body)))
++	})
++
++	t.Run("ensureGeminiChatThoughtSignatures_many_tool_calls", func(t *testing.T) {
++		account := &Account{
++			Platform:    PlatformOpenAI,
++			Type:        AccountTypeAPIKey,
++			Credentials: map[string]any{"base_url": "https://generativelanguage.googleapis.com/v1beta/openai"},
++		}
++		var b bytes.Buffer
++		_, _ = b.WriteString(`{"messages":[{"role":"assistant","tool_calls":[`)
++		for i := 0; i < itemCount; i++ {
++			if i > 0 {
++				_ = b.WriteByte(',')
++			}
++			_, _ = fmt.Fprintf(&b, `{"id":"c%d","type":"function","function":{"name":"fn","arguments":"{}"}}`, i)
++		}
++		_, _ = b.WriteString(`]}],"padding":"`)
++		_, _ = b.WriteString(padding)
++		_, _ = b.WriteString(`"}`)
++		body := b.Bytes()
++
++		var out []byte
++		allocated := measureTotalAllocBytes(func() {
++			out = ensureGeminiChatThoughtSignatures(account, body)
++		})
++		require.True(t, gjson.ValidBytes(out))
++		require.NotEmpty(t, gjson.GetBytes(out, "messages.0.tool_calls.0.extra_content.google.thought_signature").String())
++		require.Less(t, allocated, uint64(16*len(body)))
++	})
++
++	t.Run("removeOpenAIResponsesRejectedStatusAtIndex_many_items", func(t *testing.T) {
++		var b bytes.Buffer
++		_, _ = b.WriteString(`{"input":[`)
++		for i := 0; i < itemCount; i++ {
++			if i > 0 {
++				_ = b.WriteByte(',')
++			}
++			_, _ = b.WriteString(`{"type":"function_call","status":"completed","name":"fn"}`)
++		}
++		_, _ = b.WriteString(`],"padding":"`)
++		_, _ = b.WriteString(padding)
++		_, _ = b.WriteString(`"}`)
++		body := b.Bytes()
++
++		var out []byte
++		var ok bool
++		var err error
++		allocated := measureTotalAllocBytes(func() {
++			out, _, ok, err = removeOpenAIResponsesRejectedStatusAtIndex(body, 0)
++		})
++		require.NoError(t, err)
++		require.True(t, ok)
++		require.True(t, gjson.ValidBytes(out))
++		require.Zero(t, bytes.Count(out, []byte(`"status"`)))
++		require.Less(t, allocated, uint64(16*len(body)))
++	})
++
++	t.Run("canonicalizeGrokMediaImageURLFields_many_images", func(t *testing.T) {
++		var b bytes.Buffer
++		_, _ = b.WriteString(`{"images":[`)
++		for i := 0; i < itemCount; i++ {
++			if i > 0 {
++				_ = b.WriteByte(',')
++			}
++			_, _ = fmt.Fprintf(&b, `{"image_url":"https://example.com/%d.png"}`, i)
++		}
++		_, _ = b.WriteString(`],"padding":"`)
++		_, _ = b.WriteString(padding)
++		_, _ = b.WriteString(`"}`)
++		body := b.Bytes()
++
++		var out []byte
++		var err error
++		allocated := measureTotalAllocBytes(func() {
++			out, err = canonicalizeGrokMediaImageURLFields(body, "images")
++		})
++		require.NoError(t, err)
++		require.True(t, gjson.ValidBytes(out))
++		require.Zero(t, bytes.Count(out, []byte(`"image_url"`)))
++		require.Equal(t, "https://example.com/0.png", gjson.GetBytes(out, "images.0.url").String())
++		require.Less(t, allocated, uint64(16*len(body)))
++	})
++
++	t.Run("ensureDeepSeekChatReasoningPlaceholders_truncated_tail", func(t *testing.T) {
++		account := &Account{
++			Platform:    PlatformOpenAI,
++			Type:        AccountTypeAPIKey,
++			Credentials: map[string]any{"base_url": "https://api.deepseek.com/v1"},
++		}
++		var b bytes.Buffer
++		_, _ = b.WriteString(`{"model":"deepseek-reasoner","messages":[`)
++		for i := 0; i < itemCount; i++ {
++			if i > 0 {
++				_ = b.WriteByte(',')
++			}
++			_, _ = b.WriteString(`{"role":"assistant","content":"ok"}`)
++		}
++		// Unclosed trailing object should return unchanged without rewriting.
++		_, _ = b.WriteString(`,{"role":"assistant","content":"`)
++		_, _ = b.WriteString(padding)
++		body := b.Bytes()
++
++		var out []byte
++		allocated := measureTotalAllocBytes(func() {
++			out = ensureDeepSeekChatReasoningPlaceholders(account, body)
++		})
++		require.Equal(t, body, out)
++		require.Less(t, allocated, uint64(4*len(body)))
++	})
++
++	t.Run("normalizeOllamaCloudChatCompletionsResponseJSON_many_choices", func(t *testing.T) {
++		var b bytes.Buffer
++		_, _ = b.WriteString(`{"choices":[`)
++		for i := 0; i < itemCount; i++ {
++			if i > 0 {
++				_ = b.WriteByte(',')
++			}
++			_, _ = fmt.Fprintf(&b, `{"index":%d,"message":{"role":"assistant","reasoning":"think"},"delta":{"reasoning":"d"}}`, i)
++		}
++		_, _ = b.WriteString(`],"padding":"`)
++		_, _ = b.WriteString(padding)
++		_, _ = b.WriteString(`"}`)
++		body := b.Bytes()
++
++		var out []byte
++		allocated := measureTotalAllocBytes(func() {
++			out = normalizeOllamaCloudChatCompletionsResponseJSON(body)
++		})
++		require.True(t, gjson.ValidBytes(out))
++		require.Equal(t, "think", gjson.GetBytes(out, "choices.0.message.reasoning_content").String())
++		require.Equal(t, "d", gjson.GetBytes(out, "choices.0.delta.reasoning_content").String())
++		require.Less(t, allocated, uint64(16*len(body)))
++	})
++
++	t.Run("stripEmptyChatToolCallIdentity_many_tool_calls", func(t *testing.T) {
++		var b bytes.Buffer
++		_, _ = b.WriteString(`{"choices":[{"index":0,"delta":{"tool_calls":[`)
++		for i := 0; i < itemCount; i++ {
++			if i > 0 {
++				_ = b.WriteByte(',')
++			}
++			_, _ = fmt.Fprintf(&b, `{"index":%d,"id":"","function":{"name":"","arguments":"x"}}`, i)
++		}
++		_, _ = b.WriteString(`]}}],"padding":"`)
++		_, _ = b.WriteString(padding)
++		_, _ = b.WriteString(`"}`)
++		payload := b.Bytes()
++
++		var out []byte
++		var changed bool
++		allocated := measureTotalAllocBytes(func() {
++			out, changed = stripEmptyChatToolCallIdentity(payload)
++		})
++		require.True(t, changed)
++		require.True(t, gjson.ValidBytes(out))
++		require.False(t, gjson.GetBytes(out, "choices.0.delta.tool_calls.0.id").Exists())
++		require.False(t, gjson.GetBytes(out, "choices.0.delta.tool_calls.0.function.name").Exists())
++		require.Equal(t, "x", gjson.GetBytes(out, "choices.0.delta.tool_calls.0.function.arguments").String())
++		require.Less(t, allocated, uint64(16*len(payload)))
++	})
++
++	t.Run("normalizeCompletedImageGenerationStatus_many_outputs", func(t *testing.T) {
++		var b bytes.Buffer
++		_, _ = b.WriteString(`{"type":"response.completed","response":{"output":[`)
++		for i := 0; i < itemCount; i++ {
++			if i > 0 {
++				_ = b.WriteByte(',')
++			}
++			_, _ = fmt.Fprintf(&b, `{"type":"image_generation_call","id":"img_%d","status":"generating","result":"b64"}`, i)
++		}
++		_, _ = b.WriteString(`],"padding":"`)
++		_, _ = b.WriteString(padding)
++		_, _ = b.WriteString(`"}}`)
++		data := b.Bytes()
++
++		var out []byte
++		var changed bool
++		allocated := measureTotalAllocBytes(func() {
++			out, changed = normalizeCompletedImageGenerationStatus(data)
++		})
++		require.True(t, changed)
++		require.True(t, gjson.ValidBytes(out))
++		require.Equal(t, "completed", gjson.GetBytes(out, "response.output.0.status").String())
++		require.Less(t, allocated, uint64(16*len(data)))
++	})
++}
+diff --git a/backend/internal/service/gateway_tool_rewrite.go b/backend/internal/service/gateway_tool_rewrite.go
+index 0a114ec6a..324447d23 100644
+--- a/backend/internal/service/gateway_tool_rewrite.go
++++ b/backend/internal/service/gateway_tool_rewrite.go
+@@ -310,20 +310,27 @@ func isDeferredLoadingTool(tool gjson.Result) bool {
+ // stripDeferredToolCacheControl removes the cache marker Anthropic rejects on
+ // deferred tools. Only the literal JSON boolean true enables deferred loading.
+ func stripDeferredToolCacheControl(body []byte) []byte {
+-	tools := gjson.GetBytes(body, "tools")
++	if len(body) == 0 {
++		return body
++	}
++	tools := parseRawJSONView(body).Get("tools")
+ 	if !tools.IsArray() {
+ 		return body
+ 	}
+-	idx := 0
++	var edits []jsonSpanEdit
+ 	tools.ForEach(func(_, tool gjson.Result) bool {
+-		if isDeferredLoadingTool(tool) && tool.Get("cache_control").Exists() {
+-			if next, err := sjson.DeleteBytes(body, fmt.Sprintf("tools.%d.cache_control", idx)); err == nil {
+-				body = next
++		if tool.IsObject() && isDeferredLoadingTool(tool) && tool.Get("cache_control").Exists() {
++			if cleaned, err := sjson.Delete(tool.Raw, "cache_control"); err == nil && cleaned != tool.Raw {
++				if edit, ok := newJSONSpanEdit(tool, cleaned); ok {
++					edits = append(edits, edit)
++				}
+ 			}
+ 		}
+-		idx++
+ 		return true
+ 	})
++	if out, ok := applyJSONSpanEdits(body, edits); ok {
++		return out
++	}
+ 	return body
+ }
+ 
+diff --git a/backend/internal/service/grok_media.go b/backend/internal/service/grok_media.go
+index 15ad5342b..43c6a1a41 100644
+--- a/backend/internal/service/grok_media.go
++++ b/backend/internal/service/grok_media.go
+@@ -1120,16 +1120,35 @@ func normalizeGrokMediaForwardBody(endpoint GrokMediaEndpoint, body []byte, cont
+ func canonicalizeGrokMediaImageURLFields(body []byte, fields ...string) ([]byte, error) {
+ 	out := body
+ 	for _, field := range fields {
+-		value := gjson.GetBytes(out, field)
++		value := parseRawJSONView(out).Get(field)
+ 		if !value.Exists() {
+ 			continue
+ 		}
+ 		if value.IsArray() {
+-			for index := range value.Array() {
+-				var err error
+-				out, err = canonicalizeGrokMediaImageURLObject(out, fmt.Sprintf("%s.%d", field, index))
++			var edits []jsonSpanEdit
++			var editErr error
++			value.ForEach(func(_, item gjson.Result) bool {
++				if !item.IsObject() {
++					return true
++				}
++				rewritten, changed, err := canonicalizeGrokMediaImageURLItemRaw(item)
+ 				if err != nil {
+-					return nil, err
++					editErr = err
++					return false
++				}
++				if changed {
++					if edit, ok := newJSONSpanEdit(item, rewritten); ok {
++						edits = append(edits, edit)
++					}
++				}
++				return true
++			})
++			if editErr != nil {
++				return nil, editErr
++			}
++			if len(edits) > 0 {
++				if next, ok := applyJSONSpanEdits(out, edits); ok {
++					out = next
+ 				}
+ 			}
+ 			continue
+@@ -1143,6 +1162,26 @@ func canonicalizeGrokMediaImageURLFields(body []byte, fields ...string) ([]byte,
+ 	return out, nil
+ }
+ 
++func canonicalizeGrokMediaImageURLItemRaw(item gjson.Result) (string, bool, error) {
++	legacy := item.Get("image_url")
++	if !legacy.Exists() {
++		return "", false, nil
++	}
++	updated := item.Raw
++	if strings.TrimSpace(item.Get("url").String()) == "" {
++		next, err := sjson.Set(updated, "url", legacy.Value())
++		if err != nil {
++			return "", false, fmt.Errorf("normalize grok media image url: %w", err)
++		}
++		updated = next
++	}
++	updated, err := sjson.Delete(updated, "image_url")
++	if err != nil {
++		return "", false, fmt.Errorf("remove legacy grok media image url: %w", err)
++	}
++	return updated, updated != item.Raw, nil
++}
++
+ func canonicalizeGrokMediaImageURLObject(body []byte, path string) ([]byte, error) {
+ 	legacyPath := path + ".image_url"
+ 	legacy := gjson.GetBytes(body, legacyPath)
+diff --git a/backend/internal/service/hot_path_zero_copy_test.go b/backend/internal/service/hot_path_zero_copy_test.go
+index bc29039ba..39ecb238a 100644
+--- a/backend/internal/service/hot_path_zero_copy_test.go
++++ b/backend/internal/service/hot_path_zero_copy_test.go
+@@ -246,7 +246,7 @@ func TestDeleteJSONPathIfPresent(t *testing.T) {
+ 	require.Zero(t, allocs)
+ }
+ 
+-// referenceSanitizeBedrockCacheControl is the copying implementation.
++// referenceSanitizeBedrockCacheControl is the legacy sjson.DeleteBytes implementation.
+ func referenceSanitizeBedrockCacheControl(body []byte, modelID string) []byte {
+ 	isClaude45 := isBedrockClaude45OrNewer(modelID)
+ 	systemArr := gjson.GetBytes(body, "system")
+@@ -259,7 +259,7 @@ func referenceSanitizeBedrockCacheControl(body []byte, modelID string) []byte {
+ 			if !cc.Exists() || !cc.IsObject() {
+ 				continue
+ 			}
+-			body = deleteCacheControlUnsupportedFields(body, fmt.Sprintf("system.%d.cache_control", i), cc, isClaude45)
++			body = referenceDeleteCacheControlUnsupportedFields(body, fmt.Sprintf("system.%d.cache_control", i), cc, isClaude45)
+ 		}
+ 	}
+ 	messages := gjson.GetBytes(body, "messages")
+@@ -282,7 +282,27 @@ func referenceSanitizeBedrockCacheControl(body []byte, modelID string) []byte {
+ 			if !cc.Exists() || !cc.IsObject() {
+ 				continue
+ 			}
+-			body = deleteCacheControlUnsupportedFields(body, fmt.Sprintf("messages.%d.content.%d.cache_control", mi, ci), cc, isClaude45)
++			body = referenceDeleteCacheControlUnsupportedFields(body, fmt.Sprintf("messages.%d.content.%d.cache_control", mi, ci), cc, isClaude45)
++		}
++	}
++	return body
++}
++
++func referenceDeleteCacheControlUnsupportedFields(body []byte, basePath string, cc gjson.Result, isClaude45 bool) []byte {
++	if cc.Get("scope").Exists() {
++		body, _ = sjson.DeleteBytes(body, basePath+".scope")
++	}
++	ttl := cc.Get("ttl")
++	if ttl.Exists() {
++		shouldRemove := true
++		if isClaude45 {
++			v := ttl.String()
++			if v == "5m" || v == "1h" {
++				shouldRemove = false
++			}
++		}
++		if shouldRemove {
++			body, _ = sjson.DeleteBytes(body, basePath+".ttl")
+ 		}
+ 	}
+ 	return body
+diff --git a/backend/internal/service/json_span_edit.go b/backend/internal/service/json_span_edit.go
+new file mode 100644
+index 000000000..80a171788
+--- /dev/null
++++ b/backend/internal/service/json_span_edit.go
+@@ -0,0 +1,69 @@
++package service
++
++import (
++	"cmp"
++	"slices"
++
++	"github.com/tidwall/gjson"
++)
++
++// jsonSpanEdit 表示将请求体 body[start:end]（原内容必须与 originalRaw 一致）替换为 replacement。
++type jsonSpanEdit struct {
++	start       int
++	end         int
++	originalRaw string
++	replacement string
++}
++
++// newJSONSpanEdit 从同一份 body 的零拷贝 gjson 视图节点构造单处字节区间替换。
++// 注意：gjson 对计算型结果（如 # 计数或修饰符）会将 Index 置为 0，而所有嵌套在对象/数组内的
++// 真实字段与元素节点起始偏移均满足 Index >= 1，因此显式拒绝 Index <= 0 以防误覆盖首字节。
++func newJSONSpanEdit(target gjson.Result, replacement string) (jsonSpanEdit, bool) {
++	if target.Index <= 0 || len(target.Raw) == 0 {
++		return jsonSpanEdit{}, false
++	}
++	return jsonSpanEdit{
++		start:       target.Index,
++		end:         target.Index + len(target.Raw),
++		originalRaw: target.Raw,
++		replacement: replacement,
++	}, true
++}
++
++func compareJSONSpanEditStart(a, b jsonSpanEdit) int {
++	return cmp.Compare(a.start, b.start)
++}
++
++// applyJSONSpanEdits 在单次线性遍历和单次输出缓冲分配内完成多处互不重叠的 JSON 字节区间替换。
++// 不会原地修改传入的 body；若无需修改则原样返回 body。
++func applyJSONSpanEdits(body []byte, edits []jsonSpanEdit) ([]byte, bool) {
++	if len(edits) == 0 {
++		return body, true
++	}
++	if !slices.IsSortedFunc(edits, compareJSONSpanEditStart) {
++		slices.SortFunc(edits, compareJSONSpanEditStart)
++	}
++	newLen := len(body)
++	last := 0
++	for _, edit := range edits {
++		spanLen := edit.end - edit.start
++		if edit.start <= 0 || edit.start < last || edit.end > len(body) ||
++			spanLen != len(edit.originalRaw) || string(body[edit.start:edit.end]) != edit.originalRaw {
++			return nil, false
++		}
++		newLen += len(edit.replacement) - spanLen
++		last = edit.end
++	}
++	if newLen < 0 {
++		return nil, false
++	}
++	out := make([]byte, 0, newLen)
++	last = 0
++	for _, edit := range edits {
++		out = append(out, body[last:edit.start]...)
++		out = append(out, edit.replacement...)
++		last = edit.end
++	}
++	out = append(out, body[last:]...)
++	return out, true
++}
+diff --git a/backend/internal/service/openai_gateway_cc_tool_call_identity.go b/backend/internal/service/openai_gateway_cc_tool_call_identity.go
+index 6b0249c9c..dfae1554f 100644
+--- a/backend/internal/service/openai_gateway_cc_tool_call_identity.go
++++ b/backend/internal/service/openai_gateway_cc_tool_call_identity.go
+@@ -2,7 +2,6 @@ package service
+ 
+ import (
+ 	"bytes"
+-	"strconv"
+ 	"strings"
+ 
+ 	"github.com/tidwall/gjson"
+@@ -62,42 +61,70 @@ func stripEmptyChatToolCallIdentity(payload []byte) ([]byte, bool) {
+ 	if !gjson.ValidBytes(payload) {
+ 		return payload, false
+ 	}
+-	choices := gjson.GetBytes(payload, "choices")
++	choices := parseRawJSONView(payload).Get("choices")
+ 	if !choices.Exists() || !choices.IsArray() {
+ 		return payload, false
+ 	}
+-	updated := payload
+-	changed := false
+-	for ci, choice := range choices.Array() {
++	var edits []jsonSpanEdit
++	failed := false
++	choices.ForEach(func(_, choice gjson.Result) bool {
+ 		delta := choice.Get("delta")
+ 		if !delta.Exists() || !delta.IsObject() {
+-			continue
++			return true
+ 		}
+ 		toolCalls := delta.Get("tool_calls")
+ 		if !toolCalls.Exists() || !toolCalls.IsArray() {
+-			continue
++			return true
+ 		}
+-		for ti, tc := range toolCalls.Array() {
++		toolCalls.ForEach(func(_, tc gjson.Result) bool {
++			if !tc.IsObject() {
++				return true
++			}
++			dropID := false
+ 			if id := tc.Get("id"); id.Exists() && id.Type == gjson.String && id.Str == "" {
+-				next, err := sjson.DeleteBytes(updated, "choices."+strconv.Itoa(ci)+".delta.tool_calls."+strconv.Itoa(ti)+".id")
++				dropID = true
++			}
++			dropName := false
++			if name := tc.Get("function.name"); name.Exists() && name.Type == gjson.String && name.Str == "" {
++				dropName = true
++			}
++			if !dropID && !dropName {
++				return true
++			}
++			rewritten := tc.Raw
++			if dropID {
++				next, err := sjson.Delete(rewritten, "id")
+ 				if err != nil {
+-					return payload, false
++					failed = true
++					return false
+ 				}
+-				updated = next
+-				changed = true
++				rewritten = next
+ 			}
+-			if name := tc.Get("function.name"); name.Exists() && name.Type == gjson.String && name.Str == "" {
+-				next, err := sjson.DeleteBytes(updated, "choices."+strconv.Itoa(ci)+".delta.tool_calls."+strconv.Itoa(ti)+".function.name")
++			if dropName {
++				next, err := sjson.Delete(rewritten, "function.name")
+ 				if err != nil {
+-					return payload, false
++					failed = true
++					return false
+ 				}
+-				updated = next
+-				changed = true
++				rewritten = next
+ 			}
+-		}
+-	}
+-	if !changed {
++			if rewritten != tc.Raw {
++				edit, ok := newJSONSpanEdit(tc, rewritten)
++				if !ok {
++					failed = true
++					return false
++				}
++				edits = append(edits, edit)
++			}
++			return true
++		})
++		return !failed
++	})
++	if failed || len(edits) == 0 {
+ 		return payload, false
+ 	}
+-	return updated, true
++	if out, ok := applyJSONSpanEdits(payload, edits); ok {
++		return out, true
++	}
++	return payload, false
+ }
+diff --git a/backend/internal/service/openai_gateway_deepseek_anthropic_thinking.go b/backend/internal/service/openai_gateway_deepseek_anthropic_thinking.go
+index 4090989e3..cb49a2e32 100644
+--- a/backend/internal/service/openai_gateway_deepseek_anthropic_thinking.go
++++ b/backend/internal/service/openai_gateway_deepseek_anthropic_thinking.go
+@@ -13,11 +13,9 @@ package service
+ // 做对应补位。
+ 
+ import (
+-	"strconv"
+ 	"strings"
+ 
+ 	"github.com/tidwall/gjson"
+-	"github.com/tidwall/sjson"
+ )
+ 
+ // deepSeekAnthropicThinkingPlaceholderBlock 是插到 assistant 历史 content 首位的
+@@ -54,49 +52,51 @@ func ensureDeepSeekAnthropicThinkingBlocks(body []byte) []byte {
+ 	if !gjson.ValidBytes(body) {
+ 		return body
+ 	}
+-	messages := gjson.GetBytes(body, "messages")
++	messages := parseRawJSONView(body).Get("messages")
+ 	if !messages.IsArray() {
+ 		return body
+ 	}
+-	updated := body
+-	changed := false
+-	for i, msg := range messages.Array() {
++	var edits []jsonSpanEdit
++	messages.ForEach(func(_, msg gjson.Result) bool {
+ 		if strings.TrimSpace(msg.Get("role").String()) != "assistant" {
+-			continue
++			return true
+ 		}
+ 		content := msg.Get("content")
+ 		if !content.IsArray() {
+-			continue
++			return true
+ 		}
+ 		hasToolUse := false
+ 		hasThinking := false
+-		for _, block := range content.Array() {
++		content.ForEach(func(_, block gjson.Result) bool {
+ 			switch block.Get("type").String() {
+ 			case "tool_use":
+ 				hasToolUse = true
+ 			case "thinking", "redacted_thinking":
+ 				hasThinking = true
+ 			}
+-		}
++			return true
++		})
+ 		if !hasToolUse || hasThinking {
+-			continue
+-		}
+-		raw := content.Raw
+-		if len(raw) < 2 || raw[0] != '[' {
+-			continue
++			return true
+ 		}
+-		prefixed := "[" + deepSeekAnthropicThinkingPlaceholderBlock + "," + raw[1:]
+-		next, err := sjson.SetRawBytes(updated, "messages."+strconv.Itoa(i)+".content", []byte(prefixed))
+-		if err != nil {
+-			return body
++		if content.Index <= 0 || len(content.Raw) < 2 || content.Raw[0] != '[' {
++			return true
+ 		}
+-		updated = next
+-		changed = true
+-	}
+-	if !changed {
++		edits = append(edits, jsonSpanEdit{
++			start:       content.Index,
++			end:         content.Index + 1,
++			originalRaw: "[",
++			replacement: "[" + deepSeekAnthropicThinkingPlaceholderBlock + ",",
++		})
++		return true
++	})
++	if len(edits) == 0 {
+ 		return body
+ 	}
+-	return updated
++	if out, ok := applyJSONSpanEdits(body, edits); ok {
++		return out
++	}
++	return body
+ }
+ 
+ // shouldRepairDeepSeekAnthropicThinking 报告该请求是否需要做 DeepSeek Anthropic
+diff --git a/backend/internal/service/openai_gateway_gemini_thought_signature.go b/backend/internal/service/openai_gateway_gemini_thought_signature.go
+index 0cf9c5a14..a70a771d7 100644
+--- a/backend/internal/service/openai_gateway_gemini_thought_signature.go
++++ b/backend/internal/service/openai_gateway_gemini_thought_signature.go
+@@ -2,7 +2,6 @@ package service
+ 
+ import (
+ 	"net/url"
+-	"strconv"
+ 	"strings"
+ 
+ 	"github.com/tidwall/gjson"
+@@ -37,33 +36,47 @@ func targetsGeminiAIStudio(account *Account) bool {
+ // Google backend and AI Studio rejects it as "Corrupted thought signature".
+ // Existing signatures are kept, and other upstreams get the body unchanged.
+ func ensureGeminiChatThoughtSignatures(account *Account, body []byte) []byte {
+-	if !targetsGeminiAIStudio(account) {
++	if !targetsGeminiAIStudio(account) || len(body) == 0 {
+ 		return body
+ 	}
+-	messages := gjson.GetBytes(body, "messages")
++	messages := parseRawJSONView(body).Get("messages")
+ 	if !messages.IsArray() {
+ 		return body
+ 	}
+-	updated := body
+-	for i, msg := range messages.Array() {
++	var edits []jsonSpanEdit
++	failed := false
++	messages.ForEach(func(_, msg gjson.Result) bool {
+ 		if msg.Get("role").String() != "assistant" {
+-			continue
++			return true
+ 		}
+ 		calls := msg.Get("tool_calls")
+ 		if !calls.IsArray() {
+-			continue
++			return true
+ 		}
+-		for j, call := range calls.Array() {
++		calls.ForEach(func(_, call gjson.Result) bool {
+ 			if call.Get("extra_content.google.thought_signature").String() != "" {
+-				continue
++				return true
+ 			}
+-			path := "messages." + strconv.Itoa(i) + ".tool_calls." + strconv.Itoa(j) + ".extra_content.google.thought_signature"
+-			next, err := sjson.SetBytes(updated, path, geminiDummyThoughtSignature)
++			rewritten, err := sjson.Set(call.Raw, "extra_content.google.thought_signature", geminiDummyThoughtSignature)
+ 			if err != nil {
+-				return body
++				failed = true
++				return false
+ 			}
+-			updated = next
+-		}
++			edit, ok := newJSONSpanEdit(call, rewritten)
++			if !ok {
++				failed = true
++				return false
++			}
++			edits = append(edits, edit)
++			return true
++		})
++		return !failed
++	})
++	if failed || len(edits) == 0 {
++		return body
++	}
++	if out, ok := applyJSONSpanEdits(body, edits); ok {
++		return out
+ 	}
+-	return updated
++	return body
+ }
+diff --git a/backend/internal/service/openai_gateway_messages_chat_fallback.go b/backend/internal/service/openai_gateway_messages_chat_fallback.go
+index 5866e2b98..722437cdb 100644
+--- a/backend/internal/service/openai_gateway_messages_chat_fallback.go
++++ b/backend/internal/service/openai_gateway_messages_chat_fallback.go
+@@ -83,8 +83,6 @@ func (s *OpenAIGatewayService) forwardAnthropicViaRawChatCompletions(
+ 		chatReq.StreamOptions = &apicompat.ChatStreamOptions{IncludeUsage: true}
+ 	}
+ 
+-	serviceTier := extractOpenAIServiceTierFromBody(body)
+-
+ 	chatBody, err := json.Marshal(chatReq)
+ 	if err != nil {
+ 		return nil, fmt.Errorf("marshal chat completions request: %w", err)
+@@ -114,9 +112,9 @@ func (s *OpenAIGatewayService) forwardAnthropicViaRawChatCompletions(
+ 	reasoningEffort := extractOpenAIReasoningEffortFromBody(chatBody, upstreamModel, billingModel, originalModel)
+ 	reasoningEffort = ApplyThinkingEnabledFallback(reasoningEffort, chatBody, upstreamModel)
+ 	// Unlike forwardResponsesViaRawChatCompletions, applyOpenAIFastPolicyToBody
+-	// is intentionally skipped: Anthropic Messages bodies carry no service_tier,
+-	// so the converted Chat Completions body never contains one and the policy
+-	// would always be a no-op on this path.
++	// is intentionally skipped: Anthropic Messages bodies carry no OpenAI
++	// service_tier, so the converted Chat Completions body never contains one
++	// and the policy would always be a no-op on this path.
+ 
+ 	// Ollama Cloud → DeepSeek 出站（chatReq.Model 已是模型映射后的 upstreamModel）：
+ 	// 与 raw 路径同序——先归一化 request（历史 assistant 消息
+@@ -124,6 +122,9 @@ func (s *OpenAIGatewayService) forwardAnthropicViaRawChatCompletions(
+ 	// 官方 DeepSeek/glm 等未命中时字节级透传。
+ 	chatBody = applyRawChatCompletionsReasoningCompatRequest(account, upstreamModel, chatBody)
+ 	chatBody = clampOllamaCloudUpstreamMaxTokens(account, chatBody)
++	// Keep the final outbound tier for usage-time reconciliation, matching
++	// forwardResponsesViaRawChatCompletions.
++	serviceTier := extractOpenAIServiceTierFromBody(chatBody)
+ 
+ 	logger.L().Debug("openai messages: forwarding via raw chat completions",
+ 		zap.Int64("account_id", account.ID),
+diff --git a/backend/internal/service/openai_gateway_messages_chat_fallback_test.go b/backend/internal/service/openai_gateway_messages_chat_fallback_test.go
+index 68a20852f..f82894f73 100644
+--- a/backend/internal/service/openai_gateway_messages_chat_fallback_test.go
++++ b/backend/internal/service/openai_gateway_messages_chat_fallback_test.go
+@@ -488,3 +488,183 @@ func TestForwardAsAnthropic_ResponsesSupportedAccountStillUsesResponsesEndpoint(
+ 	require.Empty(t, upstream.lastReq.Header.Get("OpenAI-Beta"))
+ 	require.Equal(t, "ok", gjson.Get(rec.Body.String(), "content.0.text").String())
+ }
++
++// Outbound Chat Completions fallback payloads carry no service_tier; usage
++// tier reconciliation should follow the outbound body and observed response.
++func TestForwardAsAnthropic_ForceChatCompletionsServiceTierReconciliation(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++
++	tokens := UsageTokens{InputTokens: 1000, OutputTokens: 500}
++
++	cases := []struct {
++		name              string
++		inboundTier       string
++		upstreamTierField string
++		stream            bool
++		readErr           bool
++		ignoreDefaultDown bool
++		wantBilledTier    string // "" means standard (nil log.ServiceTier)
++	}{
++		{
++			name:           "buffered/inbound_flex_response_omitted",
++			inboundTier:    "flex",
++			stream:         false,
++			wantBilledTier: "",
++		},
++		{
++			name:              "buffered/inbound_flex_response_default",
++			inboundTier:       "flex",
++			upstreamTierField: `"service_tier":"default",`,
++			stream:            false,
++			wantBilledTier:    "",
++		},
++		{
++			name:              "buffered/inbound_flex_response_default_ignore_downgrade",
++			inboundTier:       "flex",
++			upstreamTierField: `"service_tier":"default",`,
++			stream:            false,
++			ignoreDefaultDown: true,
++			wantBilledTier:    "",
++		},
++		{
++			name:              "buffered/inbound_flex_response_priority",
++			inboundTier:       "flex",
++			upstreamTierField: `"service_tier":"priority",`,
++			stream:            false,
++			wantBilledTier:    "",
++		},
++		{
++			name:           "buffered/inbound_priority_response_omitted",
++			inboundTier:    "priority",
++			stream:         false,
++			wantBilledTier: "",
++		},
++		{
++			name:           "buffered/inbound_auto_response_omitted",
++			inboundTier:    "auto",
++			stream:         false,
++			wantBilledTier: "",
++		},
++		{
++			name:              "buffered/response_flex_downgrade",
++			inboundTier:       "priority",
++			upstreamTierField: `"service_tier":"flex",`,
++			stream:            false,
++			wantBilledTier:    "flex",
++		},
++		{
++			name:              "streaming/inbound_flex_response_default",
++			inboundTier:       "flex",
++			upstreamTierField: `"service_tier":"default",`,
++			stream:            true,
++			wantBilledTier:    "",
++		},
++		{
++			name:           "streaming/inbound_flex_response_omitted",
++			inboundTier:    "flex",
++			stream:         true,
++			wantBilledTier: "",
++		},
++		{
++			name:              "streaming_read_error/inbound_flex_response_default",
++			inboundTier:       "flex",
++			upstreamTierField: `"service_tier":"default",`,
++			stream:            true,
++			readErr:           true,
++			wantBilledTier:    "",
++		},
++	}
++
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			streamLiteral := "false"
++			if tc.stream {
++				streamLiteral = "true"
++			}
++			body := []byte(`{"model":"gpt-5.4","max_tokens":32,"service_tier":"` + tc.inboundTier + `","messages":[{"role":"user","content":"hello"}],"stream":` + streamLiteral + `}`)
++			rec := httptest.NewRecorder()
++			c, _ := gin.CreateTestContext(rec)
++			c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewReader(body))
++			c.Request.Header.Set("Content-Type", "application/json")
++
++			var resp *http.Response
++			if !tc.stream {
++				resp = &http.Response{
++					StatusCode: http.StatusOK,
++					Header:     http.Header{"Content-Type": []string{"application/json"}, "x-request-id": []string{"rid_msg_cc_tier_json"}},
++					Body: io.NopCloser(strings.NewReader(
++						`{"id":"chatcmpl_tier","object":"chat.completion","model":"gpt-5.4",` + tc.upstreamTierField + `"choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1000,"completion_tokens":500,"total_tokens":1500}}`,
++					)),
++				}
++			} else {
++				sse := strings.Join([]string{
++					`data: {"id":"chatcmpl_tier","object":"chat.completion.chunk","model":"gpt-5.4",` + tc.upstreamTierField + `"choices":[{"index":0,"delta":{"role":"assistant","content":"ok"},"finish_reason":null}]}`,
++					"",
++					`data: {"id":"chatcmpl_tier","object":"chat.completion.chunk","model":"gpt-5.4","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":1000,"completion_tokens":500,"total_tokens":1500}}`,
++					"",
++				}, "\n")
++				var respBody io.ReadCloser
++				if tc.readErr {
++					respBody = &errTailReader{data: []byte(sse + "\n"), err: errors.New("simulated stream interruption")}
++				} else {
++					respBody = io.NopCloser(strings.NewReader(sse + "\ndata: [DONE]\n\n"))
++				}
++				resp = &http.Response{
++					StatusCode: http.StatusOK,
++					Header:     http.Header{"Content-Type": []string{"text/event-stream"}, "x-request-id": []string{"rid_msg_cc_tier_stream"}},
++					Body:       respBody,
++				}
++			}
++
++			upstream := &httpUpstreamRecorder{resp: resp}
++			svc := &OpenAIGatewayService{
++				cfg:          rawChatCompletionsTestConfig(),
++				httpUpstream: upstream,
++			}
++			account := forceChatMessagesFallbackAccount()
++			if tc.ignoreDefaultDown {
++				account.Extra[OpenAIIgnoreDefaultServiceTierDowngradeExtraKey] = true
++			}
++
++			result, err := svc.ForwardAsAnthropic(context.Background(), c, account, body, "", "")
++			if tc.readErr {
++				require.Error(t, err)
++			} else {
++				require.NoError(t, err)
++			}
++			require.NotNil(t, result)
++			require.False(t, gjson.GetBytes(upstream.lastBody, "service_tier").Exists(),
++				"converted Chat Completions body should not carry service_tier")
++			require.Nil(t, result.ServiceTier,
++				"outbound ServiceTier should reflect the serialized chat body")
++
++			usageRepo := &openAIRecordUsageLogRepoStub{inserted: true}
++			userRepo := &openAIRecordUsageUserRepoStub{}
++			usageSvc := newOpenAIRecordUsageServiceForTest(usageRepo, userRepo, &openAIRecordUsageSubRepoStub{}, nil)
++			require.NoError(t, usageSvc.RecordUsage(context.Background(), &OpenAIRecordUsageInput{
++				Result:  result,
++				APIKey:  &APIKey{ID: 10},
++				User:    &User{ID: 20},
++				Account: account,
++			}))
++			require.NotNil(t, usageRepo.lastLog)
++
++			rateMultiplier := usageSvc.cfg.Default.RateMultiplier
++			wantCost, calcErr := usageSvc.billingService.CalculateCostWithServiceTier("gpt-5.4", tokens, rateMultiplier, tc.wantBilledTier)
++			require.NoError(t, calcErr)
++			flexCost, flexErr := usageSvc.billingService.CalculateCostWithServiceTier("gpt-5.4", tokens, rateMultiplier, "flex")
++			require.NoError(t, flexErr)
++
++			if tc.wantBilledTier == "" {
++				require.Nil(t, usageRepo.lastLog.ServiceTier)
++				require.Greater(t, usageRepo.lastLog.TotalCost, flexCost.TotalCost)
++				require.Greater(t, userRepo.lastAmount, flexCost.ActualCost)
++			} else {
++				require.NotNil(t, usageRepo.lastLog.ServiceTier)
++				require.Equal(t, tc.wantBilledTier, *usageRepo.lastLog.ServiceTier)
++			}
++			require.InDelta(t, wantCost.TotalCost, usageRepo.lastLog.TotalCost, 1e-10)
++			require.InDelta(t, wantCost.ActualCost, userRepo.lastAmount, 1e-10)
++		})
++	}
++}
+diff --git a/backend/internal/service/openai_gateway_ollama_cloud_cc_reasoning.go b/backend/internal/service/openai_gateway_ollama_cloud_cc_reasoning.go
+index 8a97d0b8b..692ae63bd 100644
+--- a/backend/internal/service/openai_gateway_ollama_cloud_cc_reasoning.go
++++ b/backend/internal/service/openai_gateway_ollama_cloud_cc_reasoning.go
+@@ -73,29 +73,33 @@ func normalizeOllamaCloudChatCompletionsRequest(body []byte) []byte {
+ 	if !gjson.ValidBytes(body) {
+ 		return body
+ 	}
+-	messages := gjson.GetBytes(body, "messages")
++	messages := parseRawJSONView(body).Get("messages")
+ 	if !messages.IsArray() {
+ 		return body
+ 	}
+ 	var edits []jsonObjectStringFieldEdit
+ 	var indexes []int
+-	for i, msg := range messages.Array() {
++	idx := 0
++	messages.ForEach(func(_, msg gjson.Result) bool {
++		i := idx
++		idx++
+ 		if msg.Get("role").String() != "assistant" {
+-			continue
++			return true
+ 		}
+ 		reasoningContent, ok := jsonNonEmptyString(msg.Get("reasoning_content"))
+ 		if !ok {
+-			continue
++			return true
+ 		}
+ 		if _, has := jsonNonEmptyString(msg.Get("reasoning")); has {
+-			continue
++			return true
+ 		}
+ 		if _, has := jsonNonEmptyString(msg.Get("thinking")); has {
+-			continue
++			return true
+ 		}
+ 		edits = append(edits, jsonObjectStringFieldEdit{object: msg, value: reasoningContent})
+ 		indexes = append(indexes, i)
+-	}
++		return true
++	})
+ 	if len(edits) == 0 {
+ 		return body
+ 	}
+@@ -118,13 +122,23 @@ func normalizeOllamaCloudChatCompletionsResponseJSON(body []byte) []byte {
+ 	if !gjson.ValidBytes(body) {
+ 		return body
+ 	}
+-	choices := gjson.GetBytes(body, "choices")
++	choices := parseRawJSONView(body).Get("choices")
+ 	if !choices.IsArray() {
+ 		return body
+ 	}
+-	updated := body
+-	changed := false
+-	for i, choice := range choices.Array() {
++	type fallbackPathEdit struct {
++		path  string
++		value string
++	}
++	var edits []jsonObjectStringFieldEdit
++	var fallbacks []fallbackPathEdit
++	choiceIdx := 0
++	choices.ForEach(func(_, choice gjson.Result) bool {
++		i := choiceIdx
++		choiceIdx++
++		var candidateEdits [2]jsonObjectStringFieldEdit
++		var candidatePaths [2]fallbackPathEdit
++		nCandidates := 0
+ 		for _, container := range []string{"message", "delta"} {
+ 			obj := choice.Get(container)
+ 			if !obj.Exists() || !obj.IsObject() {
+@@ -140,17 +154,36 @@ func normalizeOllamaCloudChatCompletionsResponseJSON(body []byte) []byte {
+ 			if !ok {
+ 				continue
+ 			}
+-			next, err := sjson.SetBytes(updated, "choices."+strconv.Itoa(i)+"."+container+".reasoning_content", src)
+-			if err != nil {
+-				return body
++			candidateEdits[nCandidates] = jsonObjectStringFieldEdit{object: obj, value: src}
++			candidatePaths[nCandidates] = fallbackPathEdit{
++				path:  "choices." + strconv.Itoa(i) + "." + container + ".reasoning_content",
++				value: src,
+ 			}
+-			updated = next
+-			changed = true
++			nCandidates++
+ 		}
+-	}
+-	if !changed {
++		if nCandidates == 2 && candidateEdits[0].object.Index > candidateEdits[1].object.Index {
++			candidateEdits[0], candidateEdits[1] = candidateEdits[1], candidateEdits[0]
++		}
++		for c := 0; c < nCandidates; c++ {
++			edits = append(edits, candidateEdits[c])
++			fallbacks = append(fallbacks, candidatePaths[c])
++		}
++		return true
++	})
++	if len(edits) == 0 {
+ 		return body
+ 	}
++	if updated, ok := setStringFieldInJSONObjects(body, "reasoning_content", edits); ok {
++		return updated
++	}
++	updated := body
++	for _, fb := range fallbacks {
++		next, err := sjson.SetBytes(updated, fb.path, fb.value)
++		if err != nil {
++			return body
++		}
++		updated = next
++	}
+ 	return updated
+ }
+ 
+diff --git a/backend/internal/service/openai_gateway_request_body.go b/backend/internal/service/openai_gateway_request_body.go
+index 4bccd15ce..99ce76c34 100644
+--- a/backend/internal/service/openai_gateway_request_body.go
++++ b/backend/internal/service/openai_gateway_request_body.go
+@@ -1838,17 +1838,28 @@ func normalizeGPT6ResponsesSampling(body []byte, model string) ([]byte, bool, er
+ 		}
+ 		changed = true
+ 	}
+-	if include := gjson.GetBytes(out, "include"); include.IsArray() {
+-		items := include.Array()
+-		for i := len(items) - 1; i >= 0; i-- {
+-			if items[i].String() != "message.output_text.logprobs" {
+-				continue
++	if include := parseRawJSONView(out).Get("include"); include.IsArray() {
++		var kept []string
++		removed := false
++		include.ForEach(func(_, item gjson.Result) bool {
++			if item.String() == "message.output_text.logprobs" {
++				removed = true
++				return true
+ 			}
+-			var err error
+-			out, err = sjson.DeleteBytes(out, fmt.Sprintf("include.%d", i))
+-			if err != nil {
+-				return body, false, fmt.Errorf("remove GPT-6 logprobs include: %w", err)
++			kept = append(kept, item.Raw)
++			return true
++		})
++		if removed {
++			rewrittenInclude := "[" + strings.Join(kept, ",") + "]"
++			edit, ok := newJSONSpanEdit(include, rewrittenInclude)
++			if !ok {
++				return body, false, fmt.Errorf("remove GPT-6 logprobs include: invalid span")
++			}
++			next, applied := applyJSONSpanEdits(out, []jsonSpanEdit{edit})
++			if !applied {
++				return body, false, fmt.Errorf("remove GPT-6 logprobs include: splice failed")
+ 			}
++			out = next
+ 			changed = true
+ 		}
+ 	}
+diff --git a/backend/internal/service/openai_gateway_response_handling.go b/backend/internal/service/openai_gateway_response_handling.go
+index 08743013e..058e0c1d9 100644
+--- a/backend/internal/service/openai_gateway_response_handling.go
++++ b/backend/internal/service/openai_gateway_response_handling.go
+@@ -2372,24 +2372,37 @@ func normalizeCompletedImageGenerationStatus(data []byte) ([]byte, bool) {
+ 		}
+ 		return updated, true
+ 	case "response.completed", "response.done":
+-		output := gjson.GetBytes(data, "response.output")
++		output := parseRawJSONView(data).Get("response.output")
+ 		if !output.Exists() || !output.IsArray() {
+ 			return data, false
+ 		}
+-		updated := data
+-		changed := false
+-		for i, item := range output.Array() {
+-			if !shouldNormalize(item) {
+-				continue
++		var edits []jsonObjectStringFieldEdit
++		var indexes []int
++		idx := 0
++		output.ForEach(func(_, item gjson.Result) bool {
++			i := idx
++			idx++
++			if shouldNormalize(item) {
++				edits = append(edits, jsonObjectStringFieldEdit{object: item, value: "completed"})
++				indexes = append(indexes, i)
+ 			}
++			return true
++		})
++		if len(edits) == 0 {
++			return data, false
++		}
++		if updated, ok := setStringFieldInJSONObjects(data, "status", edits); ok {
++			return updated, true
++		}
++		updated := data
++		for _, i := range indexes {
+ 			next, err := sjson.SetBytes(updated, "response.output."+strconv.Itoa(i)+".status", "completed")
+ 			if err != nil {
+ 				return data, false
+ 			}
+ 			updated = next
+-			changed = true
+ 		}
+-		return updated, changed
++		return updated, true
+ 	default:
+ 		return data, false
+ 	}
+diff --git a/backend/internal/service/openai_gateway_responses_chat_fallback.go b/backend/internal/service/openai_gateway_responses_chat_fallback.go
+index 2fbbfff91..045adafdc 100644
+--- a/backend/internal/service/openai_gateway_responses_chat_fallback.go
++++ b/backend/internal/service/openai_gateway_responses_chat_fallback.go
+@@ -531,25 +531,29 @@ func requiresDeepSeekChatReasoning(account *Account, body []byte) bool {
+ // 桥接会从 summary / 缓存回注真实明文；这里只填仍为空的缺口，不覆盖已有内容。
+ // 判定见 requiresDeepSeekChatReasoning，不命中的上游原样返回（字节不变）。
+ func ensureDeepSeekChatReasoningPlaceholders(account *Account, body []byte) []byte {
+-	if !requiresDeepSeekChatReasoning(account, body) {
++	if len(body) == 0 || !requiresDeepSeekChatReasoning(account, body) || !gjson.ValidBytes(body) {
+ 		return body
+ 	}
+-	messages := gjson.GetBytes(body, "messages")
++	messages := parseRawJSONView(body).Get("messages")
+ 	if !messages.IsArray() {
+ 		return body
+ 	}
+ 	var edits []jsonObjectStringFieldEdit
+ 	var indexes []int
+-	for i, msg := range messages.Array() {
++	idx := 0
++	messages.ForEach(func(_, msg gjson.Result) bool {
++		i := idx
++		idx++
+ 		if strings.TrimSpace(msg.Get("role").String()) != "assistant" {
+-			continue
++			return true
+ 		}
+ 		if msg.Get("reasoning_content").String() != "" {
+-			continue
++			return true
+ 		}
+ 		edits = append(edits, jsonObjectStringFieldEdit{object: msg, value: deepSeekChatReasoningPlaceholderText})
+ 		indexes = append(indexes, i)
+-	}
++		return true
++	})
+ 	if len(edits) == 0 {
+ 		return body
+ 	}
+diff --git a/backend/internal/service/openai_images_responses.go b/backend/internal/service/openai_images_responses.go
+index b260389ba..0a0e99dfa 100644
+--- a/backend/internal/service/openai_images_responses.go
++++ b/backend/internal/service/openai_images_responses.go
+@@ -398,14 +398,17 @@ func buildOpenAIImagesResponsesRequest(parsed *OpenAIImagesRequest, toolModel st
+ 	req, _ = sjson.SetBytes(req, "model", openAIImagesResponsesMainModelValue())
+ 	req, _ = sjson.SetBytes(req, "instructions", openAIImagesVerbatimPromptInstructions)
+ 
+-	input := []byte(`[{"type":"message","role":"user","content":[{"type":"input_text","text":""}]}]`)
+-	input, _ = sjson.SetBytes(input, "0.content.0.text", prompt)
+-	for index, imageURL := range inputImages {
+-		part := []byte(`{"type":"input_image","image_url":""}`)
+-		part, _ = sjson.SetBytes(part, "image_url", imageURL)
+-		input, _ = sjson.SetRawBytes(input, fmt.Sprintf("0.content.%d", index+1), part)
+-	}
+-	req, _ = sjson.SetRawBytes(req, "input", input)
++	var inputBuf bytes.Buffer
++	_, _ = inputBuf.WriteString(`[{"type":"message","role":"user","content":[{"type":"input_text","text":`)
++	_, _ = inputBuf.Write(appendSJSONString(nil, prompt))
++	_ = inputBuf.WriteByte('}')
++	for _, imageURL := range inputImages {
++		_, _ = inputBuf.WriteString(`,{"type":"input_image","image_url":`)
++		_, _ = inputBuf.Write(appendSJSONString(nil, imageURL))
++		_ = inputBuf.WriteByte('}')
++	}
++	_, _ = inputBuf.WriteString(`]}]`)
++	req, _ = sjson.SetRawBytes(req, "input", inputBuf.Bytes())
+ 
+ 	action := "generate"
+ 	if parsed.IsEdits() || len(inputImages) > 0 {
+diff --git a/backend/internal/service/openai_responses_rejected_field_retry.go b/backend/internal/service/openai_responses_rejected_field_retry.go
+index 18fc353df..2afc1a22f 100644
+--- a/backend/internal/service/openai_responses_rejected_field_retry.go
++++ b/backend/internal/service/openai_responses_rejected_field_retry.go
+@@ -294,35 +294,55 @@ func openAIResponsesRejectedInputIndex(pattern *regexp.Regexp, param string) (in
+ // request could succeed. Items of other types keep their status: the rejection
+ // only proves that this type has no status field.
+ func removeOpenAIResponsesRejectedStatusAtIndex(body []byte, index int) ([]byte, string, bool, error) {
++	root := parseRawJSONView(body)
+ 	itemPath := fmt.Sprintf("input.%d", index)
+-	rejected := gjson.GetBytes(body, itemPath)
++	rejected := root.Get(itemPath)
+ 	if !rejected.IsObject() {
+ 		return nil, "", false, nil
+ 	}
+-	if !gjson.GetBytes(body, itemPath+".status").Exists() {
++	if !rejected.Get("status").Exists() {
+ 		return nil, "", false, nil
+ 	}
+ 
+ 	retryBody := body
+ 	cleared := 0
+ 	rejectedType := strings.TrimSpace(rejected.Get("type").String())
+-	if input := gjson.GetBytes(body, "input"); rejectedType != "" && input.IsArray() {
+-		// Deleting a field never shifts array indexes, so positions read from
+-		// the original body stay valid against the rewritten one.
+-		for itemIndex, item := range input.Array() {
++	if input := root.Get("input"); rejectedType != "" && input.IsArray() {
++		var edits []jsonSpanEdit
++		var editErr error
++		itemIndex := 0
++		input.ForEach(func(_, item gjson.Result) bool {
++			idx := itemIndex
++			itemIndex++
+ 			if !item.IsObject() || strings.TrimSpace(item.Get("type").String()) != rejectedType {
+-				continue
++				return true
+ 			}
+-			statusPath := fmt.Sprintf("input.%d.status", itemIndex)
+-			if !gjson.GetBytes(retryBody, statusPath).Exists() {
+-				continue
++			if !item.Get("status").Exists() {
++				return true
+ 			}
+-			next, err := sjson.DeleteBytes(retryBody, statusPath)
++			cleaned, err := sjson.Delete(item.Raw, "status")
+ 			if err != nil {
+-				return nil, "", false, fmt.Errorf("delete rejected status at input[%d]: %w", itemIndex, err)
++				editErr = fmt.Errorf("delete rejected status at input[%d]: %w", idx, err)
++				return false
+ 			}
+-			retryBody = next
++			edit, ok := newJSONSpanEdit(item, cleaned)
++			if !ok {
++				editErr = fmt.Errorf("locate rejected status at input[%d]", idx)
++				return false
++			}
++			edits = append(edits, edit)
+ 			cleared++
++			return true
++		})
++		if editErr != nil {
++			return nil, "", false, editErr
++		}
++		if len(edits) > 0 {
++			next, ok := applyJSONSpanEdits(body, edits)
++			if !ok {
++				return nil, "", false, fmt.Errorf("apply rejected status edits on input")
++			}
++			retryBody = next
+ 		}
+ 	}
+ 	if cleared == 0 {

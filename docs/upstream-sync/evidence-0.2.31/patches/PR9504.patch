@@ -1,0 +1,205 @@
+diff --git a/backend/internal/handler/gateway_count_tokens_vertex_service_account_test.go b/backend/internal/handler/gateway_count_tokens_vertex_service_account_test.go
+new file mode 100644
+index 000000000..55043cdfa
+--- /dev/null
++++ b/backend/internal/handler/gateway_count_tokens_vertex_service_account_test.go
+@@ -0,0 +1,49 @@
++//go:build unit
++
++package handler
++
++import (
++	"fmt"
++	"net/http"
++	"testing"
++
++	"github.com/Wei-Shaw/sub2api/internal/service"
++	"github.com/stretchr/testify/require"
++	"github.com/tidwall/gjson"
++)
++
++// poolAnthropicVertexServiceAccount 构造 composite 池候选中的 Anthropic Vertex
++// service_account 账号（与既有 poolAnthropicAccount 同构，只是类型换成 service_account）。
++func poolAnthropicVertexServiceAccount(id int64, groupID int64, priority int) *service.Account {
++	return &service.Account{
++		ID: id, Name: fmt.Sprintf("anthropic-vertex-sa-%d", id), Platform: service.PlatformAnthropic,
++		Type: service.AccountTypeServiceAccount, Status: service.StatusActive, Schedulable: true,
++		Concurrency: 1, Priority: priority,
++		AccountGroups: []service.AccountGroup{{AccountID: id, GroupID: groupID}},
++		Credentials: map[string]any{
++			"project_id":    "vertex-proj",
++			"location":      "us-east5",
++			"model_mapping": map[string]any{"my-model": "claude-sonnet-4-6"},
++		},
++	}
++}
++
++// Handler 级流量证据：composite 账号池选中 Anthropic Vertex service_account 时，
++// /v1/messages/count_tokens 必须在取 token / 出站前返回 404。假上游与 usage 仓储均
++// 为空，证明没有发出任何上游请求、没有进入 HandleUpstreamError 处罚链。
++func TestCompositePoolCountTokensVertexServiceAccountReturnsNotFoundWithoutUpstream(t *testing.T) {
++	h := newCompositePoolMessagesHarness(t, []*service.Account{
++		poolAnthropicVertexServiceAccount(41601, 41011, 0),
++	})
++
++	c, rec := h.newRequest(t, "/v1/messages/count_tokens", poolCountTokensBody(), service.PlatformAnthropic)
++	h.handler.CountTokens(c)
++
++	require.Equal(t, http.StatusNotFound, rec.Code, rec.Body.String())
++	require.Equal(t, "error", gjson.GetBytes(rec.Body.Bytes(), "type").String(), rec.Body.String())
++	require.Equal(t, "not_found_error", gjson.GetBytes(rec.Body.Bytes(), "error.type").String(), rec.Body.String())
++	require.Contains(t, gjson.GetBytes(rec.Body.Bytes(), "error.message").String(), "count_tokens")
++	require.Empty(t, h.gwUpstream.snapshot(), "must not forward count_tokens for Anthropic Vertex service account")
++	require.Empty(t, h.openAIUpstream.snapshot())
++	require.Empty(t, h.usageRepo.snapshot())
++}
+diff --git a/backend/internal/service/gateway_count_tokens.go b/backend/internal/service/gateway_count_tokens.go
+index 6e39ccdb8..e01f2960f 100644
+--- a/backend/internal/service/gateway_count_tokens.go
++++ b/backend/internal/service/gateway_count_tokens.go
+@@ -66,6 +66,17 @@ func (s *GatewayService) ForwardCountTokens(ctx context.Context, c *gin.Context,
+ 		return nil
+ 	}
+ 
++	// Anthropic Vertex service_account 账号的 /v1/messages 有专属 Vertex builder，但
++	// count_tokens 没有：继续执行会把 Google access token 当 x-api-key 发往
++	// api.anthropic.com，401 后 HandleUpstreamError 还会永久禁用账号。
++	// 与 Bedrock/Antigravity 同口径提前 404 让客户端回落本地估算；守卫必须放在
++	// validateClaude55Request 之后以保留其既有 400 invalid_request_error 契约，并带
++	// PlatformAnthropic 限定，避免提前命中 Gemini service_account 的既有拦截。
++	if account != nil && account.Platform == PlatformAnthropic && account.IsVertexServiceAccount() {
++		s.countTokensError(c, http.StatusNotFound, "not_found_error", "count_tokens endpoint is not supported for this platform")
++		return nil
++	}
++
+ 	body := parsed.Body.Bytes()
+ 	replaceBody := func(next []byte) error {
+ 		if err := parsed.ReplaceBody(next); err != nil {
+diff --git a/backend/internal/service/gateway_count_tokens_vertex_service_account_test.go b/backend/internal/service/gateway_count_tokens_vertex_service_account_test.go
+new file mode 100644
+index 000000000..8cdbd1d25
+--- /dev/null
++++ b/backend/internal/service/gateway_count_tokens_vertex_service_account_test.go
+@@ -0,0 +1,122 @@
++//go:build unit
++
++package service
++
++import (
++	"context"
++	"net/http"
++	"net/http/httptest"
++	"testing"
++
++	"github.com/gin-gonic/gin"
++	"github.com/stretchr/testify/require"
++	"github.com/tidwall/gjson"
++)
++
++// Anthropic Vertex service_account 账号在 /v1/messages 走专属 Vertex builder，但
++// count_tokens 没有 Vertex 分支：继续执行会把 Google access token 写进 x-api-key
++// 发往 api.anthropic.com，401 后 HandleUpstreamError 还会永久禁用账号。守卫必须在
++// 取 token、构造/发送上游请求、账号处罚之前返回 404，让客户端回落本地估算。
++//
++// 这里使用零值 GatewayService{}：没有 claudeTokenProvider、httpUpstream 与
++// rateLimitService。若守卫缺失或失效，请求会进入 GetAccessToken 并因 token provider
++// 未配置而写出 502（不是 panic）；因此 404 + nil 返回值本身即证明提前返回，未取 token、
++// 未出站、未进入 HandleUpstreamError。
++func TestForwardCountTokensVertexServiceAccountReturnsNotFoundWithoutUpstream(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++	rec := httptest.NewRecorder()
++	c, _ := gin.CreateTestContext(rec)
++	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages/count_tokens", nil)
++
++	account := &Account{
++		ID:       9497,
++		Platform: PlatformAnthropic,
++		Type:     AccountTypeServiceAccount,
++		Credentials: map[string]any{
++			"project_id": "vertex-proj",
++			"location":   "us-east5",
++		},
++	}
++	parsed, err := ParseGatewayRequest(
++		NewRequestBodyRef([]byte(`{"model":"claude-sonnet-4-6","messages":[{"role":"user","content":"hello"}]}`)),
++		PlatformAnthropic,
++	)
++	require.NoError(t, err)
++
++	err = (&GatewayService{}).ForwardCountTokens(context.Background(), c, account, parsed)
++	require.Equal(t, http.StatusNotFound, rec.Code, "body=%s", rec.Body.String())
++	require.NoError(t, err)
++
++	body := rec.Body.Bytes()
++	require.Equal(t, "error", gjson.GetBytes(body, "type").String(), string(body))
++	require.Equal(t, "not_found_error", gjson.GetBytes(body, "error.type").String(), string(body))
++	require.Contains(t, gjson.GetBytes(body, "error.message").String(), "count_tokens", string(body))
++
++	// 辅助断言：内存中的账号状态未被标记为错误、未写入错误信息。数据库侧未被写入
++	// 由零值 rateLimitService 下 404 + nil 的早退事实佐证，不单独宣称已覆盖 DB。
++	require.NotEqual(t, StatusError, account.Status)
++	require.Empty(t, account.ErrorMessage)
++}
++
++// 守卫谓词必须带 PlatformAnthropic 限定：IsVertexServiceAccount() 只判 Type，裸用会
++// 把 Gemini service_account 的既有拦截路径也提前。这里锁定 Gemini service_account
++// 仍返回 404 且不出站，不被新守卫改变契约或误伤。
++func TestForwardCountTokensVertexServiceAccountGuardKeepsGeminiServiceAccountNotFound(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++	rec := httptest.NewRecorder()
++	c, _ := gin.CreateTestContext(rec)
++	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages/count_tokens", nil)
++
++	account := &Account{
++		ID:       9498,
++		Platform: PlatformGemini,
++		Type:     AccountTypeServiceAccount,
++		Credentials: map[string]any{
++			"project_id": "vertex-proj",
++			"location":   "us-central1",
++		},
++	}
++	parsed, err := ParseGatewayRequest(
++		NewRequestBodyRef([]byte(`{"model":"my-model","messages":[{"role":"user","content":"hello"}]}`)),
++		PlatformAnthropic,
++	)
++	require.NoError(t, err)
++
++	require.NoError(t, (&GatewayService{}).ForwardCountTokens(context.Background(), c, account, parsed))
++	require.Equal(t, http.StatusNotFound, rec.Code)
++	require.Equal(t, "not_found_error", gjson.GetBytes(rec.Body.Bytes(), "error.type").String(), rec.Body.String())
++}
++
++// 守卫顺序回归：必须位于 validateClaude55Request 之后。既有契约要求 Anthropic 账号
++// （含 service_account）的 Sonnet 5.5 非法参数优先得到 400 invalid_request_error；
++// 若把 404 守卫挪到校验之前，这个用例会变成 404。
++func TestForwardCountTokensVertexServiceAccountGuardPreservesSonnet55Validation(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++	rec := httptest.NewRecorder()
++	c, _ := gin.CreateTestContext(rec)
++	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages/count_tokens", nil)
++
++	account := &Account{
++		ID:       9499,
++		Platform: PlatformAnthropic,
++		Type:     AccountTypeServiceAccount,
++		Credentials: map[string]any{
++			"project_id": "vertex-proj",
++			"location":   "us-east5",
++		},
++	}
++	parsed, err := ParseGatewayRequest(
++		NewRequestBodyRef([]byte(`{"model":"claude-sonnet-5-5","messages":[{"role":"user","content":"hello"}],"temperature":0.7}`)),
++		PlatformAnthropic,
++	)
++	require.NoError(t, err)
++
++	err = (&GatewayService{}).ForwardCountTokens(context.Background(), c, account, parsed)
++	require.Error(t, err)
++	require.Equal(t, http.StatusBadRequest, rec.Code)
++
++	body := rec.Body.Bytes()
++	require.Equal(t, "error", gjson.GetBytes(body, "type").String(), string(body))
++	require.Equal(t, "invalid_request_error", gjson.GetBytes(body, "error.type").String(), string(body))
++	require.Contains(t, gjson.GetBytes(body, "error.message").String(), "temperature", string(body))
++}
